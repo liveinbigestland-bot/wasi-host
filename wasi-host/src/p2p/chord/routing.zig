@@ -1,5 +1,4 @@
 /// Chord 路由表 + 查找算法
-
 const std = @import("std");
 const ring = @import("ring.zig");
 const NodeId = ring.NodeId;
@@ -26,7 +25,7 @@ pub const Routing = struct {
     /// 后继节点（Must never be null after join）
     successor: ?NodeAddr = null,
     /// 备份后继节点（主后继 failure 时 O(1) 切换）
-    backup_successors: [2]?NodeAddr = .{null, null},
+    backup_successors: [2]?NodeAddr = .{ null, null },
     /// 前驱节点
     predecessor: ?NodeAddr = null,
     /// Finger 表（环形索引：i = 1..M）
@@ -117,7 +116,9 @@ pub const Routing = struct {
                 self.successor = addr;
                 return;
             }
-            // 将旧后继加入备份（如果不在备份中且不是自身）
+            // 将旧后继压入备份（如果不是自身）。
+            // 注意：必须在 self.successor 赋值之前完成，否则 addBackupSuccessor 的
+            // "不能是主后继" guard 会把刚替换掉的 old_succ 当作当前主后继自跳过。
             if (old_succ.id != self.own_id) {
                 self.addBackupSuccessor(old_succ);
             }
@@ -172,8 +173,8 @@ pub const Routing = struct {
     pub fn addBackupSuccessor(self: *Routing, candidate: NodeAddr) void {
         // 不能是自身
         if (candidate.id == self.own_id) return;
-        // 不能是主后继
-        if (self.successor) |s| if (s.id == candidate.id) return;
+        // 注意：不检查"不能是主后继"，因为 setSuccessor 替换时就是要把 old_succ 压入备份，
+        // 而此时 self.successor 还指 old_succ。调用方负责在合适时机 setSuccessor 或移除非主后继。
         // 去重
         for (&self.backup_successors) |*slot| {
             if (slot.*) |b| {
@@ -210,7 +211,7 @@ pub const Routing = struct {
 
     /// 返回主后继 + 所有备份的合并数组（最多 3 个，null 表示无）
     pub fn allReachableSuccessors(self: Routing) [3]?NodeAddr {
-        var result: [3]?NodeAddr = .{null, null, null};
+        var result: [3]?NodeAddr = .{ null, null, null };
         result[0] = self.successor;
         result[1] = self.backup_successors[0];
         result[2] = self.backup_successors[1];
@@ -247,4 +248,86 @@ test "closestPrecedingNode" {
     if (closest) |n| {
         try std.testing.expectEqual(@as(NodeId, 40), n.id);
     }
+}
+
+test "notifyCandidate: self-notify must be ignored" {
+    // 孤立节点 stabilize 曾给自己发 notify，把前驱毒化为自身后会卡死后继。
+    // 自通知必须被忽略，前驱保持 null。
+    var rt = Routing.init(42, "127.0.0.1", 20808, 0);
+    rt.notifyCandidate(NodeAddr{ .id = 42, .host = "127.0.0.1", .port = 20808 });
+    try std.testing.expect(rt.predecessor == null);
+
+    // 有其他前驱时自通知也不能覆盖
+    rt.predecessor = NodeAddr{ .id = 30, .host = "127.0.0.1", .port = 20809 };
+    rt.notifyCandidate(NodeAddr{ .id = 42, .host = "127.0.0.1", .port = 20808 });
+    try std.testing.expectEqual(@as(NodeId, 30), rt.predecessor.?.id);
+}
+
+test "notifyCandidate: predecessor updated only if candidate is between pred and own" {
+    // 环上 own=100, pred=50, candidate=75 ∈ (50,100) → 应替换
+    var rt = Routing.init(100, "127.0.0.1", 20808, 0);
+    rt.predecessor = NodeAddr{ .id = 50, .host = "", .port = 0 };
+    rt.notifyCandidate(NodeAddr{ .id = 75, .host = "", .port = 0 });
+    try std.testing.expectEqual(@as(NodeId, 75), rt.predecessor.?.id);
+
+    // candidate=150 ∉ (50,100) → 不替换
+    rt.notifyCandidate(NodeAddr{ .id = 150, .host = "", .port = 0 });
+    try std.testing.expectEqual(@as(NodeId, 75), rt.predecessor.?.id);
+}
+
+test "setSuccessor: replaces, promotes old successor to backup, deduplicates" {
+    var rt = Routing.init(1, "", 0, 0);
+    rt.successor = NodeAddr{ .id = 10, .host = "", .port = 0 };
+    rt.backup_successors = .{ null, null };
+
+    rt.setSuccessor(NodeAddr{ .id = 20, .host = "", .port = 0 });
+    try std.testing.expectEqual(@as(NodeId, 20), rt.successor.?.id);
+    try std.testing.expect(rt.backup_successors[0] != null);
+    try std.testing.expectEqual(@as(NodeId, 10), rt.backup_successors[0].?.id);
+
+    // 再换一个后继，旧的(20)也进备份
+    rt.setSuccessor(NodeAddr{ .id = 30, .host = "", .port = 0 });
+    try std.testing.expectEqual(@as(NodeId, 30), rt.successor.?.id);
+    try std.testing.expectEqual(@as(NodeId, 10), rt.backup_successors[0].?.id);
+    try std.testing.expectEqual(@as(NodeId, 20), rt.backup_successors[1].?.id);
+
+    // 同 ID 不同地址 → 只更新地址，不动备份
+    rt.setSuccessor(NodeAddr{ .id = 20, .host = "new", .port = 1 });
+    // setSuccessor 发现 addr.id==20 不等于 current 30，进替换分支 → old(30) 进备份 →
+    //   removeFromBackups(20) 移除备份里的 20 → 新主后继是 20
+    try std.testing.expectEqual(@as(NodeId, 20), rt.successor.?.id);
+    try std.testing.expectEqualStrings("new", rt.successor.?.host);
+    // 备份应该是 [10, 30]（移除了 20，压入 30）
+    try std.testing.expectEqual(@as(NodeId, 10), rt.backup_successors[0].?.id);
+    try std.testing.expectEqual(@as(NodeId, 30), rt.backup_successors[1].?.id);
+}
+
+test "setSuccessor: same id only updates address" {
+    var rt = Routing.init(1, "", 0, 0);
+    rt.successor = NodeAddr{ .id = 10, .host = "old", .port = 0 };
+
+    rt.setSuccessor(NodeAddr{ .id = 10, .host = "new", .port = 1 });
+    try std.testing.expectEqual(@as(NodeId, 10), rt.successor.?.id);
+    try std.testing.expectEqualStrings("new", rt.successor.?.host);
+}
+
+test "removeSuccessor: promotes backup when main successor dies" {
+    var rt = Routing.init(1, "", 0, 0);
+    rt.successor = NodeAddr{ .id = 10, .host = "", .port = 0 };
+    rt.backup_successors = .{
+        NodeAddr{ .id = 20, .host = "", .port = 0 },
+        null,
+    };
+
+    _ = rt.removeSuccessor(10);
+    try std.testing.expectEqual(@as(NodeId, 20), rt.successor.?.id);
+    try std.testing.expect(rt.backup_successors[0] == null);
+}
+
+test "findSuccessor: self-ring fallback when no successor" {
+    var rt = Routing.init(42, "127.0.0.1", 20808, 0);
+    rt.successor = null;
+
+    const found = rt.findSuccessor(100);
+    try std.testing.expectEqual(@as(NodeId, 42), found.id);
 }

@@ -147,6 +147,8 @@ pub fn build(b: *std.Build) void {
 
     // ── 单元测试 ──
     const test_step = b.step("test", "Run unit tests");
+
+    // metadata 模块（自带 logging import）
     inline for (.{
         "src/p2p/metadata/types.zig",
         "src/p2p/metadata/store.zig",
@@ -159,6 +161,54 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         });
         test_obj.root_module.addImport("logging", logging_module);
+        const run_test = b.addRunArtifact(test_obj);
+        test_step.dependOn(&run_test.step);
+    }
+
+    // chord core（ring/types/routing/node 互相 import；node 虽无 test 块但编译即做依赖校验）
+    inline for (.{
+        "src/p2p/chord/ring.zig",
+        "src/p2p/chord/types.zig",
+        "src/p2p/chord/routing.zig",
+        "src/p2p/chord/node.zig",
+    }) |path| {
+        const test_obj = b.addTest(.{
+            .root_source_file = b.path(path),
+            .target = host_target,
+            .optimize = optimize,
+        });
+        const run_test = b.addRunArtifact(test_obj);
+        test_step.dependOn(&run_test.step);
+    }
+
+    // transport（tcp/udp 需要 linkLibC）
+    inline for (.{
+        "src/p2p/transport/tcp.zig",
+        "src/p2p/transport/udp.zig",
+    }) |path| {
+        const test_obj = b.addTest(.{
+            .root_source_file = b.path(path),
+            .target = host_target,
+            .optimize = optimize,
+        });
+        test_obj.linkLibC();
+        const run_test = b.addRunArtifact(test_obj);
+        test_step.dependOn(&run_test.step);
+    }
+
+    // crypto / plugin / relay 独立模块
+    inline for (.{
+        "src/p2p/crypto/hash.zig",
+        "src/p2p/crypto/identity.zig",
+        "src/plugin/content.zig",
+        "src/relay/registry.zig",
+        "src/relay/forwarder.zig",
+    }) |path| {
+        const test_obj = b.addTest(.{
+            .root_source_file = b.path(path),
+            .target = host_target,
+            .optimize = optimize,
+        });
         const run_test = b.addRunArtifact(test_obj);
         test_step.dependOn(&run_test.step);
     }

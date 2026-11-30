@@ -1,5 +1,4 @@
 /// Chord DHT 协议消息类型与编解码
-
 const std = @import("std");
 const ring = @import("ring.zig");
 const NodeId = ring.NodeId;
@@ -196,7 +195,8 @@ test "message encode decode roundtrip" {
     defer alloc.free(encoded);
 
     const decoded = try Message.decode(encoded, alloc);
-    try std.testing.expectEqual(MsgType.find_successor, decoded);
+    // Zig 0.14 禁止 enum→union 隐式 coerce；显式比较 tag
+    try std.testing.expectEqual(MsgType.find_successor, @as(MsgType, decoded));
     switch (decoded) {
         .find_successor => |body| try std.testing.expectEqual(@as(NodeId, 0xabc), body.target),
         else => unreachable,
