@@ -1,5 +1,4 @@
 /// Chord 160bit 哈希环基础类型与操作
-
 const std = @import("std");
 
 /// Chord 环节点 / 数据 Key 的 ID 类型（SHA-1, 160bit）
@@ -73,10 +72,11 @@ test "idToHex" {
     const id: NodeId = 0xab;
     const hex = idToHex(id);
     try std.testing.expectEqual(40, hex.len);
-    // first byte 0xab → "ab", rest are 0x00 → "00"
-    try std.testing.expectEqual('a', hex[0]);
-    try std.testing.expectEqual('b', hex[1]);
-    try std.testing.expectEqual('0', hex[2]);
+    // 大端输出：0xab 填充到 20 字节 = [0..0, 0xab]，hex 右对齐
+    try std.testing.expectEqual('0', hex[0]);
+    try std.testing.expectEqual('0', hex[1]);
+    try std.testing.expectEqual('a', hex[38]);
+    try std.testing.expectEqual('b', hex[39]);
 }
 
 test "between no wrap" {
@@ -87,9 +87,12 @@ test "between no wrap" {
 }
 
 test "between wrap around" {
-    // 回绕区间：200 ∈ (250, 100]
-    try std.testing.expect(between(200, 250, 100));
+    // 回绕区间：(250, 100] 覆盖 (250, MAX] ∪ [0, 100]
+    try std.testing.expect(between(50, 250, 100));
+    try std.testing.expect(between(0, 250, 100));
+    try std.testing.expect(between(100, 250, 100)); // right inclusive
     try std.testing.expect(!between(150, 250, 100));
+    try std.testing.expect(!between(250, 250, 100)); // left exclusive
 }
 
 test "between equal bounds" {
@@ -109,5 +112,6 @@ test "fingerStart" {
 
 test "distance" {
     try std.testing.expectEqual(@as(NodeId, 50), distance(100, 150));
-    try std.testing.expectEqual(@as(NodeId, 30), distance(200, 30)); // wrap: (30 + 2^160 - 200)
+    // 回绕：(30 - 200) mod 2^160 = 2^160 - 170
+    try std.testing.expectEqual(@as(NodeId, 0) -% 200 +% 30, distance(200, 30));
 }
