@@ -116,6 +116,11 @@ pub const EncryptedRelayConfig = struct {
     heartbeat_interval_ms: u64 = 25_000,
     /// 请求超时 (ms)
     timeout_ms: u64 = 5_000,
+    /// 入站请求注入本地 Chord TCP 监听器的地址（默认 loopback；
+    /// alwaysdata 等平台 bind(0.0.0.0) 被映射到特殊内部地址，loopback 不可达时需显式指定）
+    inject_host: []const u8 = "127.0.0.1",
+    /// 入站请求注入端口（0 = 用 p2p.listen_port）。当对外通告端口与本地实际监听端口不同时指定
+    inject_port: u16 = 0,
 };
 
 /// 加密中继服务器地址

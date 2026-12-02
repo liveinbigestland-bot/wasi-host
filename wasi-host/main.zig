@@ -986,11 +986,17 @@ pub fn main() !void {
                     .lan_only => .udp,
                     .strict_limit => .tcp,
                 };
-                if (new_mode != p2p_cfg.?.transport_mode) {
+                // 加密中继的入站注入依赖本地 TCP 监听器：
+                // 允许检测把模式升级到 dual/tcp，但禁止降级为 udp
+                const final_mode: p2p_config_mod.TransportMode = if (p2p_cfg.?.encrypted_relay.enabled) blk: {
+                    const candidate = if (p2p_cfg.?.transport_mode == .udp) new_mode else p2p_cfg.?.transport_mode;
+                    break :blk if (candidate == .udp) .tcp else candidate;
+                } else new_mode;
+                if (final_mode != p2p_cfg.?.transport_mode) {
                     std.debug.print("[net_detect] 传输模式: {s} → {s} (检测覆盖)\n", .{
-                        @tagName(p2p_cfg.?.transport_mode), @tagName(new_mode),
+                        @tagName(p2p_cfg.?.transport_mode), @tagName(final_mode),
                     });
-                    p2p_cfg.?.transport_mode = new_mode;
+                    p2p_cfg.?.transport_mode = final_mode;
                 } else {
                     std.debug.print("[net_detect] 传输模式: {s} (与配置一致)\n", .{@tagName(p2p_cfg.?.transport_mode)});
                 }
@@ -1144,6 +1150,8 @@ pub fn main() !void {
                         .heartbeat_interval_ms = cfg.encrypted_relay.heartbeat_interval_ms,
                         .timeout_ms = cfg.encrypted_relay.timeout_ms,
                         .listen_port = cfg.listen_port,
+                        .inject_host = cfg.encrypted_relay.inject_host,
+                        .inject_port = cfg.encrypted_relay.inject_port,
                     },
                     identity.chordId(),
                     identity.seed(),
@@ -1189,6 +1197,7 @@ pub fn main() !void {
                 alloc,
                 node_id,
                 effective_host,
+                cfg.listen_host,
                 cfg.listen_port,
                 cfg.stabilize_interval_ms,
                 cfg.proxy.transport,
@@ -1223,8 +1232,9 @@ pub fn main() !void {
             }
 
             // 启动 TCP 监听器（transport_mode == tcp 或 dual 时）
+            // 实际本地监听端口用 listen_port；tcp_port 仅用于对外通告（二者在平台映射场景可不同）
             if (cfg.transport_mode != .udp) {
-                chord.startTcpListener(cfg.tcp_port) catch |err| {
+                chord.startTcpListener(cfg.listen_host, cfg.listen_port) catch |err| {
                     std.debug.print("[chord] TCP 监听器启动失败: {}\n", .{err});
                 };
             }

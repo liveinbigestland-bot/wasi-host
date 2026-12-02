@@ -119,6 +119,7 @@ pub const ChordNode = struct {
     last_fix_fingers: i64 = 0,
     last_check_pred: i64 = 0,
     last_relay_req_ms: i64 = 0,
+    last_join_retry_ms: i64 = 0,
     stabilize_ms: u64,
     fix_fingers_ms: u64,
 
@@ -132,6 +133,7 @@ pub const ChordNode = struct {
         alloc: std.mem.Allocator,
         own_id: NodeId,
         host: []const u8,
+        bind_host: []const u8,
         port: u16,
         stabilize_ms: u64,
         proxy_transport: []const u8,
@@ -149,9 +151,9 @@ pub const ChordNode = struct {
         external_tcp_port: u16,
         bootstrap_addrs: []NodeAddr,
     ) !ChordNode {
-        const socket = try UdpSocket.bind(port);
+        const socket = try UdpSocket.bindHost(bind_host, port);
         const actual_port = socket.localPort();
-        std.debug.print("[chord] UDP 监听 :{d}\n", .{actual_port});
+        std.debug.print("[chord] UDP 监听 {s}:{d}\n", .{ bind_host, actual_port });
 
         const using_relay = relay_client != null;
         var node = ChordNode{
@@ -191,11 +193,11 @@ pub const ChordNode = struct {
     }
 
     /// 启动 TCP 监听器（transport_mode == tcp 或 dual 时调用）
-    pub fn startTcpListener(self: *ChordNode, port: u16) !void {
+    pub fn startTcpListener(self: *ChordNode, host: []const u8, port: u16) !void {
         if (self.transport_mode == .udp) return; // UDP 模式不需要 TCP
         const effective_port = if (port > 0) port else self.own_port;
-        // 绑定 0.0.0.0 以同时接受内部转发和直接入站
-        const transport = try TcpTransport.init(effective_port);
+        // 按配置 listen_host 绑定；0.0.0.0 可接受直接入站，127.0.0.1 仅限本地注入
+        const transport = try TcpTransport.initBind(host, effective_port);
         self.tcp_transport = transport;
         self.tcp_port = transport.port;
         self.routing.own_tcp_port = self.advertiseTcpPort(); // 同步通告端口到路由表
@@ -273,6 +275,15 @@ pub const ChordNode = struct {
     /// - 其余成功响应：不覆盖后继，向学到的节点主动 notify。对方下一轮
     ///   stabilize 会沿 notify 反向学习，跨环节点经若干轮 stabilize 收敛为单环。
     pub fn joinMulti(self: *ChordNode, bootstraps: []const types.NodeAddr) !void {
+        return self.joinMultiEx(bootstraps, true);
+    }
+
+    /// 分区修复用的轻量重通告：解析身份 → 探测 → greet，但不覆盖本机后继。
+    pub fn reannounceBootstraps(self: *ChordNode, bootstraps: []const types.NodeAddr) void {
+        _ = self.joinMultiEx(bootstraps, false) catch {};
+    }
+
+    fn joinMultiEx(self: *ChordNode, bootstraps: []const types.NodeAddr, overwrite_successor: bool) !void {
         if (bootstraps.len == 0) return;
 
         const probe_timeout_ms: u64 = 6000;
@@ -283,8 +294,10 @@ pub const ChordNode = struct {
             // 必须先经直连 UDP 解析真实身份（顺带拿到 tcp_port），否则中继必失败。
             var boot = raw_boot;
             if (boot.id == 0 and !isPrivateIP(boot.host)) {
-                boot = self.resolveIdentityDirectUdp(raw_boot, 2500) orelse {
-                    std.debug.print("[chord] joinMulti: 引导 {s}:{d} 身份解析失败（直连UDP），跳过\n", .{ raw_boot.host, raw_boot.port });
+                boot = self.resolveIdentityDirectUdp(raw_boot, 2500) orelse blk: {
+                    // alwaysdata 等环境禁 UDP：回退 TCP 解析身份（拿真实 id + 通告 tcp_port）
+                    if (self.resolveIdentityTcp(raw_boot, 3000)) |b| break :blk b;
+                    std.debug.print("[chord] joinMulti: 引导 {s}:{d} 身份解析失败（UDP+TCP），跳过\n", .{ raw_boot.host, raw_boot.port });
                     continue;
                 };
                 std.debug.print("[chord] joinMulti: 解析引导身份 {s} ({s}:{d})\n", .{
@@ -320,7 +333,7 @@ pub const ChordNode = struct {
             };
             var learned_node = raw;
 
-            if (!joined) {
+            if (overwrite_successor and !joined) {
                 joined = true;
                 if (learned_node.id == self.own_id) {
                     // 自环：对方路由表残留指向我们，查询引导节点真实身份打破循环
@@ -333,7 +346,8 @@ pub const ChordNode = struct {
                     ring.idToHex(learned_node.id), learned_node.host, learned_node.port,
                 });
             } else {
-                std.debug.print("[chord] joinMulti: 学习到跨环节点 {s} (via {s}:{d})\n", .{
+                joined = true;
+                std.debug.print("[chord] joinMulti: 重通告跨环节点 {s} (via {s}:{d})\n", .{
                     ring.idToHex(learned_node.id), boot.host, boot.port,
                 });
             }
@@ -350,7 +364,28 @@ pub const ChordNode = struct {
 
     /// 查询引导节点真实身份（自环打破用）。失败时返回 fallback。
     fn resolveBootstrapIdentity(self: *ChordNode, boot: NodeAddr, fallback: NodeAddr) NodeAddr {
-        return self.resolveIdentityDirectUdp(boot, 2500) orelse fallback;
+        return self.resolveIdentityDirectUdp(boot, 2500) orelse
+            self.resolveIdentityTcp(boot, 3000) orelse fallback;
+    }
+
+    /// TCP 版身份解析：UDP 被禁环境（如 alwaysdata）的回退路径。
+    /// 端口优先用配置的 tcp_port，缺省回退到 Chord 端口。
+    fn resolveIdentityTcp(self: *ChordNode, boot: NodeAddr, wait_ms: u64) ?NodeAddr {
+        const port: u16 = if (boot.tcp_port > 0) boot.tcp_port else boot.port;
+        const data = (Message{ .get_identity = {} }).encode(self.alloc) catch return null;
+        defer self.alloc.free(data);
+        var buf: [65536]u8 = undefined;
+        const n = TcpTransport.sendAndWait(boot.host, port, data, &buf, wait_ms) catch return null;
+        const resp = Message.decode(buf[0..n], self.msg_arena.allocator()) catch return null;
+        return switch (resp) {
+            .identity_resp => |body| NodeAddr{
+                .id = body.node_id,
+                .host = body.node_addr,
+                .port = body.node_port,
+                .tcp_port = body.node_tcp_port,
+            },
+            else => null,
+        };
     }
 
     /// 经直连 UDP 查询节点身份（绕过 transport_mode 与 relay：
@@ -461,6 +496,22 @@ pub const ChordNode = struct {
 
         // 定时 Stabilize
         if (self.routing.successor != null) {
+            // 孤立节点（后继仍指向自己）周期性重新尝试 join：
+            // 启动时引导节点尚未就绪、网络瞬断都可能导致首次 join 失败，不能永久停留孤立状态
+            if (self.routing.successor.?.id == self.own_id and self.bootstrap_addrs.len > 0) {
+                if (now - self.last_join_retry_ms >= 15_000) {
+                    self.last_join_retry_ms = now;
+                    std.debug.print("[chord] 节点孤立，15s 后重试 joinMulti（{d} 个引导节点）\n", .{self.bootstrap_addrs.len});
+                    self.joinMulti(self.bootstrap_addrs) catch |err| {
+                        std.debug.print("[chord] 重试 join 失败: {}\n", .{err});
+                    };
+                }
+            } else if (self.bootstrap_addrs.len > 0 and now - self.last_join_retry_ms >= 60_000) {
+                // 非孤立节点也定期向所有 bootstrap 重通告：
+                // 修复与对端环失联后形成的静态分区（后继不指向自己，但已不在同一环）
+                self.last_join_retry_ms = now;
+                self.reannounceBootstraps(self.bootstrap_addrs);
+            }
             if (now - self.last_stabilize >= @as(i64, @intCast(self.stabilize_ms))) {
                 try self.doStabilize();
                 self.last_stabilize = now;
@@ -1186,7 +1237,9 @@ pub const ChordNode = struct {
         // 2. 从 finger 表扫描（finger[0] 范围最小，最可能负责这段区间）
         for (self.routing.fingers) |finger| {
             const node = finger.node orelse continue;
-            if (node.id == dead_succ.id) continue; // 跳过死节点
+            // 跳过死节点与自身：自身"存活"是平凡成立的，把自己选为后继会制造
+            // 无法自愈的孤立自环（finger 表中含自身条目时尤其致命）
+            if (node.id == dead_succ.id or node.id == self.own_id) continue;
             // ping 验证存活
             const ping_result = self.sendAndWait(Message{ .ping = {} }, .pong, node, 3000);
             if (ping_result) |_| {
@@ -1196,7 +1249,7 @@ pub const ChordNode = struct {
         }
         // 3. 尝试前驱
         if (self.routing.predecessor) |pred| {
-            if (pred.id != dead_succ.id) {
+            if (pred.id != dead_succ.id and pred.id != self.own_id) {
                 const ping_pred = self.sendAndWait(Message{ .ping = {} }, .pong, pred, 3000);
                 if (ping_pred) |_| {
                     std.debug.print("[chord] findAlternative: 前驱 {s}:{d} 存活\n", .{ ring.idToHex(pred.id), pred.port });
@@ -1618,6 +1671,8 @@ pub const ChordNode = struct {
         };
         self.store.deinit();
         self.replication_mgr.deinit();
+        // 释放引导节点列表（main.zig 通过 toOwnedSlice 构建并转入此处）
+        if (self.bootstrap_addrs.len > 0) self.alloc.free(self.bootstrap_addrs);
         if (self.own_pk_hex.len > 0) self.alloc.free(self.own_pk_hex);
         self.msg_arena.deinit();
         self.socket.close();

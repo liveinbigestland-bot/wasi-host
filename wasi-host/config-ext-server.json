@@ -1,13 +1,14 @@
 {
     "p2p": {
         "enabled": true,
-        "listen_host": "0.0.0.0",
-        "listen_port": 20808,
+        "listen_host": "127.0.0.1",
+        "listen_port": 8401,
+        "advertise_host": "185.31.41.85",
         "transport_mode": "tcp",
         "tcp_port": 8400,
         "external_tcp_port": 443,
         "prefer_ipv4": true,
-        "bootstrap": [{"host": "170.106.170.85", "port": 20808, "tcp_port": 8444}],
+        "bootstrap": [{"host": "170.106.170.85", "port": 20808}],
         "key_file": "p2p_key_ext.bin",
         "stabilize_interval_ms": 30000,
         "run_duration_s": 86400,
@@ -16,7 +17,9 @@
             "relays": [{"host": "170.106.170.85", "port": 20809}],
             "use_tcp": true,
             "heartbeat_interval_ms": 25000,
-            "timeout_ms": 5000
+            "timeout_ms": 5000,
+            "inject_host": "127.0.0.1",
+            "inject_port": 8401
         }
     },
     "plugins": []
