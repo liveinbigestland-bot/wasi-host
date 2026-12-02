@@ -507,7 +507,7 @@ def cmd_logs(tail=20):
                 print(f"\n── {m['name']} ({m['host']}) ──")
                 print(n.tail_log(tail))
                 if m["name"] == "外2":
-                    _, relay_log, _ = n.exec(f"tail -{tail} /root/relay-server.log 2>/dev/null || echo '(no relay-server log)'", timeout=5)
+                    _, relay_log, _ = n.exec(f"tail -{tail} ~/relay-server.log 2>/dev/null || echo '(no relay-server log)'", timeout=5)
                     if relay_log and "(no relay-server log)" not in relay_log:
                         print(f"  relay-server 日志:")
                         print(relay_log)
