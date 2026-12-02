@@ -8,6 +8,9 @@ zig-cache/
 *.obj
 zig-bin
 
+# Rust build output
+sidecar/target/
+
 # Runtime artifacts
 api_response.txt
 

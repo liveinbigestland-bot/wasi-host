@@ -1,0 +1,1516 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const discovery_mod = @import("discovery.zig");
+
+const NodeState = discovery_mod.NodeState;
+const DhtEntry = discovery_mod.DhtEntry;
+const posix = std.posix;
+
+pub const protocol_version = 1;
+pub const network_protocol = "/wasi-host/1.0.0";
+
+pub const Options = struct {
+    sidecar_path: []const u8,
+    config_path: []const u8,
+    request_timeout_ms: u64 = 10000,
+    max_frame_bytes: u32 = 1048576,
+};
+
+const RequestKey = struct {
+    epoch: u64,
+    id: u64,
+};
+
+const Outcome = enum {
+    waiting,
+    response,
+    remote_error,
+    unavailable,
+};
+
+const Pending = struct {
+    outcome: Outcome = .waiting,
+    payload: ?[]u8 = null,
+};
+
+const Hello = struct {
+    v: u32,
+    type: []const u8,
+    token: []const u8,
+    sidecar_version: []const u8,
+    network_protocol: []const u8,
+};
+
+const HelloOk = struct {
+    v: u32,
+    type: []const u8,
+    epoch: u64,
+};
+
+const Ready = struct {
+    v: u32,
+    type: []const u8,
+    epoch: u64,
+    peer_id: []const u8,
+    listen_addrs: []const []const u8,
+};
+
+const StateWire = struct {
+    management_id: []const u8,
+    peer_id: []const u8,
+    public_key_hex: []const u8,
+    listen_addrs: []const []const u8,
+    external_addrs: []const []const u8,
+    connected_peers: u32,
+    routing_peers: u32,
+    store_count: usize,
+    autonat_status: []const u8,
+    relay_peer_id: ?[]const u8,
+    relay_reservation: bool,
+    epoch: u64,
+};
+
+const EntryWire = struct {
+    found: bool,
+    key: []const u8,
+    value: []const u8,
+    owner: []const u8,
+    permission: u8,
+    version: u64,
+};
+
+const GetResult = struct {
+    entry: ?EntryWire,
+};
+
+const AcceptedResult = struct {
+    accepted: bool,
+};
+
+const OkResult = struct {
+    ok: bool,
+};
+
+/// 大端 u32 长度前缀编解码器。next() 返回的帧由调用方 allocator 拥有。
+pub const FrameDecoder = struct {
+    allocator: std.mem.Allocator,
+    max_frame_bytes: u32,
+    buffered: std.ArrayList(u8),
+
+    pub fn init(allocator: std.mem.Allocator, max_frame_bytes: u32) FrameDecoder {
+        return .{
+            .allocator = allocator,
+            .max_frame_bytes = max_frame_bytes,
+            .buffered = std.ArrayList(u8).init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *FrameDecoder) void {
+        self.buffered.deinit();
+    }
+
+    pub fn push(self: *FrameDecoder, bytes: []const u8) !void {
+        try self.buffered.appendSlice(bytes);
+        if (self.buffered.items.len >= 4) {
+            const len = std.mem.readInt(u32, self.buffered.items[0..4], .big);
+            if (len > self.max_frame_bytes) return error.FrameTooLarge;
+        }
+    }
+
+    pub fn next(self: *FrameDecoder, allocator: std.mem.Allocator) !?[]u8 {
+        if (self.buffered.items.len < 4) return null;
+        const len: usize = std.mem.readInt(u32, self.buffered.items[0..4], .big);
+        if (len > self.max_frame_bytes) return error.FrameTooLarge;
+        if (self.buffered.items.len - 4 < len) return null;
+        const frame = try allocator.dupe(u8, self.buffered.items[4 .. 4 + len]);
+        const consumed = 4 + len;
+        const remaining = self.buffered.items.len - consumed;
+        std.mem.copyForwards(u8, self.buffered.items[0..remaining], self.buffered.items[consumed..]);
+        self.buffered.shrinkRetainingCapacity(remaining);
+        return frame;
+    }
+};
+
+pub fn encodeFrame(allocator: std.mem.Allocator, payload: []const u8, max_frame_bytes: u32) ![]u8 {
+    if (payload.len > max_frame_bytes or payload.len > std.math.maxInt(u32)) return error.FrameTooLarge;
+    const result = try allocator.alloc(u8, payload.len + 4);
+    std.mem.writeInt(u32, result[0..4], @intCast(payload.len), .big);
+    @memcpy(result[4..], payload);
+    return result;
+}
+
+const Process = struct {
+    child: std.process.Child,
+    argv: []const []const u8,
+    job: if (builtin.os.tag == .windows) ?std.os.windows.HANDLE else void = if (builtin.os.tag == .windows) null else {},
+    reaped: bool = false,
+
+    fn init(allocator: std.mem.Allocator, path: []const u8) !Process {
+        const argv = try allocator.alloc([]const u8, 1);
+        argv[0] = path;
+        return .{ .child = std.process.Child.init(argv, allocator), .argv = argv };
+    }
+
+    fn deinit(self: *Process, allocator: std.mem.Allocator) void {
+        allocator.free(self.argv);
+    }
+
+    fn spawn(self: *Process, env: *const std.process.EnvMap) !void {
+        self.child.stdin_behavior = .Ignore;
+        self.child.stdout_behavior = .Ignore;
+        self.child.stderr_behavior = .Pipe;
+        self.child.env_map = env;
+
+        if (builtin.os.tag == .linux) {
+            try spawnLinuxWithPdeathsig(&self.child);
+        } else {
+            try self.child.spawn();
+        }
+
+        if (builtin.os.tag == .windows) {
+            const job = try createWindowsJob();
+            errdefer std.os.windows.CloseHandle(job);
+            if (windows_job.AssignProcessToJobObject(job, self.child.id) == 0) {
+                return error.ProcessProtectionFailed;
+            }
+            self.job = job;
+        }
+    }
+
+    /// 只检查退出状态；POSIX 下若已退出会同时 reap，finish() 不会再次 wait。
+    fn pollExit(self: *Process) bool {
+        if (self.reaped or self.child.term != null) return true;
+        if (builtin.os.tag == .windows) {
+            std.os.windows.WaitForSingleObjectEx(self.child.id, 0, false) catch |err| switch (err) {
+                error.WaitTimeOut => return false,
+                else => return true,
+            };
+            return true;
+        } else {
+            const result = posix.waitpid(self.child.id, posix.W.NOHANG);
+            if (result.pid == 0) return false;
+            if (result.pid != self.child.id) return false;
+            self.child.term = statusToTerm(result.status);
+            self.reaped = true;
+            return true;
+        }
+    }
+
+    fn terminate(self: *Process) void {
+        if (self.pollExit()) return;
+        if (builtin.os.tag == .windows) {
+            if (self.job) |job| {
+                _ = windows_job.TerminateJobObject(job, 1);
+            } else {
+                std.os.windows.TerminateProcess(self.child.id, 1) catch {};
+            }
+        } else {
+            posix.kill(self.child.id, posix.SIG.KILL) catch {};
+        }
+    }
+
+    fn finish(self: *Process) void {
+        if (!self.reaped) {
+            _ = self.child.wait() catch null;
+            self.reaped = true;
+        } else if (builtin.os.tag != .windows) {
+            if (self.child.stdin) |*file| {
+                file.close();
+                self.child.stdin = null;
+            }
+            if (self.child.stdout) |*file| {
+                file.close();
+                self.child.stdout = null;
+            }
+            if (self.child.stderr) |*file| {
+                file.close();
+                self.child.stderr = null;
+            }
+        }
+        if (builtin.os.tag == .windows) {
+            if (self.job) |job| std.os.windows.CloseHandle(job);
+            self.job = null;
+        }
+    }
+};
+
+fn statusToTerm(status: u32) std.process.Child.Term {
+    return if (posix.W.IFEXITED(status))
+        .{ .Exited = posix.W.EXITSTATUS(status) }
+    else if (posix.W.IFSIGNALED(status))
+        .{ .Signal = posix.W.TERMSIG(status) }
+    else if (posix.W.IFSTOPPED(status))
+        .{ .Stopped = posix.W.STOPSIG(status) }
+    else
+        .{ .Unknown = status };
+}
+
+/// std.process.Child 没有 pre-exec hook；这里仅实现本模块需要的 stdio/env，
+/// 并在 exec 前设置 PDEATHSIG。所有分配均在 fork 前完成。
+fn spawnLinuxWithPdeathsig(child: *std.process.Child) !void {
+    if (builtin.os.tag != .linux) unreachable;
+    var arena_state = std.heap.ArenaAllocator.init(child.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const argv_buf = try arena.allocSentinel(?[*:0]const u8, child.argv.len, null);
+    for (child.argv, 0..) |arg, i| argv_buf[i] = (try arena.dupeZ(u8, arg)).ptr;
+    const envp = try std.process.createEnvironFromMap(arena, child.env_map.?, .{});
+    const pipe_flags: posix.O = .{ .CLOEXEC = true };
+    const stderr_pipe = try posix.pipe2(pipe_flags);
+    errdefer {
+        posix.close(stderr_pipe[0]);
+        posix.close(stderr_pipe[1]);
+    }
+    const dev_null = try posix.openZ("/dev/null", .{ .ACCMODE = .RDWR }, 0);
+    errdefer posix.close(dev_null);
+    const parent_pid = std.os.linux.getpid();
+
+    const pid = try posix.fork();
+    if (pid == 0) {
+        _ = posix.prctl(.SET_PDEATHSIG, .{posix.SIG.KILL}) catch posix.exit(126);
+        if (std.os.linux.getppid() != parent_pid) posix.exit(126);
+        posix.dup2(dev_null, posix.STDIN_FILENO) catch posix.exit(126);
+        posix.dup2(dev_null, posix.STDOUT_FILENO) catch posix.exit(126);
+        posix.dup2(stderr_pipe[1], posix.STDERR_FILENO) catch posix.exit(126);
+        posix.execvpeZ(argv_buf[0].?, argv_buf.ptr, envp.ptr) catch posix.exit(127);
+    }
+
+    posix.close(stderr_pipe[1]);
+    posix.close(dev_null);
+    child.id = pid;
+    child.term = null;
+    child.err_pipe = null;
+    child.stdin = null;
+    child.stdout = null;
+    child.stderr = .{ .handle = stderr_pipe[0] };
+}
+
+const windows_job = struct {
+    const BasicLimit = extern struct {
+        PerProcessUserTimeLimit: i64 = 0,
+        PerJobUserTimeLimit: i64 = 0,
+        LimitFlags: u32 = 0,
+        MinimumWorkingSetSize: usize = 0,
+        MaximumWorkingSetSize: usize = 0,
+        ActiveProcessLimit: u32 = 0,
+        Affinity: usize = 0,
+        PriorityClass: u32 = 0,
+        SchedulingClass: u32 = 0,
+    };
+    const IoCounters = extern struct {
+        ReadOperationCount: u64 = 0,
+        WriteOperationCount: u64 = 0,
+        OtherOperationCount: u64 = 0,
+        ReadTransferCount: u64 = 0,
+        WriteTransferCount: u64 = 0,
+        OtherTransferCount: u64 = 0,
+    };
+    const ExtendedLimit = extern struct {
+        BasicLimitInformation: BasicLimit = .{},
+        IoInfo: IoCounters = .{},
+        ProcessMemoryLimit: usize = 0,
+        JobMemoryLimit: usize = 0,
+        PeakProcessMemoryUsed: usize = 0,
+        PeakJobMemoryUsed: usize = 0,
+    };
+
+    extern "kernel32" fn CreateJobObjectW(?*const anyopaque, ?[*:0]const u16) callconv(.winapi) ?std.os.windows.HANDLE;
+    extern "kernel32" fn SetInformationJobObject(std.os.windows.HANDLE, c_int, *const anyopaque, u32) callconv(.winapi) std.os.windows.BOOL;
+    extern "kernel32" fn AssignProcessToJobObject(std.os.windows.HANDLE, std.os.windows.HANDLE) callconv(.winapi) std.os.windows.BOOL;
+    extern "kernel32" fn TerminateJobObject(std.os.windows.HANDLE, u32) callconv(.winapi) std.os.windows.BOOL;
+};
+
+fn createWindowsJob() !std.os.windows.HANDLE {
+    if (builtin.os.tag != .windows) unreachable;
+    const job = windows_job.CreateJobObjectW(null, null) orelse return error.ProcessProtectionFailed;
+    errdefer std.os.windows.CloseHandle(job);
+    var info: windows_job.ExtendedLimit = .{};
+    info.BasicLimitInformation.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if (windows_job.SetInformationJobObject(job, 9, &info, @sizeOf(windows_job.ExtendedLimit)) == 0) {
+        return error.ProcessProtectionFailed;
+    }
+    return job;
+}
+
+const Core = struct {
+    allocator: std.mem.Allocator,
+    sidecar_path: []u8,
+    config_path: []u8,
+    request_timeout_ms: u64,
+    max_frame_bytes: u32,
+
+    mutex: std.Thread.Mutex = .{},
+    condition: std.Thread.Condition = .{},
+    writer_mutex: std.Thread.Mutex = .{},
+    pending: std.AutoHashMap(RequestKey, *Pending),
+    next_id: u64 = 1,
+    refs: usize = 1,
+    stopping: bool = false,
+    ready: bool = false,
+    disconnected: bool = false,
+    epoch: u64 = 0,
+    stream: ?std.net.Stream = null,
+    listener: ?std.net.Server = null,
+    process: ?*Process = null,
+    reader_thread: ?std.Thread = null,
+    stderr_thread: ?std.Thread = null,
+    monitor_thread: ?std.Thread = null,
+    last_recv_ms: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    current_token: [64]u8 = [_]u8{0} ** 64,
+
+    restart_times: [6]i64 = [_]i64{0} ** 6,
+    restart_count: usize = 0,
+    restart_index: usize = 0,
+    restart_delay_ms: u64 = 250,
+
+    stderr_window_ms: i64 = 0,
+    stderr_lines: u32 = 0,
+    stderr_suppressed: u32 = 0,
+
+    fn create(allocator: std.mem.Allocator, options: Options) !*Core {
+        if (options.max_frame_bytes == 0) return error.InvalidFrameLimit;
+        if (options.request_timeout_ms == 0) return error.InvalidTimeout;
+        const path = if (options.sidecar_path.len == 0)
+            try defaultSidecarPath(allocator)
+        else
+            try allocator.dupe(u8, options.sidecar_path);
+        errdefer allocator.free(path);
+        const config = try allocator.dupe(u8, options.config_path);
+        errdefer allocator.free(config);
+        const self = try allocator.create(Core);
+        self.* = .{
+            .allocator = allocator,
+            .sidecar_path = path,
+            .config_path = config,
+            .request_timeout_ms = options.request_timeout_ms,
+            .max_frame_bytes = options.max_frame_bytes,
+            .pending = std.AutoHashMap(RequestKey, *Pending).init(allocator),
+            .next_id = std.crypto.random.int(u64),
+        };
+        return self;
+    }
+
+    fn acquire(self: *Core) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.stopping) return error.SidecarUnavailable;
+        self.refs += 1;
+    }
+
+    fn release(self: *Core) void {
+        self.mutex.lock();
+        std.debug.assert(self.refs > 0);
+        self.refs -= 1;
+        const destroy = self.refs == 0;
+        self.mutex.unlock();
+        if (!destroy) return;
+        std.debug.assert(self.pending.count() == 0);
+        self.pending.deinit();
+        self.allocator.free(self.sidecar_path);
+        self.allocator.free(self.config_path);
+        const allocator = self.allocator;
+        allocator.destroy(self);
+    }
+
+    fn isStopping(self: *Core) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.stopping;
+    }
+
+    fn stop(self: *Core) void {
+        self.mutex.lock();
+        if (!self.stopping) {
+            self.stopping = true;
+            self.failAllPendingLocked();
+        }
+        const stream = self.stream;
+        self.condition.broadcast();
+        self.mutex.unlock();
+
+        if (self.monitor_thread == null) {
+            if (stream) |s| posix.shutdown(s.handle, .both) catch {};
+        }
+        if (self.monitor_thread) |thread| {
+            thread.join();
+            self.monitor_thread = null;
+        } else {
+            self.cleanupSession(null);
+        }
+        self.release();
+    }
+
+    fn startThreadsInitial(self: *Core) !void {
+        self.stderr_thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, stderrMain, .{ self, self.process.?.child.stderr.? });
+        errdefer {
+            self.process.?.terminate();
+            self.stderr_thread.?.join();
+            self.stderr_thread = null;
+        }
+        self.reader_thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, readerMain, .{ self, self.stream.?, self.epoch });
+        errdefer {
+            posix.shutdown(self.stream.?.handle, .both) catch {};
+            self.reader_thread.?.join();
+            self.reader_thread = null;
+        }
+        self.monitor_thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, monitorMain, .{self});
+    }
+
+    fn startIoThreads(self: *Core) !void {
+        self.stderr_thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, stderrMain, .{ self, self.process.?.child.stderr.? });
+        errdefer {
+            self.process.?.terminate();
+            self.stderr_thread.?.join();
+            self.stderr_thread = null;
+        }
+        self.reader_thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, readerMain, .{ self, self.stream.?, self.epoch });
+    }
+
+    fn nextIdLocked(self: *Core) RequestKey {
+        while (true) {
+            const id = self.next_id;
+            self.next_id +%= 1;
+            if (self.next_id == 0) self.next_id = 1;
+            const key = RequestKey{ .epoch = self.epoch, .id = id };
+            if (!self.pending.contains(key)) return key;
+        }
+    }
+
+    fn markDisconnected(self: *Core, epoch: u64) void {
+        self.mutex.lock();
+        if (self.epoch == epoch) {
+            self.disconnected = true;
+            self.ready = false;
+            self.failAllPendingLocked();
+        }
+        self.condition.broadcast();
+        self.mutex.unlock();
+    }
+
+    fn recordRestart(self: *Core, now: i64) void {
+        self.restart_times[self.restart_index] = now;
+        self.restart_index = (self.restart_index + 1) % self.restart_times.len;
+        self.restart_count = @min(self.restart_count + 1, self.restart_times.len);
+    }
+
+    fn restartThrottleMs(self: *Core, now: i64) u64 {
+        if (self.restart_count < self.restart_times.len) return 0;
+        const until = self.restart_times[self.restart_index] + 60 * std.time.ms_per_s;
+        return if (until > now) @intCast(until - now) else 0;
+    }
+
+    fn waitInterruptible(self: *Core, duration_ms: u64) bool {
+        const deadline = std.time.milliTimestamp() + @as(i64, @intCast(duration_ms));
+        while (!self.isStopping()) {
+            const now = std.time.milliTimestamp();
+            if (now >= deadline) return true;
+            const wait_ms: i64 = @min(@as(i64, 50), deadline - now);
+            std.time.sleep(@intCast(wait_ms * std.time.ns_per_ms));
+        }
+        return false;
+    }
+
+    fn startSession(self: *Core) !void {
+        if (self.isStopping()) return error.SidecarUnavailable;
+        self.epoch +%= 1;
+        if (self.epoch == 0) self.epoch = 1;
+        const epoch = self.epoch;
+        self.disconnected = false;
+
+        var random_token: [32]u8 = undefined;
+        std.crypto.random.bytes(&random_token);
+        const token = std.fmt.bytesToHex(random_token, .lower);
+        defer {
+            @memset(&random_token, 0);
+            @memset(@constCast(&token), 0);
+        }
+        self.mutex.lock();
+        self.current_token = token;
+        self.mutex.unlock();
+
+        var server = try std.net.Address.listen(std.net.Address.initIp4(.{ 127, 0, 0, 1 }, 0), .{ .kernel_backlog = 1 });
+        self.listener = server;
+        const address_text = try std.fmt.allocPrint(self.allocator, "127.0.0.1:{d}", .{server.listen_address.getPort()});
+        defer self.allocator.free(address_text);
+
+        var env = try std.process.getEnvMap(self.allocator);
+        defer {
+            var it = env.iterator();
+            while (it.next()) |entry| {
+                if (std.mem.eql(u8, entry.key_ptr.*, "WASI_HOST_P2P_IPC_TOKEN")) {
+                    @memset(@constCast(entry.value_ptr.*), 0);
+                }
+            }
+            env.deinit();
+        }
+        try env.put("WASI_HOST_P2P_IPC_ADDR", address_text);
+        try env.put("WASI_HOST_P2P_IPC_TOKEN", &token);
+        try env.put("WASI_HOST_P2P_CONFIG", self.config_path);
+
+        const process = try self.allocator.create(Process);
+        process.* = try Process.init(self.allocator, self.sidecar_path);
+        self.process = process;
+        self.recordRestart(std.time.milliTimestamp());
+        try process.spawn(&env);
+
+        const deadline = std.time.milliTimestamp() + @as(i64, @intCast(self.request_timeout_ms));
+        const connection = try self.acceptWithDeadline(deadline);
+        server.deinit();
+        self.listener = null;
+        const stream = connection.stream;
+        self.stream = stream;
+        try setNonblocking(stream.handle);
+        try self.handshake(stream, epoch, &token, deadline);
+
+        self.mutex.lock();
+        self.ready = true;
+        self.last_recv_ms.store(@intCast(std.time.milliTimestamp()), .release);
+        self.condition.broadcast();
+        self.mutex.unlock();
+    }
+
+    fn acceptWithDeadline(self: *Core, deadline: i64) !std.net.Server.Connection {
+        while (true) {
+            if (self.isStopping()) return error.SidecarUnavailable;
+            if (self.process) |process| if (process.pollExit()) return error.SidecarUnavailable;
+            const now = std.time.milliTimestamp();
+            if (now >= deadline) return error.Timeout;
+            var fds = [_]posix.pollfd{.{
+                .fd = self.listener.?.stream.handle,
+                .events = posix.POLL.IN,
+                .revents = 0,
+            }};
+            const wait_ms: i32 = @intCast(@min(@as(i64, 50), deadline - now));
+            _ = try posix.poll(&fds, wait_ms);
+            if ((fds[0].revents & posix.POLL.IN) != 0) return self.listener.?.accept();
+            if ((fds[0].revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0) return error.SidecarUnavailable;
+        }
+    }
+
+    fn handshake(self: *Core, stream: std.net.Stream, epoch: u64, token: *const [64]u8, deadline: i64) !void {
+        const hello_frame = try readFrameDeadline(self.allocator, stream, self.max_frame_bytes, deadline);
+        defer self.allocator.free(hello_frame);
+        var hello_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer hello_arena.deinit();
+        const hello = std.json.parseFromSlice(Hello, hello_arena.allocator(), hello_frame, .{ .ignore_unknown_fields = true }) catch return error.ProtocolError;
+        if (hello.value.v != protocol_version or
+            !std.mem.eql(u8, hello.value.type, "hello") or
+            !std.mem.eql(u8, hello.value.network_protocol, network_protocol) or
+            hello.value.sidecar_version.len == 0 or
+            hello.value.token.len != token.len)
+        {
+            return error.ProtocolError;
+        }
+        const supplied: *const [64]u8 = hello.value.token[0..64];
+        if (!std.crypto.timing_safe.eql([64]u8, supplied.*, token.*)) return error.InvalidToken;
+
+        const hello_ok = try std.json.stringifyAlloc(self.allocator, HelloOk{ .v = 1, .type = "hello_ok", .epoch = epoch }, .{});
+        defer self.allocator.free(hello_ok);
+        try writeFrameDeadline(stream, hello_ok, self.max_frame_bytes, deadline);
+
+        const ready_frame = try readFrameDeadline(self.allocator, stream, self.max_frame_bytes, deadline);
+        defer self.allocator.free(ready_frame);
+        var ready_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer ready_arena.deinit();
+        const ready = std.json.parseFromSlice(Ready, ready_arena.allocator(), ready_frame, .{ .ignore_unknown_fields = true }) catch return error.ProtocolError;
+        if (ready.value.v != protocol_version or
+            ready.value.epoch != epoch or
+            !std.mem.eql(u8, ready.value.type, "ready") or
+            ready.value.peer_id.len == 0)
+        {
+            return error.ProtocolError;
+        }
+    }
+
+    fn cleanupSession(self: *Core, graceful_deadline: ?i64) void {
+        self.mutex.lock();
+        self.ready = false;
+        self.disconnected = true;
+        self.failAllPendingLocked();
+        self.writer_mutex.lock();
+        const stream = self.stream;
+        self.stream = null;
+        self.mutex.unlock();
+        if (stream) |s| posix.shutdown(s.handle, .both) catch {};
+        self.writer_mutex.unlock();
+        self.condition.broadcast();
+
+        if (self.reader_thread) |thread| {
+            thread.join();
+            self.reader_thread = null;
+        }
+        if (stream) |s| s.close();
+
+        if (self.process) |process| {
+            if (graceful_deadline) |deadline| {
+                while (!process.pollExit() and std.time.milliTimestamp() < deadline) {
+                    std.time.sleep(25 * std.time.ns_per_ms);
+                }
+            }
+            if (!process.pollExit()) process.terminate();
+            if (self.stderr_thread) |thread| {
+                thread.join();
+                self.stderr_thread = null;
+            }
+            process.finish();
+            process.deinit(self.allocator);
+            self.allocator.destroy(process);
+            self.process = null;
+        }
+        if (self.listener) |*listener| {
+            listener.deinit();
+            self.listener = null;
+        }
+        self.mutex.lock();
+        @memset(&self.current_token, 0);
+        self.condition.broadcast();
+        self.mutex.unlock();
+    }
+
+    fn failAllPendingLocked(self: *Core) void {
+        var it = self.pending.iterator();
+        while (it.next()) |entry| {
+            const pending = entry.value_ptr.*;
+            if (pending.outcome == .waiting) pending.outcome = .unavailable;
+        }
+    }
+};
+
+fn defaultSidecarPath(allocator: std.mem.Allocator) ![]u8 {
+    const dir = try std.fs.selfExeDirPathAlloc(allocator);
+    defer allocator.free(dir);
+    const name = if (builtin.os.tag == .windows) "wasi-host-p2pd.exe" else "wasi-host-p2pd";
+    return std.fs.path.join(allocator, &.{ dir, name });
+}
+
+fn setNonblocking(handle: posix.socket_t) !void {
+    if (builtin.os.tag == .windows) {
+        var mode: c_ulong = 1;
+        if (std.os.windows.ws2_32.ioctlsocket(handle, std.os.windows.ws2_32.FIONBIO, &mode) == std.os.windows.ws2_32.SOCKET_ERROR) {
+            return error.SidecarUnavailable;
+        }
+    } else {
+        const flags = try posix.fcntl(handle, posix.F.GETFL, 0);
+        // O_NONBLOCK = 0x800 on x86_64 Linux
+        _ = try posix.fcntl(handle, posix.F.SETFL, flags | @as(usize, 0x800));
+    }
+}
+
+fn remainingMs(deadline: i64) !u64 {
+    const remaining = deadline - std.time.milliTimestamp();
+    if (remaining <= 0) return error.Timeout;
+    return @intCast(remaining);
+}
+
+fn waitSocket(handle: posix.socket_t, events: i16, deadline: i64) !void {
+    var fds = [_]posix.pollfd{.{ .fd = handle, .events = events, .revents = 0 }};
+    const remaining = try remainingMs(deadline);
+    const wait_ms: i32 = @intCast(@min(remaining, std.math.maxInt(i32)));
+    _ = try posix.poll(&fds, wait_ms);
+    if ((fds[0].revents & (posix.POLL.ERR | posix.POLL.NVAL)) != 0) return error.SidecarUnavailable;
+    if ((fds[0].revents & events) == 0) {
+        if ((fds[0].revents & posix.POLL.HUP) != 0 and events == posix.POLL.IN) return;
+        return error.Timeout;
+    }
+}
+
+fn readSome(stream: std.net.Stream, buffer: []u8) !usize {
+    return posix.recv(stream.handle, buffer, 0) catch |err| switch (err) {
+        error.WouldBlock => error.WouldBlock,
+        else => error.SidecarUnavailable,
+    };
+}
+
+fn readExactDeadline(stream: std.net.Stream, output: []u8, deadline: i64) !void {
+    var offset: usize = 0;
+    while (offset < output.len) {
+        waitSocket(stream.handle, posix.POLL.IN, deadline) catch |err| return err;
+        const count = readSome(stream, output[offset..]) catch |err| switch (err) {
+            error.WouldBlock => continue,
+            else => |e| return e,
+        };
+        if (count == 0) return error.SidecarUnavailable;
+        offset += count;
+    }
+}
+
+fn readFrameDeadline(allocator: std.mem.Allocator, stream: std.net.Stream, max_frame_bytes: u32, deadline: i64) ![]u8 {
+    var header: [4]u8 = undefined;
+    try readExactDeadline(stream, &header, deadline);
+    const len = std.mem.readInt(u32, &header, .big);
+    if (len > max_frame_bytes) return error.FrameTooLarge;
+    const frame = try allocator.alloc(u8, len);
+    errdefer allocator.free(frame);
+    try readExactDeadline(stream, frame, deadline);
+    return frame;
+}
+
+fn writeFrameDeadline(stream: std.net.Stream, payload: []const u8, max_frame_bytes: u32, deadline: i64) !void {
+    var header: [4]u8 = undefined;
+    if (payload.len > max_frame_bytes or payload.len > std.math.maxInt(u32)) return error.FrameTooLarge;
+    std.mem.writeInt(u32, &header, @intCast(payload.len), .big);
+    var header_offset: usize = 0;
+    var payload_offset: usize = 0;
+    while (header_offset < 4 or payload_offset < payload.len) {
+        waitSocket(stream.handle, posix.POLL.OUT, deadline) catch |err| return err;
+        if (header_offset < 4) {
+            const count = posix.send(stream.handle, header[header_offset..], 0) catch |err| switch (err) {
+                error.WouldBlock => continue,
+                else => return error.SidecarUnavailable,
+            };
+            header_offset += count;
+        } else {
+            const count = posix.send(stream.handle, payload[payload_offset..], 0) catch |err| switch (err) {
+                error.WouldBlock => continue,
+                else => return error.SidecarUnavailable,
+            };
+            payload_offset += count;
+        }
+    }
+}
+
+fn routeFrame(core: *Core, connection_epoch: u64, frame: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(core.allocator);
+    defer arena.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), frame, .{}) catch return error.ProtocolError;
+    if (parsed.value != .object) return error.ProtocolError;
+    const object = parsed.value.object;
+    const version = object.get("v") orelse return error.ProtocolError;
+    if (version != .integer or version.integer != protocol_version) return error.ProtocolError;
+
+    const epoch_value = object.get("epoch");
+    if (epoch_value) |value| {
+        if (value != .integer or value.integer < 0) return error.ProtocolError;
+        if (@as(u64, @intCast(value.integer)) != connection_epoch) return; // 旧 epoch 或迟到响应
+    }
+
+    const id_value = object.get("id") orelse {
+        // state/log 等异步通知没有 id，只分流，不关联任何 pending。
+        if (object.get("type")) |kind| {
+            if (kind == .string and (std.mem.eql(u8, kind.string, "state") or std.mem.eql(u8, kind.string, "log"))) return;
+        }
+        return;
+    };
+    if (id_value != .integer or id_value.integer < 0) return error.ProtocolError;
+    if (epoch_value == null) return error.ProtocolError;
+    const key = RequestKey{ .epoch = connection_epoch, .id = @intCast(id_value.integer) };
+
+    core.mutex.lock();
+    const pending = core.pending.get(key) orelse {
+        core.mutex.unlock();
+        return; // 超时后或从未识别的 id
+    };
+    if (pending.outcome != .waiting) {
+        core.mutex.unlock();
+        return;
+    }
+    core.mutex.unlock();
+
+    if (object.get("result")) |result| {
+        const payload = try std.json.stringifyAlloc(core.allocator, result, .{});
+        core.mutex.lock();
+        if (core.pending.get(key)) |current| {
+            if (current == pending and current.outcome == .waiting) {
+                current.payload = payload;
+                current.outcome = .response;
+            } else {
+                core.allocator.free(payload);
+            }
+        } else {
+            core.allocator.free(payload);
+        }
+        core.condition.broadcast();
+        core.mutex.unlock();
+        return;
+    }
+    if (object.get("error")) |rpc_error| {
+        if (rpc_error != .object) return error.ProtocolError;
+        const code = rpc_error.object.get("code") orelse return error.ProtocolError;
+        const message = rpc_error.object.get("message") orelse return error.ProtocolError;
+        if ((code != .string and code != .integer) or message != .string) return error.ProtocolError;
+        core.mutex.lock();
+        if (core.pending.get(key)) |current| {
+            if (current == pending and current.outcome == .waiting) current.outcome = .remote_error;
+        }
+        core.condition.broadcast();
+        core.mutex.unlock();
+        return;
+    }
+    return error.ProtocolError;
+}
+
+fn readerMain(core: *Core, stream: std.net.Stream, epoch: u64) void {
+    var decoder = FrameDecoder.init(core.allocator, core.max_frame_bytes);
+    defer decoder.deinit();
+    var buffer: [16 * 1024]u8 = undefined;
+    while (!core.isStopping()) {
+        var fds = [_]posix.pollfd{.{ .fd = stream.handle, .events = posix.POLL.IN, .revents = 0 }};
+        const count = posix.poll(&fds, 100) catch break;
+        if (count == 0) continue;
+        if ((fds[0].revents & (posix.POLL.ERR | posix.POLL.NVAL)) != 0) break;
+        if ((fds[0].revents & posix.POLL.IN) == 0) {
+            if ((fds[0].revents & posix.POLL.HUP) != 0) break;
+            continue;
+        }
+        const read_count = readSome(stream, &buffer) catch |err| switch (err) {
+            error.WouldBlock => continue,
+            else => break,
+        };
+        if (read_count == 0) break;
+        core.last_recv_ms.store(@intCast(std.time.milliTimestamp()), .release);
+        decoder.push(buffer[0..read_count]) catch break;
+        while (true) {
+            const maybe_frame = decoder.next(core.allocator) catch return core.markDisconnected(epoch);
+            const frame = maybe_frame orelse break;
+            defer core.allocator.free(frame);
+            routeFrame(core, epoch, frame) catch return core.markDisconnected(epoch);
+        }
+    }
+    core.markDisconnected(epoch);
+}
+
+fn stderrMain(core: *Core, file: std.fs.File) void {
+    var read_buffer: [4096]u8 = undefined;
+    var line: [4096]u8 = undefined;
+    var line_len: usize = 0;
+    var discarding = false;
+    while (true) {
+        const count = file.read(&read_buffer) catch break;
+        if (count == 0) break;
+        for (read_buffer[0..count]) |byte| {
+            if (byte == '\n') {
+                if (!discarding and line_len > 0) emitStderrLine(core, line[0..line_len]);
+                line_len = 0;
+                discarding = false;
+            } else if (!discarding) {
+                if (line_len == line.len) {
+                    emitStderrLine(core, line[0..]);
+                    line_len = 0;
+                    discarding = true;
+                } else {
+                    line[line_len] = byte;
+                    line_len += 1;
+                }
+            }
+        }
+    }
+    if (!discarding and line_len > 0) emitStderrLine(core, line[0..line_len]);
+}
+
+fn emitStderrLine(core: *Core, raw_line: []const u8) void {
+    core.mutex.lock();
+    const now = std.time.milliTimestamp();
+    if (now - core.stderr_window_ms >= 1000) {
+        core.stderr_window_ms = now;
+        core.stderr_lines = 0;
+        if (core.stderr_suppressed > 0) {
+            std.log.warn("sidecar stderr: suppressed {d} lines", .{core.stderr_suppressed});
+            core.stderr_suppressed = 0;
+        }
+    }
+    if (core.stderr_lines >= 8) {
+        core.stderr_suppressed += 1;
+        core.mutex.unlock();
+        return;
+    }
+    core.stderr_lines += 1;
+    const token = core.current_token;
+    core.mutex.unlock();
+
+    const line = std.mem.trimRight(u8, raw_line, "\r");
+    if (std.mem.indexOf(u8, line, &token)) |index| {
+        std.log.warn("sidecar stderr: {s}[redacted]{s}", .{ line[0..index], line[index + token.len ..] });
+    } else {
+        std.log.warn("sidecar stderr: {s}", .{line});
+    }
+}
+
+fn monitorMain(core: *Core) void {
+    var session_started = std.time.milliTimestamp();
+    var next_heartbeat = session_started + 15 * std.time.ms_per_s;
+    while (true) {
+        if (core.isStopping()) {
+            const deadline = std.time.milliTimestamp() + 1000;
+            if (core.ready) {
+                const result = call(core, "shutdown", "{}", 1000, true) catch null;
+                if (result) |payload| core.allocator.free(payload);
+            }
+            core.cleanupSession(deadline);
+            return;
+        }
+
+        var should_restart = core.disconnected;
+        if (!should_restart and core.process != null and core.process.?.pollExit()) should_restart = true;
+        const now = std.time.milliTimestamp();
+        if (!should_restart and core.ready and now >= next_heartbeat) {
+            const ping_result = call(core, "ping", "{}", @min(core.request_timeout_ms, 3000), true) catch null;
+            if (ping_result) |payload| {
+                defer core.allocator.free(payload);
+                var arena = std.heap.ArenaAllocator.init(core.allocator);
+                defer arena.deinit();
+                const parsed = std.json.parseFromSlice(OkResult, arena.allocator(), payload, .{}) catch null;
+                if (parsed == null or !parsed.?.value.ok) {
+                    core.markDisconnected(core.epoch);
+                    should_restart = true;
+                }
+            } else {
+                core.markDisconnected(core.epoch);
+                should_restart = true;
+            }
+            next_heartbeat = std.time.milliTimestamp() + 15 * std.time.ms_per_s;
+        }
+        if (!should_restart) {
+            std.time.sleep(50 * std.time.ns_per_ms);
+            continue;
+        }
+
+        if (now - session_started >= 60 * std.time.ms_per_s) core.restart_delay_ms = 250;
+        core.cleanupSession(null);
+        if (core.isStopping()) return;
+        if (!core.waitInterruptible(core.restart_delay_ms)) return;
+        const throttle = core.restartThrottleMs(std.time.milliTimestamp());
+        if (throttle > 0 and !core.waitInterruptible(throttle)) return;
+        core.restart_delay_ms = @min(core.restart_delay_ms * 2, 5000);
+
+        core.startSession() catch {
+            core.cleanupSession(null);
+            session_started = std.time.milliTimestamp();
+            next_heartbeat = session_started + 15 * std.time.ms_per_s;
+            continue;
+        };
+        core.startIoThreads() catch {
+            core.cleanupSession(null);
+            session_started = std.time.milliTimestamp();
+            next_heartbeat = session_started + 15 * std.time.ms_per_s;
+            continue;
+        };
+        session_started = std.time.milliTimestamp();
+        next_heartbeat = session_started + 15 * std.time.ms_per_s;
+    }
+}
+
+fn call(core: *Core, method: []const u8, params_json: []const u8, timeout_ms: u64, internal: bool) anyerror![]u8 {
+    if (!internal) try core.acquire();
+    defer if (!internal) core.release();
+    const deadline = std.time.milliTimestamp() + @as(i64, @intCast(timeout_ms));
+    var pending = Pending{};
+    var key: ?RequestKey = null;
+    defer {
+        if (key) |request_key| {
+            core.mutex.lock();
+            if (core.pending.get(request_key)) |current| {
+                if (current == &pending) _ = core.pending.remove(request_key);
+            }
+            core.mutex.unlock();
+        }
+        if (pending.payload) |payload| core.allocator.free(payload);
+    }
+
+    while (true) {
+        core.mutex.lock();
+        if (core.stopping and !internal) {
+            core.mutex.unlock();
+            return error.SidecarUnavailable;
+        }
+        if (!core.ready) {
+            const remaining = remainingMs(deadline) catch {
+                core.mutex.unlock();
+                return error.Timeout;
+            };
+            const wait_ms: u64 = @min(remaining, @as(u64, 100));
+            const wait_ns: u64 = wait_ms * std.time.ns_per_ms;
+            core.condition.timedWait(&core.mutex, wait_ns) catch {};
+            core.mutex.unlock();
+            continue;
+        }
+
+        const request_key = core.nextIdLocked();
+        key = request_key;
+        core.pending.put(request_key, &pending) catch {
+            core.mutex.unlock();
+            return error.OutOfMemory;
+        };
+        const stream = core.stream.?;
+        core.writer_mutex.lock();
+
+        var request = std.ArrayList(u8).init(core.allocator);
+        defer request.deinit();
+        const writer = request.writer();
+        writer.print("{{\"v\":1,\"epoch\":{d},\"id\":{d},\"method\":", .{ request_key.epoch, request_key.id }) catch {
+            core.writer_mutex.unlock();
+            core.mutex.unlock();
+            return error.OutOfMemory;
+        };
+        std.json.stringify(method, .{}, writer) catch {
+            core.writer_mutex.unlock();
+            core.mutex.unlock();
+            return error.OutOfMemory;
+        };
+        writer.print(",\"params\":{s},\"deadline_ms\":{d}}}", .{ params_json, @as(u64, @intCast(@max(deadline, 0))) }) catch {
+            core.writer_mutex.unlock();
+            core.mutex.unlock();
+            return error.OutOfMemory;
+        };
+        writeFrameDeadline(stream, request.items, core.max_frame_bytes, deadline) catch |err| {
+            core.writer_mutex.unlock();
+            _ = core.pending.remove(request_key);
+            key = null;
+            core.ready = false;
+            core.disconnected = true;
+            core.failAllPendingLocked();
+            core.condition.broadcast();
+            core.mutex.unlock();
+            return if (err == error.Timeout) error.Timeout else error.SidecarUnavailable;
+        };
+        core.writer_mutex.unlock();
+        core.mutex.unlock();
+        break;
+    }
+
+    while (true) {
+        core.mutex.lock();
+        switch (pending.outcome) {
+            .response => {
+                const payload = pending.payload.?;
+                pending.payload = null;
+                if (key) |request_key| _ = core.pending.remove(request_key);
+                key = null;
+                core.mutex.unlock();
+                return payload;
+            },
+            .remote_error => {
+                core.mutex.unlock();
+                return error.RemoteError;
+            },
+            .unavailable => {
+                core.mutex.unlock();
+                return error.SidecarUnavailable;
+            },
+            .waiting => {
+                const remaining = remainingMs(deadline) catch {
+                    if (key) |request_key| _ = core.pending.remove(request_key);
+                    key = null;
+                    core.mutex.unlock();
+                    return error.Timeout;
+                };
+                const wait_ms: u64 = @min(remaining, @as(u64, 100));
+                const wait_ns: u64 = wait_ms * std.time.ns_per_ms;
+                core.condition.timedWait(&core.mutex, wait_ns) catch {};
+                core.mutex.unlock();
+            },
+        }
+    }
+}
+
+fn stateFn(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror!NodeState {
+    const core: *Core = @ptrCast(@alignCast(ctx));
+    const payload = try call(core, "state", "{}", core.request_timeout_ms, false);
+    defer core.allocator.free(payload);
+    var arena = std.heap.ArenaAllocator.init(core.allocator);
+    defer arena.deinit();
+    const parsed = std.json.parseFromSlice(StateWire, arena.allocator(), payload, .{ .ignore_unknown_fields = true }) catch return error.ProtocolError;
+    const wire = parsed.value;
+    const management_id = try allocator.dupe(u8, wire.management_id);
+    errdefer allocator.free(management_id);
+    const peer_id = try allocator.dupe(u8, wire.peer_id);
+    errdefer allocator.free(peer_id);
+    const public_key_hex = try allocator.dupe(u8, wire.public_key_hex);
+    errdefer allocator.free(public_key_hex);
+    const listen_addrs = try dupeStrings(allocator, wire.listen_addrs);
+    errdefer freeStrings(allocator, listen_addrs);
+    const external_addrs = try dupeStrings(allocator, wire.external_addrs);
+    errdefer freeStrings(allocator, external_addrs);
+    const autonat_status = try allocator.dupe(u8, wire.autonat_status);
+    errdefer allocator.free(autonat_status);
+    const relay_peer_id = if (wire.relay_peer_id) |peer| try allocator.dupe(u8, peer) else null;
+    errdefer if (relay_peer_id) |peer| allocator.free(peer);
+    return .{
+        .management_id = management_id,
+        .peer_id = peer_id,
+        .public_key_hex = public_key_hex,
+        .listen_addrs = listen_addrs,
+        .external_addrs = external_addrs,
+        .connected_peers = wire.connected_peers,
+        .routing_peers = wire.routing_peers,
+        .store_count = wire.store_count,
+        .autonat_status = autonat_status,
+        .relay_peer_id = relay_peer_id,
+        .relay_reservation = wire.relay_reservation,
+        .epoch = wire.epoch,
+    };
+}
+
+fn dupeStrings(allocator: std.mem.Allocator, values: []const []const u8) ![][]u8 {
+    const result = try allocator.alloc([]u8, values.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (result[0..initialized]) |value| allocator.free(value);
+        allocator.free(result);
+    }
+    for (values, 0..) |value, i| {
+        result[i] = try allocator.dupe(u8, value);
+        initialized += 1;
+    }
+    return result;
+}
+
+fn freeStrings(allocator: std.mem.Allocator, values: [][]u8) void {
+    for (values) |value| allocator.free(value);
+    allocator.free(values);
+}
+
+fn dhtGetFn(ctx: *anyopaque, allocator: std.mem.Allocator, key: []const u8) anyerror!?DhtEntry {
+    const core: *Core = @ptrCast(@alignCast(ctx));
+    const params = try std.json.stringifyAlloc(core.allocator, .{ .key = key }, .{});
+    defer core.allocator.free(params);
+    const payload = try call(core, "get", params, core.request_timeout_ms, false);
+    defer core.allocator.free(payload);
+    var arena = std.heap.ArenaAllocator.init(core.allocator);
+    defer arena.deinit();
+    const parsed = std.json.parseFromSlice(GetResult, arena.allocator(), payload, .{ .ignore_unknown_fields = true }) catch return error.ProtocolError;
+    const maybe_entry = parsed.value.entry orelse return null;
+    if (!maybe_entry.found) return null;
+    const entry_key = try allocator.dupe(u8, maybe_entry.key);
+    errdefer allocator.free(entry_key);
+    const value = try allocator.dupe(u8, maybe_entry.value);
+    errdefer allocator.free(value);
+    const owner = try allocator.dupe(u8, maybe_entry.owner);
+    errdefer allocator.free(owner);
+    return DhtEntry{
+        .found = true,
+        .key = entry_key,
+        .value = value,
+        .owner = owner,
+        .permission = maybe_entry.permission,
+        .version = maybe_entry.version,
+    };
+}
+
+fn dhtPutFn(ctx: *anyopaque, key: []const u8, value: []const u8, owner: []const u8, permission: u8) anyerror!bool {
+    const core: *Core = @ptrCast(@alignCast(ctx));
+    const params = try std.json.stringifyAlloc(core.allocator, .{
+        .key = key,
+        .value = value,
+        .owner = owner,
+        .permission = permission,
+    }, .{});
+    defer core.allocator.free(params);
+    const payload = try call(core, "put", params, core.request_timeout_ms, false);
+    defer core.allocator.free(payload);
+    var arena = std.heap.ArenaAllocator.init(core.allocator);
+    defer arena.deinit();
+    const parsed = std.json.parseFromSlice(AcceptedResult, arena.allocator(), payload, .{ .ignore_unknown_fields = true }) catch return error.ProtocolError;
+    return parsed.value.accepted;
+}
+
+fn deinitFn(ctx: *anyopaque) void {
+    const core: *Core = @ptrCast(@alignCast(ctx));
+    core.stop();
+}
+
+const vtable: discovery_mod.Discovery.VTable = .{
+    .deinit = deinitFn,
+    .state = stateFn,
+    .dhtGet = dhtGetFn,
+    .dhtPut = dhtPutFn,
+};
+
+pub const SidecarDiscovery = struct {
+    core: *Core,
+
+    pub fn init(alloc: std.mem.Allocator, options: Options) !SidecarDiscovery {
+        const core = try Core.create(alloc, options);
+        errdefer core.stop();
+        try core.startSession();
+        errdefer core.cleanupSession(null);
+        try core.startThreadsInitial();
+        return .{ .core = core };
+    }
+
+    pub fn discovery(self: *SidecarDiscovery) discovery_mod.Discovery {
+        return .{ .ctx = @ptrCast(self.core), .vtable = &vtable };
+    }
+
+    pub fn deinit(self: *SidecarDiscovery) void {
+        self.core.stop();
+        self.* = undefined;
+    }
+};
+
+test "frame codec handles split and coalesced frames" {
+    const allocator = std.testing.allocator;
+    var decoder = FrameDecoder.init(allocator, 1024);
+    defer decoder.deinit();
+    const first = try encodeFrame(allocator, "{\"id\":1}", 1024);
+    defer allocator.free(first);
+    const second = try encodeFrame(allocator, "two", 1024);
+    defer allocator.free(second);
+    const joined = try std.mem.concat(allocator, u8, &.{ first, second });
+    defer allocator.free(joined);
+
+    try decoder.push(joined[0..2]);
+    try std.testing.expect((try decoder.next(allocator)) == null);
+    try decoder.push(joined[2..7]);
+    try std.testing.expect((try decoder.next(allocator)) == null);
+    try decoder.push(joined[7..]);
+    const decoded_first = (try decoder.next(allocator)).?;
+    defer allocator.free(decoded_first);
+    const decoded_second = (try decoder.next(allocator)).?;
+    defer allocator.free(decoded_second);
+    try std.testing.expectEqualStrings("{\"id\":1}", decoded_first);
+    try std.testing.expectEqualStrings("two", decoded_second);
+    try std.testing.expect((try decoder.next(allocator)) == null);
+
+    var oversized: [4]u8 = undefined;
+    std.mem.writeInt(u32, &oversized, 1025, .big);
+    try std.testing.expectError(error.FrameTooLarge, decoder.push(&oversized));
+}
+
+test "pending correlation ignores stale epoch and late responses" {
+    const allocator = std.testing.allocator;
+    const core = try Core.create(allocator, .{ .sidecar_path = "unused", .config_path = "" });
+    var owner = SidecarDiscovery{ .core = core };
+    defer owner.deinit();
+
+    var first = Pending{};
+    var second = Pending{};
+    const first_key = RequestKey{ .epoch = 7, .id = 11 };
+    const second_key = RequestKey{ .epoch = 7, .id = 12 };
+    try core.pending.put(first_key, &first);
+    try core.pending.put(second_key, &second);
+    defer {
+        core.mutex.lock();
+        _ = core.pending.remove(first_key);
+        _ = core.pending.remove(second_key);
+        core.mutex.unlock();
+        if (first.payload) |payload| allocator.free(payload);
+        if (second.payload) |payload| allocator.free(payload);
+    }
+
+    try routeFrame(core, 7, "{\"v\":1,\"epoch\":6,\"id\":11,\"result\":{\"ok\":true}}");
+    try routeFrame(core, 7, "{\"v\":1,\"epoch\":7,\"id\":999,\"result\":{\"ok\":true}}");
+    try routeFrame(core, 7, "{\"v\":1,\"epoch\":7,\"type\":\"state\",\"connected_peers\":2}");
+    try std.testing.expect(first.outcome == .waiting);
+    try routeFrame(core, 7, "{\"v\":1,\"epoch\":7,\"id\":12,\"result\":{\"n\":2}}");
+    try routeFrame(core, 7, "{\"v\":1,\"epoch\":7,\"id\":11,\"result\":{\"n\":1}}");
+    try std.testing.expect(second.outcome == .response);
+    try std.testing.expect(first.outcome == .response);
+    try std.testing.expectEqualStrings("{\"n\":1}", first.payload.?);
+    try std.testing.expectEqualStrings("{\"n\":2}", second.payload.?);
+
+    _ = core.pending.remove(first_key);
+    try routeFrame(core, 7, "{\"v\":1,\"epoch\":7,\"id\":11,\"result\":{\"n\":3}}");
+    try std.testing.expectEqualStrings("{\"n\":1}", first.payload.?);
+}
+
+const TestPid = if (builtin.os.tag == .windows) u32 else posix.pid_t;
+const test_windows = struct {
+    extern "kernel32" fn GetProcessId(std.os.windows.HANDLE) callconv(.winapi) u32;
+    extern "kernel32" fn OpenProcess(u32, std.os.windows.BOOL, u32) callconv(.winapi) ?std.os.windows.HANDLE;
+};
+
+fn testPid(process: *Process) TestPid {
+    if (builtin.os.tag == .windows) return test_windows.GetProcessId(process.child.id);
+    return process.child.id;
+}
+
+fn expectProcessStopped(pid: TestPid) !void {
+    if (builtin.os.tag == .windows) {
+        const handle = test_windows.OpenProcess(std.os.windows.SYNCHRONIZE, 0, pid) orelse return;
+        defer std.os.windows.CloseHandle(handle);
+        try std.os.windows.WaitForSingleObjectEx(handle, 0, false);
+    } else {
+        const result = posix.kill(pid, 0);
+        if (result) |_| return error.ProcessStillRunning else |err| switch (err) {
+            error.ProcessNotFound => {},
+            else => return err,
+        }
+    }
+}
+
+fn testConfig(allocator: std.mem.Allocator, directory: []const u8, name: []const u8, mode: []const u8) ![]u8 {
+    const path = try std.fs.path.join(allocator, &.{ directory, name });
+    errdefer allocator.free(path);
+    const file = try std.fs.cwd().createFile(path, .{});
+    defer file.close();
+    try file.writeAll(mode);
+    return path;
+}
+
+fn buildMockSidecar(allocator: std.mem.Allocator, directory: []const u8) ![]u8 {
+    // 相对项目根目录 tests/mock_sidecar.zig（zig build test 从项目根运行）
+    const source = try std.fs.path.resolve(allocator, &.{ ".", "tests", "mock_sidecar.zig" });
+    defer allocator.free(source);
+    const executable_name = if (builtin.os.tag == .windows) "mock-sidecar.exe" else "mock-sidecar";
+    const executable = try std.fs.path.join(allocator, &.{ directory, executable_name });
+    errdefer allocator.free(executable);
+    const emit = try std.fmt.allocPrint(allocator, "-femit-bin={s}", .{executable});
+    defer allocator.free(emit);
+    const result = try std.process.Child.run(.{
+        .allocator = allocator,
+        .argv = &.{ "zig", "build-exe", source, "-lc", emit },
+        .max_output_bytes = 1024 * 1024,
+    });
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
+    switch (result.term) {
+        .Exited => |code| if (code != 0) {
+            std.debug.print("mock build failed: {s}\n", .{result.stderr});
+            return error.MockBuildFailed;
+        },
+        else => return error.MockBuildFailed,
+    }
+    return executable;
+}
+
+const SlowWorker = struct {
+    iface: discovery_mod.Discovery,
+    entry: ?DhtEntry = null,
+    failure: ?anyerror = null,
+
+    fn run(self: *SlowWorker) void {
+        self.entry = self.iface.dhtGet(std.testing.allocator, "slow") catch |err| {
+            self.failure = err;
+            return;
+        };
+    }
+};
+
+fn testBasicMock(executable: []const u8, config: []const u8) !void {
+    var sidecar = try SidecarDiscovery.init(std.testing.allocator, .{
+        .sidecar_path = executable,
+        .config_path = config,
+        .request_timeout_ms = 2000,
+    });
+    var running = true;
+    defer if (running) sidecar.deinit();
+    const pid = testPid(sidecar.core.process.?);
+    var iface = sidecar.discovery();
+
+    var snapshot = try iface.state(std.testing.allocator);
+    defer snapshot.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u64, 1), snapshot.epoch);
+    try std.testing.expectEqualStrings("12D3KooWMock", snapshot.peer_id);
+    try std.testing.expectEqual(@as(usize, 2), snapshot.listen_addrs.len);
+    try std.testing.expectEqualStrings("/ip4/192.0.2.1/tcp/4001", snapshot.external_addrs[0]);
+    try std.testing.expectEqualStrings("12D3KooWRelay", snapshot.relay_peer_id.?);
+
+    var worker = SlowWorker{ .iface = iface };
+    const thread = try std.Thread.spawn(.{}, SlowWorker.run, .{&worker});
+    std.time.sleep(100 * std.time.ns_per_ms);
+    var fast = (try iface.dhtGet(std.testing.allocator, "fast")).?;
+    defer fast.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("value:fast", fast.value);
+    thread.join();
+    try std.testing.expect(worker.failure == null);
+    var slow = worker.entry.?;
+    defer slow.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("value:slow", slow.value);
+    try std.testing.expect(try iface.dhtPut("key", "value", "owner", 2));
+    try std.testing.expectError(error.RemoteError, iface.dhtGet(std.testing.allocator, "reject"));
+
+    sidecar.deinit();
+    running = false;
+    try expectProcessStopped(pid);
+}
+
+fn testBadTokenMock(executable: []const u8, config: []const u8) !void {
+    try std.testing.expectError(error.InvalidToken, SidecarDiscovery.init(std.testing.allocator, .{
+        .sidecar_path = executable,
+        .config_path = config,
+        .request_timeout_ms = 2000,
+    }));
+}
+
+fn testLateMock(executable: []const u8, config: []const u8) !void {
+    var sidecar = try SidecarDiscovery.init(std.testing.allocator, .{
+        .sidecar_path = executable,
+        .config_path = config,
+        .request_timeout_ms = 80,
+    });
+    defer sidecar.deinit();
+    var iface = sidecar.discovery();
+    try std.testing.expectError(error.Timeout, iface.dhtGet(std.testing.allocator, "late"));
+    std.time.sleep(300 * std.time.ns_per_ms);
+    var snapshot = try iface.state(std.testing.allocator);
+    defer snapshot.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u64, 1), snapshot.epoch);
+    try std.testing.expectEqual(@as(u32, 3), snapshot.connected_peers);
+}
+
+fn testCrashRestartMock(executable: []const u8, config: []const u8) !void {
+    var sidecar = try SidecarDiscovery.init(std.testing.allocator, .{
+        .sidecar_path = executable,
+        .config_path = config,
+        .request_timeout_ms = 1500,
+    });
+    var running = true;
+    defer if (running) sidecar.deinit();
+    var iface = sidecar.discovery();
+    const old_pid = testPid(sidecar.core.process.?);
+    try std.testing.expectError(error.SidecarUnavailable, iface.dhtGet(std.testing.allocator, "crash"));
+    var snapshot = try iface.state(std.testing.allocator);
+    defer snapshot.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(u64, 2), snapshot.epoch);
+    const new_pid = testPid(sidecar.core.process.?);
+    try std.testing.expect(old_pid != new_pid);
+    sidecar.deinit();
+    running = false;
+    try expectProcessStopped(old_pid);
+    try expectProcessStopped(new_pid);
+}
+
+fn testForcedShutdownMock(executable: []const u8, config: []const u8) !void {
+    var sidecar = try SidecarDiscovery.init(std.testing.allocator, .{
+        .sidecar_path = executable,
+        .config_path = config,
+        .request_timeout_ms = 1000,
+    });
+    var running = true;
+    defer if (running) sidecar.deinit();
+    const pid = testPid(sidecar.core.process.?);
+    const started = std.time.milliTimestamp();
+    sidecar.deinit();
+    running = false;
+    try std.testing.expect(std.time.milliTimestamp() - started < 5000);
+    try expectProcessStopped(pid);
+}
+
+test "real mock sidecar lifecycle and IPC" {
+    const allocator = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const directory = try temporary.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(directory);
+    const executable = try buildMockSidecar(allocator, directory);
+    defer allocator.free(executable);
+
+    const basic = try testConfig(allocator, directory, "basic.cfg", "concurrent");
+    defer allocator.free(basic);
+    try testBasicMock(executable, basic);
+
+    const bad_token = try testConfig(allocator, directory, "bad-token.cfg", "bad_token");
+    defer allocator.free(bad_token);
+    try testBadTokenMock(executable, bad_token);
+
+    const late = try testConfig(allocator, directory, "late.cfg", "late");
+    defer allocator.free(late);
+    try testLateMock(executable, late);
+
+    const crash = try testConfig(allocator, directory, "crash.cfg", "crash");
+    defer allocator.free(crash);
+    try testCrashRestartMock(executable, crash);
+
+    const ignore_shutdown = try testConfig(allocator, directory, "ignore-shutdown.cfg", "ignore_shutdown");
+    defer allocator.free(ignore_shutdown);
+    try testForcedShutdownMock(executable, ignore_shutdown);
+}
+
+test "default sidecar path is beside the host executable" {
+    const path = try defaultSidecarPath(std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const expected = if (builtin.os.tag == .windows) "wasi-host-p2pd.exe" else "wasi-host-p2pd";
+    try std.testing.expect(std.mem.endsWith(u8, path, expected));
+    try std.testing.expect(std.fs.path.isAbsolute(path));
+}

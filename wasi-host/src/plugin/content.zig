@@ -6,7 +6,6 @@
 /// 约定：
 /// - 内容身份：SHA256(字节码) 的 64 字符小写十六进制
 /// - DHT 键：  wasm/v1/<hex>
-/// - 环位置：  SHA256(键字符串) 的前 20 字节（u160 大端）
 /// - DHT 值：  标准 Base64(字节码)（JSON 只能承载文本）
 /// - 所有者：  sha256/<hex>（内容派生，任何人发布相同字节码 owner 一致）
 /// - 权限：    public_read
@@ -14,11 +13,8 @@
 const std = @import("std");
 
 const discovery = @import("../p2p/discovery.zig");
-const ring = @import("../p2p/chord/ring.zig");
 const meta_types = @import("../p2p/metadata/types.zig");
 const Permission = meta_types.Permission;
-
-pub const NodeId = ring.NodeId;
 
 pub const HASH_HEX_LEN: usize = 64;
 
@@ -65,7 +61,7 @@ pub fn normalizeHash(s: []const u8) ![HASH_HEX_LEN]u8 {
     return out;
 }
 
-// ── 键 / 环位置 ───────────────────────────────────
+// ── 内容键 ────────────────────────────────────────
 
 pub fn contentKey(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
     return std.fmt.allocPrint(alloc, "wasm/v1/{s}", .{hex});
@@ -73,14 +69,6 @@ pub fn contentKey(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
 
 pub fn contentOwner(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
     return std.fmt.allocPrint(alloc, "sha256/{s}", .{hex});
-}
-
-/// DHT 键字符串 → 环位置（SHA256 前 20 字节，大端）
-pub fn keyToId(key: []const u8) NodeId {
-    const h = hashBytes(key);
-    var bytes: [20]u8 = undefined;
-    @memcpy(&bytes, h[0..20]);
-    return ring.idFromBytes(bytes);
 }
 
 // ── Base64 ────────────────────────────────────────
@@ -158,7 +146,7 @@ pub fn publish(alloc: std.mem.Allocator, bytes: []const u8) ![HASH_HEX_LEN]u8 {
     defer alloc.free(value_b64);
 
     const disc = discovery.getDiscovery() orelse return error.NoDiscovery;
-    const ok = try disc.dhtPut(keyToId(key), key, value_b64, owner, @intFromEnum(Permission.public_read));
+    const ok = try disc.dhtPut(key, value_b64, owner, @intFromEnum(Permission.public_read));
     if (!ok) return error.PublishRejected;
     return hex;
 }
@@ -171,12 +159,8 @@ pub fn fetch(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
     defer alloc.free(key);
 
     const disc = discovery.getDiscovery() orelse return error.NoDiscovery;
-    const entry = (try disc.dhtGet(alloc, keyToId(key), key)) orelse return error.NotFound;
-    defer {
-        alloc.free(entry.key);
-        alloc.free(entry.value);
-        alloc.free(entry.owner);
-    }
+    var entry = (try disc.dhtGet(alloc, key)) orelse return error.NotFound;
+    defer entry.deinit(alloc);
 
     const bytes = try b64Decode(alloc, entry.value);
     errdefer alloc.free(bytes);

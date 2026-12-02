@@ -340,30 +340,10 @@ pub const WebServer = struct {
     // ─── GET /api/ring ───────────────────────────────────────
 
     fn handleApiRing(self: *WebServer, response: *std.ArrayList(u8)) !void {
+        // Chord ring 已移除，当前使用 libp2p sidecar；/api/node 提供完整节点状态
         var buf = std.ArrayList(u8).init(self.alloc);
         defer buf.deinit();
-        var w = buf.writer();
-
-        if (self.backend.monitor) |mon| {
-            const res = mon.ringWalk(self.backend.node_udp_port, self.alloc, 32);
-            defer if (res.nodes.len > 0) self.alloc.free(res.nodes);
-            try w.print("{{\n\"count\": {d},\n\"closed\": {},\n\"stalled\": {},\n\"error\": \"{s}\",\n\"nodes\": [\n", .{
-                res.nodes.len,
-                res.closed,
-                res.stalled,
-                res.err orelse "",
-            });
-            for (res.nodes, 0..) |n, idx| {
-                try w.print("  {{\"id\": \"{s}\", \"addr\": \"{s}\"}}{s}\n", .{
-                    n.id_hex,
-                    n.addr[0..n.addr_len],
-                    if (idx + 1 < res.nodes.len) "," else "",
-                });
-            }
-            try w.writeAll("]\n}\n");
-        } else {
-            try w.writeAll("{\"count\":0,\"closed\":false,\"stalled\":false,\"error\":\"monitor unavailable\",\"nodes\":[]}\n");
-        }
+        try buf.writer().writeAll("{\"deprecated\":true,\"message\":\"Chord 已移除，当前使用 libp2p sidecar，/api/node 提供节点状态\",\"count\":0,\"nodes\":[]}\n");
         try buildJsonResponse(response, buf.items);
     }
 

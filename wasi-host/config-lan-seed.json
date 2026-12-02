@@ -1,23 +1,23 @@
 {
-    "p2p": {
-        "enabled": true,
-        "listen_host": "0.0.0.0",
-        "advertise_host": "192.168.2.210",
-        "listen_port": 20808,
-        "bootstrap": [{"host": "170.106.170.85", "port": 20808}],
-        "key_file": "p2p_key_seed.bin",
-        "stabilize_interval_ms": 5000,
-        "run_duration_s": 86400,
-        "encrypted_relay": {
-            "enabled": true,
-            "relays": [{"host": "170.106.170.85", "port": 20809}],
-            "use_tcp": true,
-            "heartbeat_interval_ms": 25000,
-            "timeout_ms": 5000
-        },
-        "proxy": {
-            "enabled": false
-        }
-    },
-    "plugins": []
+  "p2p": {
+    "enabled": true,
+    "listen_addrs": [
+      "/ip4/0.0.0.0/tcp/20808",
+      "/ip4/0.0.0.0/udp/20808/quic-v1"
+    ],
+    "external_addrs": [],
+    "bootstrap": ["/ip4/170.106.170.85/tcp/20808/p2p/12D3KooWRWiM6RqzhbmSDrWdhKAHJqHZvsvGTrtKeYc76xGendbA"],
+    "key_file": "p2p_key_seed.bin",
+    "data_dir": "p2p_data",
+    "run_duration_s": 86400,
+    "control_host": "127.0.0.1",
+    "control_port": 20810,
+    "sidecar_path": "",
+    "relay": {
+      "client": true,
+      "server": false,
+      "addresses": ["/ip4/170.106.170.85/tcp/20808/p2p/12D3KooWRWiM6RqzhbmSDrWdhKAHJqHZvsvGTrtKeYc76xGendbA"]
+    }
+  },
+  "plugins": []
 }

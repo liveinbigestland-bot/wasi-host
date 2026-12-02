@@ -57,7 +57,7 @@ pub fn main() !void {
         defer raw_parsed.deinit();
         if (raw_parsed.value.object.get("p2p")) |p2p_val| {
             if (p2p_val == .object) {
-                if (p2p_val.object.get("listen_port")) |port_val| {
+                if (p2p_val.object.get("control_port")) |port_val| {
                     if (port_val == .integer) {
                         wasi_host_port = @intCast(port_val.integer);
                         std.debug.print("[main] 检测到 wasi-host 监听端口: {d}\n", .{wasi_host_port});
@@ -177,8 +177,8 @@ pub fn main() !void {
             // 自恢�?
             if (config.auto_recovery) {
                 const health = monitor.getHealth();
-                const mismatches = monitor.consecutive_mismatches;
-                _ = healer.heal(health, mismatches, &supervisor) catch |err| {
+                const failures = monitor.consecutive_failures;
+                _ = healer.heal(health, failures, &supervisor) catch |err| {
                     std.debug.print("[main] 自恢复失�? {}\n", .{err});
                 };
             }
@@ -236,4 +236,3 @@ pub fn main() !void {
         }
     }
 }
-

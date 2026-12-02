@@ -207,12 +207,12 @@ test "healer rejoin cooldown blocks" {
     try testing.expect(remaining > 0);
 }
 
-test "healer no health action on ok" {
+test "healer no health action on ready" {
     const cfg = config_mod.defaultConfig();
     var healer = healer_mod.Healer.init(testing.allocator, cfg);
     var fake_supervisor: @import("supervisor.zig").Supervisor = undefined;
 
-    const result = try healer.heal(.ok, 0, &fake_supervisor);
+    const result = try healer.heal(.ready, 0, &fake_supervisor);
     try testing.expect(!result);
 }
 
@@ -228,16 +228,18 @@ test "monitor init works" {
     try testing.expectEqual(monitor_mod.HealthStatus.unknown, monitor.getHealth());
     const status = monitor.getNodeStatus();
     try testing.expect(!status.alive);
-    try testing.expect(status.isolated);
+    try testing.expect(status.management_id.len == 0);
+    try testing.expect(status.peer_id.len == 0);
+    try testing.expect(!status.sidecar_ready);
 }
 
-test "monitor set bootstrap" {
+test "monitor configure control" {
     const cfg = config_mod.defaultConfig();
     var monitor = try monitor_mod.Monitor.init(testing.allocator, cfg);
     defer monitor.deinit();
 
-    monitor.setBootstrap("192.168.1.1", 20808);
-    // Bootstrap set, no crash
+    try monitor.configureControl("127.0.0.1", 20810, true, false);
+    // Control endpoint set, no crash
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -245,29 +247,52 @@ test "monitor set bootstrap" {
 // ═══════════════════════════════════════════════════════════════
 
 fn makeTestApi(cfg: config_mod.DaemonConfig) struct {
+    supervisor: *@import("supervisor.zig").Supervisor,
+    monitor: *monitor_mod.Monitor,
+    resmon: *@import("resmon.zig").ResourceMonitor,
+    healer: *healer_mod.Healer,
+    logmgr: *@import("logmgr.zig").LogManager,
     api: @import("api.zig").ApiServer,
-    monitor: monitor_mod.Monitor,
     response: std.ArrayList(u8),
+
+    pub fn deinit(ctx: *@This()) void {
+        testing.allocator.destroy(ctx.supervisor);
+        ctx.monitor.deinit();
+        testing.allocator.destroy(ctx.monitor);
+        testing.allocator.destroy(ctx.resmon);
+        testing.allocator.destroy(ctx.healer);
+        testing.allocator.destroy(ctx.logmgr);
+        ctx.response.deinit();
+    }
 } {
-    var supervisor = @import("supervisor.zig").Supervisor.init(testing.allocator, cfg, "wasi-host", &.{});
-    var monitor = monitor_mod.Monitor.init(testing.allocator, cfg) catch unreachable;
-    var resmon = @import("resmon.zig").ResourceMonitor.init(testing.allocator, cfg);
-    var healer = healer_mod.Healer.init(testing.allocator, cfg);
-    var logmgr = @import("logmgr.zig").LogManager.init(testing.allocator, cfg);
+    const supervisor = testing.allocator.create(@import("supervisor.zig").Supervisor) catch unreachable;
+    supervisor.* = @import("supervisor.zig").Supervisor.init(testing.allocator, cfg, "wasi-host", &.{});
+    const monitor = testing.allocator.create(monitor_mod.Monitor) catch unreachable;
+    monitor.* = monitor_mod.Monitor.init(testing.allocator, cfg) catch unreachable;
+    const resmon = testing.allocator.create(@import("resmon.zig").ResourceMonitor) catch unreachable;
+    resmon.* = @import("resmon.zig").ResourceMonitor.init(testing.allocator, cfg);
+    const healer = testing.allocator.create(healer_mod.Healer) catch unreachable;
+    healer.* = healer_mod.Healer.init(testing.allocator, cfg);
+    const logmgr = testing.allocator.create(@import("logmgr.zig").LogManager) catch unreachable;
+    logmgr.* = @import("logmgr.zig").LogManager.init(testing.allocator, cfg);
 
     const backend = @import("api.zig").Backend{
-        .supervisor = &supervisor,
-        .monitor = &monitor,
-        .resmon = &resmon,
-        .healer = &healer,
-        .logmgr = &logmgr,
+        .supervisor = supervisor,
+        .monitor = monitor,
+        .resmon = resmon,
+        .healer = healer,
+        .logmgr = logmgr,
         .local_port = 0,
         .config = &cfg,
     };
 
     return .{
-        .api = @import("api.zig").ApiServer.init(testing.allocator, backend),
+        .supervisor = supervisor,
         .monitor = monitor,
+        .resmon = resmon,
+        .healer = healer,
+        .logmgr = logmgr,
+        .api = @import("api.zig").ApiServer.init(testing.allocator, backend),
         .response = std.ArrayList(u8).init(testing.allocator),
     };
 }
@@ -275,10 +300,7 @@ fn makeTestApi(cfg: config_mod.DaemonConfig) struct {
 test "api help command lists all commands" {
     const cfg = config_mod.defaultConfig();
     var ctx = makeTestApi(cfg);
-    defer {
-        ctx.monitor.deinit();
-        ctx.response.deinit();
-    }
+    defer ctx.deinit();
 
     try ctx.api.handleCommand("help", &ctx.response);
     try testing.expect(ctx.response.items.len > 0);
@@ -297,10 +319,7 @@ test "api help command lists all commands" {
 test "api unknown command" {
     const cfg = config_mod.defaultConfig();
     var ctx = makeTestApi(cfg);
-    defer {
-        ctx.monitor.deinit();
-        ctx.response.deinit();
-    }
+    defer ctx.deinit();
 
     try ctx.api.handleCommand("nonexistent", &ctx.response);
     try testing.expect(std.mem.indexOf(u8, ctx.response.items, "unknown command") != null);
@@ -309,10 +328,7 @@ test "api unknown command" {
 test "api stats command" {
     const cfg = config_mod.defaultConfig();
     var ctx = makeTestApi(cfg);
-    defer {
-        ctx.monitor.deinit();
-        ctx.response.deinit();
-    }
+    defer ctx.deinit();
 
     try ctx.api.handleCommand("stats", &ctx.response);
     try testing.expect(std.mem.indexOf(u8, ctx.response.items, "cpu_percent") != null);
@@ -324,10 +340,7 @@ test "api stats command" {
 test "api reload command" {
     const cfg = config_mod.defaultConfig();
     var ctx = makeTestApi(cfg);
-    defer {
-        ctx.monitor.deinit();
-        ctx.response.deinit();
-    }
+    defer ctx.deinit();
 
     try ctx.api.handleCommand("reload", &ctx.response);
     try testing.expect(std.mem.indexOf(u8, ctx.response.items, "ok") != null);
@@ -336,10 +349,7 @@ test "api reload command" {
 test "api status command" {
     const cfg = config_mod.defaultConfig();
     var ctx = makeTestApi(cfg);
-    defer {
-        ctx.monitor.deinit();
-        ctx.response.deinit();
-    }
+    defer ctx.deinit();
 
     try ctx.api.handleCommand("status", &ctx.response);
     try testing.expect(std.mem.indexOf(u8, ctx.response.items, "pid") != null);
@@ -849,7 +859,7 @@ test "reporter buildReport produces valid JSON with all fields" {
     try testing.expect(std.mem.indexOf(u8, json, "\"timestamp\"") != null);
     try testing.expect(std.mem.indexOf(u8, json, "\"wasi_host_version\"") != null);
     try testing.expect(std.mem.indexOf(u8, json, "\"daemon_version\"") != null);
-    try testing.expect(std.mem.indexOf(u8, json, "\"ring_position\"") != null);
+    try testing.expect(std.mem.indexOf(u8, json, "\"sidecar_epoch\"") != null);
     try testing.expect(std.mem.indexOf(u8, json, "\"health\"") != null);
     try testing.expect(std.mem.indexOf(u8, json, "\"process\"") != null);
     try testing.expect(std.mem.indexOf(u8, json, "\"resources\"") != null);
@@ -924,33 +934,26 @@ test "reporter buildReport no crash on default config" {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// 13. monitor.zig — RingCheckResult & HealthStatus
+// 13. monitor.zig — HealthStatus & NodeStatus
 // ═══════════════════════════════════════════════════════════════
 
-test "monitor ring check result default values" {
-    const check = monitor_mod.RingCheckResult{};
-    try testing.expect(!check.query_ok);
-    try testing.expect(!check.succ_match);
-    try testing.expect(!check.pred_match);
-    try testing.expect(check.ring_succ_id == null);
-    try testing.expect(check.ring_pred_id == null);
-}
-
 test "monitor health status enum values" {
-    try testing.expectEqual(monitor_mod.HealthStatus.ok, @as(monitor_mod.HealthStatus, @enumFromInt(0)));
-    try testing.expectEqual(monitor_mod.HealthStatus.isolated, @as(monitor_mod.HealthStatus, @enumFromInt(1)));
-    try testing.expectEqual(monitor_mod.HealthStatus.successor_mismatch, @as(monitor_mod.HealthStatus, @enumFromInt(2)));
-    try testing.expectEqual(monitor_mod.HealthStatus.predecessor_mismatch, @as(monitor_mod.HealthStatus, @enumFromInt(3)));
-    try testing.expectEqual(monitor_mod.HealthStatus.ping_timeout, @as(monitor_mod.HealthStatus, @enumFromInt(4)));
-    try testing.expectEqual(monitor_mod.HealthStatus.unknown, @as(monitor_mod.HealthStatus, @enumFromInt(5)));
+    try testing.expectEqual(monitor_mod.HealthStatus.ready, @as(monitor_mod.HealthStatus, @enumFromInt(0)));
+    try testing.expectEqual(monitor_mod.HealthStatus.not_ready, @as(monitor_mod.HealthStatus, @enumFromInt(1)));
+    try testing.expectEqual(monitor_mod.HealthStatus.sidecar_unavailable, @as(monitor_mod.HealthStatus, @enumFromInt(2)));
+    try testing.expectEqual(monitor_mod.HealthStatus.no_routing_peers, @as(monitor_mod.HealthStatus, @enumFromInt(3)));
+    try testing.expectEqual(monitor_mod.HealthStatus.relay_unavailable, @as(monitor_mod.HealthStatus, @enumFromInt(4)));
+    try testing.expectEqual(monitor_mod.HealthStatus.invalid_response, @as(monitor_mod.HealthStatus, @enumFromInt(5)));
+    try testing.expectEqual(monitor_mod.HealthStatus.unknown, @as(monitor_mod.HealthStatus, @enumFromInt(6)));
 }
 
 test "monitor node status default values" {
     const status = monitor_mod.NodeStatus{};
     try testing.expect(!status.alive);
-    try testing.expect(status.isolated);
-    try testing.expectEqual(@as(u16, 0), status.listen_port);
-    try testing.expectEqual(@as(u32, 0), status.finger_count);
+    try testing.expectEqual(@as(u32, 0), status.connected_peers);
+    try testing.expectEqual(@as(u32, 0), status.routing_peers);
+    try testing.expectEqual(@as(usize, 0), status.store_count);
+    try testing.expect(!status.sidecar_ready);
 }
 
 // ═══════════════════════════════════════════════════════════════

@@ -1,26 +1,26 @@
 {
-    "p2p": {
-        "enabled": true,
-        "listen_host": "127.0.0.1",
-        "listen_port": 8401,
-        "advertise_host": "185.31.41.85",
-        "transport_mode": "tcp",
-        "tcp_port": 8400,
-        "external_tcp_port": 443,
-        "prefer_ipv4": true,
-        "bootstrap": [{"host": "170.106.170.85", "port": 20808}],
-        "key_file": "p2p_key_ext.bin",
-        "stabilize_interval_ms": 30000,
-        "run_duration_s": 86400,
-        "encrypted_relay": {
-            "enabled": true,
-            "relays": [{"host": "170.106.170.85", "port": 20809}],
-            "use_tcp": true,
-            "heartbeat_interval_ms": 25000,
-            "timeout_ms": 5000,
-            "inject_host": "127.0.0.1",
-            "inject_port": 8401
-        }
-    },
-    "plugins": []
+  "p2p": {
+    "enabled": true,
+    "listen_addrs": [
+      "/ip4/0.0.0.0/tcp/8400",
+      "/ip4/0.0.0.0/udp/8400/quic-v1"
+    ],
+    "external_addrs": ["/ip4/185.31.41.85/tcp/443"],
+    "bootstrap": ["/ip4/170.106.170.85/tcp/20808/p2p/12D3KooWRWiM6RqzhbmSDrWdhKAHJqHZvsvGTrtKeYc76xGendbA"],
+    "key_file": "p2p_key_ext.bin",
+    "data_dir": "p2p_data",
+    "run_duration_s": 86400,
+    "control_host": "127.0.0.1",
+    "control_port": 20810,
+    "sidecar_path": "/home/metaai/wasi-host-p2pd",
+    "request_timeout_ms": 15000,
+    "max_frame_bytes": 1048576,
+    "max_record_bytes": 1048576,
+    "relay": {
+      "client": true,
+      "server": false,
+      "addresses": ["/ip4/170.106.170.85/tcp/20808/p2p/12D3KooWRWiM6RqzhbmSDrWdhKAHJqHZvsvGTrtKeYc76xGendbA"]
+    }
+  },
+  "plugins": []
 }

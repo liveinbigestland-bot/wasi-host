@@ -1,21 +1,25 @@
 {
   "p2p": {
     "enabled": true,
-    "listen_port": 20808,
-    "bootstrap": [
-      { "host": "127.0.0.1", "port": 20808 }
+    "listen_addrs": [
+      "/ip4/127.0.0.1/tcp/20808",
+      "/ip4/127.0.0.1/udp/20808/quic-v1"
     ],
+    "external_addrs": [],
+    "bootstrap": [],
     "key_file": "p2p_key.bin",
     "data_dir": "p2p_data",
-    "stabilize_interval_ms": 30000,
-    "proxy": {
-      "enabled": false,
-      "max_connections": 10,
-      "max_per_user": 2,
-      "bandwidth_limit_kb": 512,
-      "per_user_bandwidth_kb": 128,
-      "connection_timeout_sec": 180,
-      "heartbeat_sec": 30
+    "run_duration_s": 15,
+    "control_host": "127.0.0.1",
+    "control_port": 20810,
+    "sidecar_path": "",
+    "request_timeout_ms": 10000,
+    "max_frame_bytes": 1048576,
+    "max_record_bytes": 1048576,
+    "relay": {
+      "client": false,
+      "server": false,
+      "addresses": []
     }
   },
   "plugins": [

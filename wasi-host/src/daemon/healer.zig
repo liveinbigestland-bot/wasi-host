@@ -25,38 +25,28 @@ pub const Healer = struct {
     pub fn heal(
         self: *Healer,
         health: monitor_mod.HealthStatus,
-        consecutive_mismatches: u32,
+        consecutive_failures: u32,
         _: *supervisor_mod.Supervisor,
     ) !bool {
         if (!self.config.auto_recovery) return false;
 
         switch (health) {
-            .isolated => {
-                // 重度异常：孤立节点 → 直接 re-join
-                return try self.triggerRejoin();
-            },
-            .successor_mismatch, .predecessor_mismatch => {
-                // 轻度异常：先尝试 stabilize（通过发送 stabilize 消息）
-                // 连续多次不一致则升级为 re-join
-                if (consecutive_mismatches >= self.config.max_mismatches) {
-                    std.debug.print("[healer] 连续 {d} 次不一致，升级为 re-join\n", .{consecutive_mismatches});
+            .sidecar_unavailable, .invalid_response => {
+                if (consecutive_failures >= self.config.max_mismatches) {
+                    std.debug.print("[healer] 连续 {d} 次 sidecar 不可用，触发 supervisor 重启\n", .{consecutive_failures});
                     return try self.triggerRejoin();
-                } else {
-                    std.debug.print("[healer] 位置不一致（第 {d} 次），尝试温和修复\n", .{consecutive_mismatches});
-                    // 温和修复：向本地 wasi-host 发送 stabilize 请求
-                    // 简化实现：通过重启触发 stabilize
-                    return false;
                 }
-            },
-            .ping_timeout => {
-                // 进程无响应，supervisor 会处理重启
-                std.debug.print("[healer] 进程无响应，等待 supervisor 处理\n", .{});
                 return false;
             },
-            .ok, .unknown => {
-                // 正常，无需修复
+            .no_routing_peers => {
+                std.debug.print("[healer] 无 routing peers，等待 bootstrap 或网络恢复\n", .{});
                 return false;
             },
+            .relay_unavailable => {
+                std.debug.print("[healer] relay reservation 不可用，等待网络恢复\n", .{});
+                return false;
+            },
+            .ready, .not_ready, .unknown => return false,
         }
     }
 

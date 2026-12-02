@@ -110,34 +110,34 @@ pub const Reporter = struct {
         const node = self.monitor.getNodeStatus();
         const stats = self.resmon.getStats();
         const health = self.monitor.getHealth();
-        const check = self.monitor.getRingCheck();
 
         var writer = self.report_buf.writer();
 
         try writer.writeAll("{\n");
         try writer.writeAll("\"type\": \"report\",\n");
-        try writer.print("\"node_id\": \"{s}\",\n", .{dht.idToHex(node.node_id)});
+        try writer.print("\"node_id\": \"{s}\",\n", .{node.management_id});
         try writer.print("\"timestamp\": {d},\n", .{time.timestamp()});
         try writer.print("\"wasi_host_version\": \"{s}\",\n", .{self.version_str});
         try writer.print("\"daemon_version\": \"{s}\",\n", .{self.version_str});
 
-        // 环位置
-        try writer.writeAll("\"ring_position\": {\n");
-        try writer.print("  \"successor_id\": \"{s}\",\n", .{dht.idToHex(node.successor_id)});
-        try writer.print("  \"successor_addr\": \"{s}:{d}\",\n", .{ node.successor_host, node.successor_port });
-        if (node.pred_id) |pid| {
-            try writer.print("  \"pred_id\": \"{s}\",\n", .{dht.idToHex(pid)});
-        } else {
-            try writer.writeAll("  \"pred_id\": null,\n");
+        try writer.writeAll("\"libp2p\": {\n");
+        try writer.print("  \"peer_id\": \"{s}\",\n", .{node.peer_id});
+        try writer.print("  \"public_key\": \"{s}\",\n", .{node.public_key});
+        try writer.print("  \"store_count\": {d},\n", .{node.store_count});
+        try writer.print("  \"connected_peers\": {d},\n", .{node.connected_peers});
+        try writer.print("  \"routing_peers\": {d},\n", .{node.routing_peers});
+        try writer.print("  \"autonat_status\": \"{s}\",\n", .{node.autonat_status});
+        if (node.relay_peer_id) |peer_id| {
+            try writer.print("  \"relay_peer_id\": \"{s}\",\n", .{peer_id});
+            try writer.print("  \"relay_reservation\": {},\n", .{node.relay_reservation});
         }
-        try writer.print("  \"isolated\": {}\n", .{node.isolated});
+        try writer.print("  \"sidecar_epoch\": {d},\n", .{node.sidecar_epoch});
+        try writer.print("  \"sidecar_ready\": {}\n", .{node.sidecar_ready});
         try writer.writeAll("},\n");
 
-        // 健康状态
         try writer.writeAll("\"health\": {\n");
         try writer.print("  \"status\": \"{s}\",\n", .{healthName(health)});
-        try writer.print("  \"ring_match\": {},\n", .{check.query_ok and check.succ_match and check.pred_match});
-        try writer.print("  \"consecutive_mismatches\": {d}\n", .{self.monitor.consecutive_mismatches});
+        try writer.print("  \"consecutive_failures\": {d}\n", .{self.monitor.consecutive_failures});
         try writer.writeAll("},\n");
 
         // 进程状态
@@ -491,11 +491,12 @@ pub const Reporter = struct {
 
 fn healthName(h: monitor_mod.HealthStatus) []const u8 {
     return switch (h) {
-        .ok => "ok",
-        .isolated => "isolated",
-        .successor_mismatch => "successor_mismatch",
-        .predecessor_mismatch => "predecessor_mismatch",
-        .ping_timeout => "ping_timeout",
+        .ready => "ready",
+        .not_ready => "not_ready",
+        .sidecar_unavailable => "sidecar_unavailable",
+        .no_routing_peers => "no_routing_peers",
+        .relay_unavailable => "relay_unavailable",
+        .invalid_response => "invalid_response",
         .unknown => "unknown",
     };
 }

@@ -1,7 +1,6 @@
 /// P2P 宿主函数：给 WASM 插件调用 DHT 能力。
 ///
-/// Phase 1：经 Discovery 接口访问网络后端（当前为 Chord 适配器），
-/// 不再直接持有 *ChordNode。行为与迁移前逐字一致。
+/// 经 Discovery 接口访问独立 libp2p sidecar，保持 WASM ABI 不变。
 const std = @import("std");
 const wasm3 = @cImport({
     @cInclude("wasm3.h");
@@ -50,14 +49,6 @@ fn setRet(sp: ?*u64, val: i32) void {
     @as(*i32, @ptrCast(@alignCast(sp.?))).* = val;
 }
 
-/// 计算 key 的 SHA-1 哈希（与 Chord ID 生成一致），转成环位置 NodeId
-fn hashKeyId(key: []const u8) discovery_mod.NodeId {
-    var ctx = std.crypto.hash.Sha1.init(.{});
-    ctx.update(key);
-    const digest = ctx.finalResult();
-    return std.mem.readInt(discovery_mod.NodeId, &digest, .big);
-}
-
 /// dht_get(key_ptr: i32, key_len: i32) → value_ptr: i32
 /// 从 DHT 获取值，返回指向 WASM 内存中 JSON 字符串的指针（0=未找到）
 pub fn host_dht_get(rt: ?*anyopaque, _: ?*anyopaque, sp: ?*u64, _: ?*anyopaque) callconv(.C) ?*const anyopaque {
@@ -76,16 +67,14 @@ pub fn host_dht_get(rt: ?*anyopaque, _: ?*anyopaque, sp: ?*u64, _: ?*anyopaque) 
     }
 
     const alloc = std.heap.page_allocator;
-    // entry 的切片由 alloc 拥有，用完须释放（本地/远程路径均如此）
-    const entry = disc.dhtGet(alloc, hashKeyId(key), key) catch null orelse {
+    var entry = (disc.dhtGet(alloc, key) catch {
+        setRet(sp, 0);
+        return null;
+    }) orelse {
         setRet(sp, 0);
         return null;
     };
-    defer {
-        alloc.free(entry.key);
-        alloc.free(entry.value);
-        alloc.free(entry.owner);
-    }
+    defer entry.deinit(alloc);
 
     const json = std.json.stringifyAlloc(alloc, entry, .{}) catch {
         setRet(sp, 0);
@@ -120,8 +109,12 @@ pub fn host_dht_put(rt: ?*anyopaque, _: ?*anyopaque, sp: ?*u64, _: ?*anyopaque) 
 
     // 归一化 permission（与迁移前一致：非法值钳制为 private），再交给后端
     const perm = Permission.fromU8(@as(u8, @truncate(permission)));
-    const owner = disc.state().own_pk_hex;
-    const ok = disc.dhtPut(hashKeyId(key), key, value, owner, @intFromEnum(perm)) catch false;
+    var st = disc.state(std.heap.page_allocator) catch {
+        setRet(sp, 1);
+        return null;
+    };
+    defer st.deinit(std.heap.page_allocator);
+    const ok = disc.dhtPut(key, value, st.public_key_hex, @intFromEnum(perm)) catch false;
 
     if (ok) {
         std.debug.print("[p2p_bindings] dht_put: key={s} 已存储\n", .{key});
@@ -140,21 +133,23 @@ pub fn host_node_info(rt: ?*anyopaque, _: ?*anyopaque, sp: ?*u64, _: ?*anyopaque
         return null;
     };
 
-    const st = disc.state();
+    var st = disc.state(std.heap.page_allocator) catch {
+        setRet(sp, 0);
+        return null;
+    };
+    defer st.deinit(std.heap.page_allocator);
     const info = std.json.stringifyAlloc(std.heap.page_allocator, .{
-        .id = std.mem.toBytes(st.own_id),
-        .host = st.own_host,
-        .port = st.own_port,
-        .successor = if (st.successor) |s| .{
-            .id = std.mem.toBytes(s.id),
-            .host = s.host,
-            .port = s.port,
-        } else null,
-        .predecessor = if (st.predecessor) |p| .{
-            .id = std.mem.toBytes(p.id),
-            .host = p.host,
-            .port = p.port,
-        } else null,
+        .id = st.management_id,
+        .peer_id = st.peer_id,
+        .public_key = st.public_key_hex,
+        .listen_addrs = st.listen_addrs,
+        .external_addrs = st.external_addrs,
+        .connected_peers = st.connected_peers,
+        .routing_peers = st.routing_peers,
+        .autonat_status = st.autonat_status,
+        .relay_peer_id = st.relay_peer_id,
+        .relay_reservation = st.relay_reservation,
+        .sidecar_epoch = st.epoch,
         .store_count = st.store_count,
     }, .{}) catch {
         setRet(sp, 0);

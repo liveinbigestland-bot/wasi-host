@@ -13,8 +13,6 @@ const resmon_mod = @import("resmon.zig");
 const healer_mod = @import("healer.zig");
 const logmgr_mod = @import("logmgr.zig");
 const controller_mod = @import("controller.zig");
-const dht = @import("dht_types.zig");
-const NodeId = dht.NodeId;
 
 /// API 可访问的后端模块集合
 pub const Backend = struct {
@@ -229,109 +227,74 @@ pub const ApiServer = struct {
         const sup = &self.backend.supervisor.status;
         const node = self.backend.monitor.getNodeStatus();
         const health = self.backend.monitor.getHealth();
-        const ring_check = self.backend.monitor.getRingCheck();
+
+        const listen_str = try joinAddrs(self.alloc, node.listen_addrs);
+        defer self.alloc.free(listen_str);
+        const ext_str = try joinAddrs(self.alloc, node.external_addrs);
+        defer self.alloc.free(ext_str);
 
         try response.writer().print("pid: {d}\n", .{sup.pid});
         try response.writer().print("uptime: {d}s\n", .{self.backend.supervisor.uptime()});
         try response.writer().print("running: {}\n", .{sup.running});
-        try response.writer().print("node_id: {s}\n", .{dht.idToHex(node.node_id)});
-        if (node.listen_port > 0) {
-            try response.writer().print("listen: {s}:{d}\n", .{ node.listen_host, node.listen_port });
-        }
-        try response.writer().print("successor_id: {s}\n", .{dht.idToHex(node.successor_id)});
-        if (node.successor_host.len > 0) {
-            try response.writer().print("successor_addr: {s}:{d}\n", .{ node.successor_host, node.successor_port });
-            if (node.successor_tcp > 0) try response.writer().print("successor_tcp: {d}\n", .{node.successor_tcp});
-        }
-        if (node.pred_id) |pid| {
-            try response.writer().print("pred_id: {s}\n", .{dht.idToHex(pid)});
-            if (node.pred_host.len > 0) {
-                try response.writer().print("pred_addr: {s}:{d}\n", .{ node.pred_host, node.pred_port });
-            }
-        }
-        try response.writer().print("isolated: {}\n", .{node.isolated});
-        try response.writer().print("finger_count: {d}\n", .{node.finger_count});
+        try response.writer().print("health: {s}\n", .{healthName(health)});
+        try response.writer().print("node_id: {s}\n", .{node.management_id});
+        try response.writer().print("peer_id: {s}\n", .{node.peer_id});
+        try response.writer().print("listen_addrs: {s}\n", .{listen_str});
+        try response.writer().print("external_addrs: {s}\n", .{ext_str});
+        try response.writer().print("connected_peers: {d}\n", .{node.connected_peers});
+        try response.writer().print("routing_peers: {d}\n", .{node.routing_peers});
+        try response.writer().print("store_count: {d}\n", .{node.store_count});
+        try response.writer().print("autonat_status: {s}\n", .{node.autonat_status});
+        try response.writer().print("sidecar_epoch: {d}\n", .{node.sidecar_epoch});
+        try response.writer().print("sidecar_ready: {}\n", .{node.sidecar_ready});
         try response.writer().print("crash_count: {d}\n", .{sup.crash_count});
         if (sup.in_penalty) {
             try response.writer().print("restart_penalty: until timestamp {d}\n", .{sup.penalty_until});
         } else {
             try response.writer().print("restart_penalty: none\n", .{});
         }
-        try response.writer().print("health: {s}\n", .{healthName(health)});
-        try response.writer().print("ring_check_ok: {}\n", .{ring_check.query_ok});
-        try response.writer().print("ring_match: succ={} pred={}\n", .{ ring_check.succ_match, ring_check.pred_match });
     }
 
     fn handleSucc(self: *ApiServer, response: *std.ArrayList(u8)) !void {
-        const node = self.backend.monitor.getNodeStatus();
-        try response.writer().print("successor_id: {s}\n", .{dht.idToHex(node.successor_id)});
-        if (node.successor_host.len > 0) {
-            try response.writer().print("successor_addr: {s}:{d}\n", .{ node.successor_host, node.successor_port });
-            try response.writer().print("successor_tcp: {d}\n", .{node.successor_tcp});
-        }
+        _ = self;
+        try response.writer().print("note: successor 在 libp2p 中由 Kademlia 路由表维护\n", .{});
     }
 
     fn handlePred(self: *ApiServer, response: *std.ArrayList(u8)) !void {
-        const node = self.backend.monitor.getNodeStatus();
-        if (node.pred_id) |pid| {
-            try response.writer().print("pred_id: {s}\n", .{dht.idToHex(pid)});
-            if (node.pred_host.len > 0) {
-                try response.writer().print("pred_addr: {s}:{d}\n", .{ node.pred_host, node.pred_port });
-            }
-        } else {
-            try response.writer().print("pred_id: null\n", .{});
-        }
+        _ = self;
+        try response.writer().print("note: predecessor 在 libp2p 中无 Chord 语义\n", .{});
     }
 
     fn handleFinger(self: *ApiServer, response: *std.ArrayList(u8), _: u32) !void {
         _ = self;
-        try response.writer().print("finger: 信息通过 wasi-host API 获取\n", .{});
+        try response.writer().print("note: finger table 在 libp2p 中由 Kademlia 路由表替代\n", .{});
     }
 
     fn handleFindSucc(self: *ApiServer, response: *std.ArrayList(u8), id_str: []const u8) !void {
-        const target_id = try dht.idFromHex(id_str);
-        // 通过 monitor 的独立查询能力
-        const node = self.backend.monitor.getNodeStatus();
-
-        try response.writer().print("query_id: {s}\n", .{dht.idToHex(target_id)});
-        try response.writer().print("target_addr: {s}:{d}\n", .{ node.successor_host, node.successor_port });
-        try response.writer().print("note: 完整独立查询需要向 ring 发送 find_successor\n", .{});
+        _ = self;
+        _ = id_str;
+        try response.writer().print("note: find_successor 已由 Kademlia closest_peers 替代\n", .{});
     }
 
-    fn handleFindPred(_: *ApiServer, response: *std.ArrayList(u8), id_str: []const u8) !void {
-        const target_id = try dht.idFromHex(id_str);
-        _ = target_id;
-        try response.writer().print("note: 前驱查询需要通过 successor 的 get_predecessor\n", .{});
+    fn handleFindPred(self: *ApiServer, response: *std.ArrayList(u8), id_str: []const u8) !void {
+        _ = self;
+        _ = id_str;
+        try response.writer().print("note: predecessor 在 libp2p 中无 Chord 语义\n", .{});
     }
 
     fn handleVerify(self: *ApiServer, response: *std.ArrayList(u8)) !void {
         const node = self.backend.monitor.getNodeStatus();
-        const check = self.backend.monitor.getRingCheck();
-
-        try response.writer().print("wasi-host_succ: {s}\n", .{dht.idToHex(node.successor_id)});
-        if (check.ring_succ_id) |rs| {
-            try response.writer().print("ring_succ:      {s}\n", .{dht.idToHex(rs)});
-        }
-        try response.writer().print("match: {}\n", .{check.succ_match});
-
-        if (node.pred_id) |pid| {
-            try response.writer().print("wasi-host_pred: {s}\n", .{dht.idToHex(pid)});
-        }
-        if (check.ring_pred_id) |rp| {
-            try response.writer().print("ring_pred:      {s}\n", .{dht.idToHex(rp)});
-        }
-        try response.writer().print("pred_match: {}\n", .{check.pred_match});
+        try response.writer().print("sidecar_ready: {}\n", .{node.sidecar_ready});
+        try response.writer().print("routing_peers: {d}\n", .{node.routing_peers});
+        try response.writer().print("connected_peers: {d}\n", .{node.connected_peers});
+        try response.writer().print("relay_reservation: {}\n", .{node.relay_reservation});
     }
 
-    fn handleSetSucc(self: *ApiServer, response: *std.ArrayList(u8), id_str: []const u8, host: []const u8, port: u16) !void {
-        _ = self;
+    fn handleSetSucc(_: *ApiServer, response: *std.ArrayList(u8), id_str: []const u8, host: []const u8, port: u16) !void {
         _ = id_str;
         _ = host;
         _ = port;
-        // 通过 UDP 向本地 wasi-host 发送 notify 消息来设置后继
-        // 简化实现：记录日志
-        try response.writer().print("ok\n", .{});
-        try response.writer().print("note: 通过本地 UDP 通知 wasi-host 设置后继\n", .{});
+        try response.writer().print("note: successor 无法在 libp2p 中手动设置\n", .{});
     }
 
     fn handleSetPred(self: *ApiServer, response: *std.ArrayList(u8), id_str: []const u8, host: []const u8, port: u16) !void {
@@ -340,7 +303,19 @@ pub const ApiServer = struct {
         _ = host;
         _ = port;
         try response.writer().print("ok\n", .{});
-        try response.writer().print("note: 通过本地 UDP 通知 wasi-host 设置前驱\n", .{});
+    }
+
+    fn joinAddrs(alloc: std.mem.Allocator, addrs: []const []const u8) ![]const u8 {
+        if (addrs.len == 0) return try alloc.dupe(u8, "[]");
+        var out = std.ArrayList(u8).init(alloc);
+        defer out.deinit();
+        try out.appendSlice("[");
+        for (addrs, 0..) |addr, i| {
+            if (i > 0) try out.appendSlice(", ");
+            try out.writer().print("\"{s}\"", .{addr});
+        }
+        try out.appendSlice("]");
+        return out.toOwnedSlice();
     }
 
     fn handleStats(self: *ApiServer, response: *std.ArrayList(u8)) !void {
@@ -719,11 +694,12 @@ pub const ApiServer = struct {
 
 fn healthName(h: monitor_mod.HealthStatus) []const u8 {
     return switch (h) {
-        .ok => "ok",
-        .isolated => "isolated",
-        .successor_mismatch => "successor_mismatch",
-        .predecessor_mismatch => "predecessor_mismatch",
-        .ping_timeout => "ping_timeout",
+        .ready => "ready",
+        .not_ready => "not_ready",
+        .sidecar_unavailable => "sidecar_unavailable",
+        .no_routing_peers => "no_routing_peers",
+        .relay_unavailable => "relay_unavailable",
+        .invalid_response => "invalid_response",
         .unknown => "unknown",
     };
 }

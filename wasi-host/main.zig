@@ -9,32 +9,19 @@ const wasm3 = @cImport({
     @cInclude("m3_api_wasi.h");
 });
 
-const p2p_identity = @import("src/p2p/crypto/identity.zig");
 const p2p_config_mod = @import("src/p2p/config.zig");
-const chord_ring = @import("src/p2p/chord/ring.zig");
-const chord_node = @import("src/p2p/chord/node.zig");
-const chord_types = @import("src/p2p/chord/types.zig");
-const socks_relay = @import("src/p2p/socks_relay.zig");
-const udp = @import("src/p2p/transport/udp.zig");
-const proxy = @import("src/p2p/proxy.zig");
-const relay = @import("src/p2p/relay_v2.zig");
-const encrypted_relay_mod = @import("src/p2p/encrypted_relay_adapter.zig");
-const wss = @import("src/p2p/wss.zig");
-const net_detect = @import("src/p2p/net_detect.zig");
 const p2p_bindings = @import("src/host/p2p_bindings.zig");
-const posix = std.posix;
 const plugin_mod = @import("src/plugin/manager.zig");
 const content_mod = @import("src/plugin/content.zig");
 const discovery_mod = @import("src/p2p/discovery.zig");
-const chord_discovery = @import("src/p2p/chord/chord_discovery.zig");
+const sidecar_mod = @import("src/p2p/sidecar_discovery.zig");
+const control_mod = @import("src/control/server.zig");
 
 /// 进程级分配器（runPlugin 作为线程入口时无法通过参数获得）
 var g_alloc: std.mem.Allocator = undefined;
 /// 动态插件运行时管理器（worker 完成时回写结果）
 var g_plugin_manager: ?*plugin_mod.Manager = null;
-/// 当前 Chord 节点（动态插件 network=true 时使用；生命周期编排保留在组合根）
-var g_chord: ?*chord_node.ChordNode = null;
-/// Discovery 接口实例（包装 ChordNode），数据面与状态上报经此取用
+/// 进程内 libp2p Discovery 实例，wasm3 userdata 与控制面共用。
 var g_disc: ?discovery_mod.Discovery = null;
 
 const plug_ai = @embedFile("plug/ai_plugin.wasm");
@@ -310,12 +297,12 @@ fn reportPluginError(handle: u64, code: i32, msg: []const u8) void {
 }
 
 /// 启动期入口：复制字节码后同步执行（保持原有调用方式）
-fn runPlugin(cfg: PlugConfig, wasm_bin: []const u8, maybe_chord: ?*chord_node.ChordNode) void {
+fn runPlugin(cfg: PlugConfig, wasm_bin: []const u8, network_enabled: bool) void {
     const bytes = g_alloc.dupe(u8, wasm_bin) catch {
         std.debug.print("[错误] {s}: 内存不足，无法复制字节码\n", .{cfg.name});
         return;
     };
-    _ = launchPlugin(cfg, bytes, maybe_chord, true) catch return;
+    _ = launchPlugin(cfg, bytes, network_enabled, true) catch return;
 }
 
 /// 动态装载入口（控制通道触发）：fire-and-forget，立即返回句柄
@@ -338,7 +325,7 @@ fn dynamicLaunch(
         .write = snap.write,
         .allow_host_info = snap.allow_host_info,
     };
-    return launchPlugin(cfg, bytes, g_chord, false);
+    return launchPlugin(cfg, bytes, g_disc != null, false);
 }
 
 // ── 本地控制通道（daemon API 经 127.0.0.1 UDP 调用）──
@@ -365,7 +352,7 @@ fn infoToJson(arena: std.mem.Allocator, info: anytype) !control_info_json {
     };
 }
 
-/// 控制通道处理器；所有临时分配都在 arena 中，由 node.zig 在发送响应后释放
+/// 控制通道处理器；所有临时分配都在 arena 中，由本地控制 server 释放。
 fn pluginControlHandler(
     action: []const u8,
     params: std.json.Value,
@@ -374,23 +361,27 @@ fn pluginControlHandler(
     // 节点状态查询（不依赖 plugin manager）
     if (std.mem.eql(u8, action, "node_status")) {
         const disc = discovery_mod.getDiscovery() orelse {
-            return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = "chord unavailable" }, .{}) catch null;
+            return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = "sidecar unavailable" }, .{}) catch null;
         };
-        const st = disc.state();
-        const nid_hex = arena.dupe(u8, &chord_ring.idToHex(st.own_id)) catch return null;
-        const succ = st.successor;
-        const pred = st.predecessor;
-        const succ_hex = if (succ) |s| (arena.dupe(u8, &chord_ring.idToHex(s.id)) catch return null) else "";
-        const pred_hex = if (pred) |p| (arena.dupe(u8, &chord_ring.idToHex(p.id)) catch return null) else "";
-        const succ_addr = if (succ) |s| (std.fmt.allocPrint(arena, "{s}:{d}", .{ s.host, s.port }) catch return null) else "";
-        const pred_addr = if (pred) |p| (std.fmt.allocPrint(arena, "{s}:{d}", .{ p.host, p.port }) catch return null) else "";
+        const st = disc.state(arena) catch |err| {
+            return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = @errorName(err) }, .{}) catch null;
+        };
+        // arena 统一释放，不能调用 NodeState.deinit 逐块释放。
         return std.json.stringifyAlloc(arena, .{
             .ok = true,
-            .node_id = nid_hex,
-            .successor_id = succ_hex,
-            .successor_addr = succ_addr,
-            .predecessor_id = pred_hex,
-            .predecessor_addr = pred_addr,
+            .node_id = st.management_id,
+            .peer_id = st.peer_id,
+            .public_key = st.public_key_hex,
+            .listen_addrs = st.listen_addrs,
+            .external_addrs = st.external_addrs,
+            .connected_peers = st.connected_peers,
+            .routing_peers = st.routing_peers,
+            .store_count = st.store_count,
+            .autonat_status = st.autonat_status,
+            .relay_peer_id = st.relay_peer_id,
+            .relay_reservation = st.relay_reservation,
+            .sidecar_epoch = st.epoch,
+            .sidecar_ready = true,
         }, .{}) catch null;
     }
 
@@ -682,7 +673,7 @@ fn configFromControlJson(v: std.json.Value) plugin_mod.ConfigSnapshot {
 fn launchPlugin(
     cfg: PlugConfig,
     owned_bytes: []const u8,
-    maybe_chord: ?*chord_node.ChordNode,
+    network_enabled: bool,
     wait: bool,
 ) !u64 {
     // wasm3 不拷贝字节码：早期错误路径这里释放，成功路径转交 worker
@@ -799,7 +790,7 @@ fn launchPlugin(
     }
 
     // 注册 P2P 宿主函数（如果 P2P 网络已启用）
-    if (maybe_chord != null and cfg.network) {
+    if (network_enabled and cfg.network) {
         inline for (.{
             .{ "dht_get", "i(ii)", &p2p_bindings.host_dht_get },
             .{ "dht_put", "i(iiiii)", &p2p_bindings.host_dht_put },
@@ -899,40 +890,6 @@ fn launchPlugin(
     return handle;
 }
 
-/// 初始化 P2P 身份：加载或生成 ED25519 密钥
-fn initP2PIdentity(cfg: ?p2p_config_mod.P2PConfig) !p2p_identity.Identity {
-    const key_path = if (cfg) |c| c.key_file else "p2p_key.bin";
-
-    // 尝试从文件加载密钥种子
-    const file = std.fs.cwd().openFile(key_path, .{}) catch |err| {
-        std.debug.print("[p2p] 密钥文件 '{s}' 不存在 ({}), 生成新密钥\n", .{ key_path, @as(@TypeOf(err), err) });
-        const id = p2p_identity.Identity.generate();
-        // 保存密钥种子
-        const seed = id.seed();
-        const f = std.fs.cwd().createFile(key_path, .{}) catch |e| {
-            std.debug.print("[p2p] 警告: 无法保存密钥文件: {}\n", .{e});
-            return id;
-        };
-        defer f.close();
-        f.writeAll(&seed) catch |e| {
-            std.debug.print("[p2p] 警告: 密钥文件写入失败: {}\n", .{e});
-        };
-        std.debug.print("[p2p] 密钥已保存到 '{s}'\n", .{key_path});
-        return id;
-    };
-    defer file.close();
-
-    var seed: p2p_identity.Seed = undefined;
-    const n = try file.readAll(&seed);
-    if (n != seed.len) {
-        std.debug.print("[p2p] 密钥文件无效 (size={d}), 生成新密钥\n", .{n});
-        return p2p_identity.Identity.generate();
-    }
-    const id = try p2p_identity.Identity.fromSeed(seed);
-    std.debug.print("[p2p] 从 '{s}' 加载密钥\n", .{key_path});
-    return id;
-}
-
 pub fn main() !void {
     initOsNameBuf();
 
@@ -963,9 +920,7 @@ pub fn main() !void {
         null;
     defer if (top_cfg) |p| p.deinit();
 
-    var p2p_cfg = if (top_cfg) |c| c.value.p2p else null;
-
-    var public_host: ?[]const u8 = null;
+    const p2p_cfg = if (top_cfg) |c| c.value.p2p else null;
 
     // ── 动态插件运行时 ───────────────────────────────────────
     const plugin_manager = try plugin_mod.Manager.init(alloc);
@@ -976,379 +931,43 @@ pub fn main() !void {
     defer plugin_mod.global_manager = null;
     plugin_manager.setLauncher(dynamicLaunch, null);
 
-    // ── 自动网络检测（覆盖 transport_mode） ──────────────────
-    if (p2p_cfg) |_| {
-        if (builtin.os.tag == .linux) {
-            std.debug.print("\n[net_detect] 正在检测网络环境 (port {d})...\n", .{p2p_cfg.?.listen_port});
-            const detect_result = net_detect.fullNetDetect(alloc, p2p_cfg.?.listen_port, p2p_cfg.?.listen_host, p2p_cfg.?.prefer_ipv4);
-            if (detect_result) |result| {
-                if (result.public_ip) |ip| {
-                    public_host = ip; // 直接取走所有权，不额外 dupe
-                    std.debug.print("[net_detect] 公网 IP: {s}\n", .{ip});
-                }
-                const new_mode: p2p_config_mod.TransportMode = switch (result.level) {
-                    .full_public => .dual,
-                    .lan_only => .udp,
-                    .strict_limit => .tcp,
-                };
-                // 加密中继的入站注入依赖本地 TCP 监听器：
-                // 允许检测把模式升级到 dual/tcp，但禁止降级为 udp
-                const final_mode: p2p_config_mod.TransportMode = if (p2p_cfg.?.encrypted_relay.enabled) blk: {
-                    const candidate = if (p2p_cfg.?.transport_mode == .udp) new_mode else p2p_cfg.?.transport_mode;
-                    break :blk if (candidate == .udp) .tcp else candidate;
-                } else new_mode;
-                if (final_mode != p2p_cfg.?.transport_mode) {
-                    std.debug.print("[net_detect] 传输模式: {s} → {s} (检测覆盖)\n", .{
-                        @tagName(p2p_cfg.?.transport_mode), @tagName(final_mode),
-                    });
-                    p2p_cfg.?.transport_mode = final_mode;
-                } else {
-                    std.debug.print("[net_detect] 传输模式: {s} (与配置一致)\n", .{@tagName(p2p_cfg.?.transport_mode)});
-                }
-            } else |err| {
-                std.debug.print("[net_detect] 检测失败: {}, 使用配置默认值\n", .{err});
-            }
-        } else {
-            std.debug.print("[net_detect] 非 Linux 平台, 跳过自动检测\n", .{});
-        }
-    }
-
-    // ── P2P 网络初始化 ───────────────────────────────────────
-    var maybe_chord: ?*chord_node.ChordNode = null;
-    const chord_thread: ?std.Thread = null; // Temporarily disabled
-    var maybe_proxy_server: ?*proxy.TcpProxyServer = null;
-    var proxy_server_thread: ?std.Thread = null;
-    var proxy_reader_thread: ?std.Thread = null;
-    var maybe_relay_server: ?*relay.RelayServer = null;
-    var relay_server_thread: ?std.Thread = null;
-    var maybe_relay_client: ?*relay.RelayClient = null;
-    var relay_reader_thread: ?std.Thread = null;
-    var maybe_encrypted_relay: ?*encrypted_relay_mod.EncryptedRelayAdapter = null;
-    var erc_reader_thread: ?std.Thread = null;
-    var maybe_wss_server: ?*wss.WssServer = null;
-    var wss_server_thread: ?std.Thread = null;
+    // ── libp2p sidecar 与独立本地控制面 ─────────────────────
+    var sidecar: sidecar_mod.SidecarDiscovery = undefined;
+    var sidecar_active = false;
+    defer if (sidecar_active) {
+        discovery_mod.setDiscovery(null);
+        g_disc = null;
+        sidecar.deinit();
+    };
+    var control_server: control_mod.Server = undefined;
+    var control_active = false;
+    defer if (control_active) control_server.deinit();
+    const network_enabled = p2p_cfg != null and p2p_cfg.?.enabled;
 
     if (p2p_cfg) |cfg| {
         if (cfg.enabled) {
-            std.debug.print("\n=== [P2P] 初始化 P2P 网络 ===\n", .{});
-            std.debug.print("[p2p] 监听端口: {d}\n", .{cfg.listen_port});
-            std.debug.print("[p2p] Bootstrap 节点数: {d}\n", .{cfg.bootstrap.len});
-            std.debug.print("[p2p] Stabilize 间隔: {d}ms\n", .{cfg.stabilize_interval_ms});
-            if (cfg.proxy.enabled) {
-                std.debug.print("[p2p] 代理服务: mode={s} transport={s}\n", .{ cfg.proxy.mode, cfg.proxy.transport });
-            }
-
-            const identity = try initP2PIdentity(p2p_cfg);
-            const pk_hex = std.fmt.bytesToHex(&identity.publicKeyBytes(), .lower);
-            const chord_id_hex = std.fmt.bytesToHex(&identity.chordId(), .lower);
-            std.debug.print("[p2p] 节点公钥: {s}\n", .{pk_hex});
-            std.debug.print("[p2p] Chord ID:  {s}\n", .{chord_id_hex});
-
-            // 初始化 Chord 节点
-            const node_id = chord_ring.idFromBytes(identity.chordId());
-
-            // 端口冲突检查
-            {
-                var test_socket = udp.UdpSocket.bind(cfg.listen_port) catch |err| {
-                    if (err == error.AddressInUse) {
-                        std.debug.print("[错误] 端口 {d} 已被占用！请检查是否有其他进程在运行\n", .{cfg.listen_port});
-                        std.debug.print("[提示] CMD: netstat -ano | findstr :{d}\n", .{cfg.listen_port});
-                    }
-                    return err;
-                };
-                test_socket.close();
-            }
-
-            // ── 确定用于 Chord 通告和 relay 注册的地址 ──
-            // 优先级：advertise_host 显式指定 > 特定 listen_host 直接用 > 0.0.0.0 用检测到的公网 IP
-            const effective_host = if (cfg.advertise_host.len > 0)
-                cfg.advertise_host
-            else if (std.mem.eql(u8, cfg.listen_host, "0.0.0.0"))
-                (public_host orelse cfg.listen_host)
-            else
-                cfg.listen_host;
-            // public_host 已转移所有权到 effective_host，或未使用。不再单独管理生命周期。
-            if (public_host != null and !std.mem.eql(u8, cfg.listen_host, "0.0.0.0")) {
-                alloc.free(public_host.?);
-                public_host = null;
-            }
-
-            // ── 原生 TCP Relay 初始化（必须在 ChordNode 之前，因为 ChordNode 需要 relay_client 引用）──
-            //   relay server: 监听 listen_port 接受其他节点的连接
-            //   relay client: 连接 remote_host:remote_port
-            //   两者可同时存在（级联 relay）
-            if (cfg.proxy.enabled and std.mem.eql(u8, cfg.proxy.transport, "relay")) {
-                // 启动 relay server（如果配置了 listen_port）
-                if (cfg.proxy.listen_port > 0) {
-                    const rs = try alloc.create(relay.RelayServer);
-                    rs.* = try relay.RelayServer.init(alloc, cfg.proxy.relay_listen_host, cfg.proxy.listen_port, cfg.proxy.max_connections, cfg.proxy.max_per_user, 0, null);
-                    maybe_relay_server = rs;
-                    relay_server_thread = try std.Thread.spawn(.{}, relay.RelayServer.run, .{rs});
-                    std.debug.print("[relay] 中继服务器已启动 :{d}\n", .{cfg.proxy.listen_port});
-                }
-                // 启动 relay client（如果配置了 remote_host）
-                if (cfg.proxy.remote_host.len > 0) {
-                    const rc = try alloc.create(relay.RelayClient);
-                    const init_result = blk: {
-                        if (cfg.proxy.relay_ws) {
-                            break :blk relay.RelayClient.initWithOpts(
-                                alloc,
-                                cfg.proxy.remote_host,
-                                cfg.proxy.remote_port,
-                                effective_host,
-                                cfg.listen_port,
-                                cfg.listen_port,
-                                true,
-                                cfg.proxy.remote_path,
-                            );
-                        } else {
-                            break :blk relay.RelayClient.init(
-                                alloc,
-                                cfg.proxy.remote_host,
-                                cfg.proxy.remote_port,
-                                effective_host,
-                                cfg.listen_port,
-                                cfg.listen_port,
-                            );
-                        }
-                    };
-                    if (init_result) |client| {
-                        rc.* = client;
-                        maybe_relay_client = rc;
-                        relay_reader_thread = try std.Thread.spawn(.{}, relay.RelayClient.readerLoop, .{rc});
-                        // 如果同时有 relay server，把 client 设为 server 的上游（级联转发）
-                        // 注意：如果 relay client 连接到 127.0.0.1（本机 loopback），跳过上游设置
-                        // 否则会形成路由环（upstream_client 把请求发回自身 relay server）
-                        if (maybe_relay_server) |rs| {
-                            if (!std.mem.eql(u8, cfg.proxy.remote_host, "127.0.0.1")) {
-                                rs.upstream_client = rc;
-                                std.debug.print("[relay] 级联转发: 本地 client → {s}:{d}\n", .{ cfg.proxy.remote_host, cfg.proxy.remote_port });
-                            } else {
-                                std.debug.print("[relay] 跳过级联: client 连接到 127.0.0.1（本机 loopback）\n", .{});
-                            }
-                        } else {
-                            std.debug.print("[relay] 中继客户端已连接 {s}:{d}\n", .{ cfg.proxy.remote_host, cfg.proxy.remote_port });
-                        }
-                    } else |err| {
-                        std.debug.print("[relay] 连接到 {s}:{d} 失败: {}, 跳过 relay client\n", .{ cfg.proxy.remote_host, cfg.proxy.remote_port, err });
-                        alloc.destroy(rc);
-                    }
-                }
-            }
-
-            // ── 加密中继客户端初始化（在 ChordNode 之前） ──
-            if (cfg.encrypted_relay.enabled and cfg.encrypted_relay.relays.len > 0) {
-                // 转换 RelayAddr 类型（config.EncryptedRelayAddr → relay_client.RelayAddr）
-                var relay_buf: [8]encrypted_relay_mod.RelayAddr = undefined;
-                const count = @min(cfg.encrypted_relay.relays.len, relay_buf.len);
-                for (cfg.encrypted_relay.relays[0..count], 0..) |r, i| {
-                    relay_buf[i] = .{ .host = r.host, .port = r.port };
-                }
-                const er_relays = relay_buf[0..count];
-
-                const erc = try alloc.create(encrypted_relay_mod.EncryptedRelayAdapter);
-                erc.* = try encrypted_relay_mod.EncryptedRelayAdapter.init(
-                    alloc,
-                    .{
-                        .relays = er_relays,
-                        .use_tcp = cfg.encrypted_relay.use_tcp,
-                        .heartbeat_interval_ms = cfg.encrypted_relay.heartbeat_interval_ms,
-                        .timeout_ms = cfg.encrypted_relay.timeout_ms,
-                        .listen_port = cfg.listen_port,
-                        .inject_host = cfg.encrypted_relay.inject_host,
-                        .inject_port = cfg.encrypted_relay.inject_port,
-                    },
-                    identity.chordId(),
-                    identity.seed(),
-                    identity.publicKeyBytes(),
-                );
-                // 连接到中继（失败不阻塞，sendRequest 时自动重连）
-                erc.connect() catch |err| {
-                    std.debug.print("[encrypted_relay] 连接失败: {}, 延迟重连\n", .{err});
-                };
-                maybe_encrypted_relay = erc;
-                std.debug.print("[encrypted_relay] 适配器已初始化 ({} relays)\n", .{cfg.encrypted_relay.relays.len});
-            }
-
-            // 转换 BootstrapAddr → NodeAddr（兜底重连用）
-            // 先从配置的 bootstrap 列表构建
-            var boot_list = std.ArrayList(chord_types.NodeAddr).init(alloc);
-            for (cfg.bootstrap) |b| {
-                try boot_list.append(chord_types.NodeAddr{
-                    .id = 0,
-                    .host = b.host,
-                    .port = b.port,
-                    .tcp_port = b.tcp_port,
-                });
-            }
-
-            // 从 dns_seeds URL 获取种子节点（HTTP JSON: [{"host":"...","port":...,"tcp_port":...}]）
-            for (cfg.dns_seeds) |seed_url| {
-                std.debug.print("[p2p] 从 DNS 种子获取节点: {s}\n", .{seed_url});
-                const fetched = fetchBootstrapFromUrl(alloc, seed_url) catch |err| {
-                    std.debug.print("[p2p] DNS 种子 {s} 获取失败: {}\n", .{ seed_url, err });
-                    continue;
-                };
-                defer alloc.free(fetched);
-                for (fetched) |addr| {
-                    try boot_list.append(addr);
-                    std.debug.print("[p2p] DNS 种子发现节点: {s}:{d} tcp={d}\n", .{ addr.host, addr.port, addr.tcp_port });
-                }
-            }
-
-            const boot_addrs = try boot_list.toOwnedSlice();
-
-            var chord = try chord_node.ChordNode.init(
-                alloc,
-                node_id,
-                effective_host,
-                cfg.listen_host,
-                cfg.listen_port,
-                cfg.stabilize_interval_ms,
-                cfg.proxy.transport,
-                cfg.proxy.remote_host,
-                cfg.proxy.remote_port,
-                cfg.proxy.remote_path,
-                cfg.proxy.route_host,
-                cfg.proxy.route_port,
-                cfg.data_dir,
-                pk_hex[0..],
-                maybe_relay_client,
-                maybe_encrypted_relay,
-                cfg.transport_mode,
-                cfg.tcp_port,
-                cfg.external_tcp_port,
-                boot_addrs,
-            );
-            maybe_chord = &chord;
-            g_chord = &chord;
-            // 构造 Discovery 接缝：Chord 作为首个可替换后端，数据面/状态上报经此访问
-            g_disc = discovery_mod.Discovery{ .ctx = @ptrCast(&chord), .vtable = &chord_discovery.vtable };
+            std.debug.print("\n=== [P2P] 启动 libp2p sidecar ===\n", .{});
+            std.debug.print("[p2p] listen={d} bootstrap={d} relay_server={}\n", .{
+                cfg.listen_addrs.len, cfg.bootstrap.len, cfg.relay.server,
+            });
+            try p2p_config_mod.validate(cfg);
+            sidecar = try sidecar_mod.SidecarDiscovery.init(alloc, .{
+                .sidecar_path = cfg.sidecar_path,
+                .config_path = config_path,
+                .request_timeout_ms = cfg.request_timeout_ms,
+                .max_frame_bytes = cfg.max_frame_bytes,
+            });
+            sidecar_active = true;
+            g_disc = sidecar.discovery();
             if (g_disc) |*d| discovery_mod.setDiscovery(d);
-            if (g_disc) |*d| d.setControlHandler(pluginControlHandler);
-            if (top_cfg) |c| {
-                if (c.value.control_token) |tok| {
-                    if (g_disc) |*d| d.setControlToken(tok);
-                }
-            }
 
-            // 启动加密中继 readerLoop（接收其他节点转发来的数据）
-            if (maybe_encrypted_relay) |erc| {
-                erc_reader_thread = erc.startReaderLoop() catch |err| blk: {
-                    std.debug.print("[encrypted_relay] readerLoop 启动失败: {}\n", .{err});
-                    break :blk null;
-                };
-            }
-
-            // 启动 TCP 监听器（transport_mode == tcp 或 dual 时）
-            // 实际本地监听端口用 listen_port；tcp_port 仅用于对外通告（二者在平台映射场景可不同）
-            if (cfg.transport_mode != .udp) {
-                g_disc.?.startTcpListener(cfg.listen_host, cfg.listen_port) catch |err| {
-                    std.debug.print("[chord] TCP 监听器启动失败: {}\n", .{err});
-                };
-            }
-
-            // ── SOCKS5 代理（通过独立 relay TCP 隧道） ──
-            if (cfg.socks_proxy_port > 0 and cfg.socks_relay_host.len > 0) {
-                const socks_thread = try std.Thread.spawn(.{}, socks_relay.startProxy, .{
-                    alloc,
-                    cfg.socks_relay_host,
-                    cfg.socks_relay_port,
-                    effective_host,
-                    cfg.socks_proxy_port, // 用 SOCKS 端口注册，避免与 Chord relay client 冲突
-                    cfg.listen_port,
-                    cfg.socks_proxy_port,
-                });
-                socks_thread.detach();
-                std.debug.print("[p2p] SOCKS5 代理已启动 :{d} (独立 relay → {s}:{d})\n", .{
-                    cfg.socks_proxy_port, cfg.socks_relay_host, cfg.socks_relay_port,
-                });
-            }
-
-            // ── WSS 服务器初始化 ──
-            if (cfg.proxy.enabled and cfg.proxy.wss_enabled) {
-                const ws = try alloc.create(wss.WssServer);
-                if (cfg.proxy.wss_tcp_bridge) {
-                    ws.* = try wss.WssServer.initRelayBridge(
-                        alloc,
-                        "0.0.0.0",
-                        cfg.proxy.wss_port,
-                        cfg.proxy.wss_path,
-                        cfg.proxy.wss_cert_file,
-                        cfg.proxy.wss_key_file,
-                        "127.0.0.1",
-                        cfg.proxy.listen_port,
-                    );
-                } else {
-                    ws.* = try wss.WssServer.init(
-                        alloc,
-                        "0.0.0.0",
-                        cfg.proxy.wss_port,
-                        cfg.proxy.wss_path,
-                        cfg.proxy.wss_cert_file,
-                        cfg.proxy.wss_key_file,
-                        cfg.listen_port,
-                    );
-                }
-                maybe_wss_server = ws;
-                wss_server_thread = try std.Thread.spawn(.{}, wss.WssServer.run, .{ws});
-            }
-
-            // 代理线程初始化
-            if (cfg.proxy.enabled) {
-                if (std.mem.eql(u8, cfg.proxy.mode, "server")) {
-                    // ── 服务器模式: TCP ProxyServer ──
-                    if (std.mem.eql(u8, cfg.proxy.transport, "tcp")) {
-                        const ps_ptr = try alloc.create(proxy.TcpProxyServer);
-                        ps_ptr.* = try proxy.TcpProxyServer.init(alloc, cfg.listen_port, cfg.proxy.listen_port);
-                        maybe_proxy_server = ps_ptr;
-                        proxy_server_thread = try std.Thread.spawn(.{}, proxy.TcpProxyServer.run, .{ps_ptr});
-                        std.debug.print("[p2p] 代理服务器(TCP): :{d} → UDP :{d}\n", .{ cfg.proxy.listen_port, cfg.listen_port });
-                    }
-                } else if (std.mem.eql(u8, cfg.proxy.mode, "client")) {
-                    // ── 客户端模式 ──
-                    if (std.mem.eql(u8, cfg.proxy.transport, "websocket")) {
-                        // WebSocket reader 线程: 持久 WS → 本地 UDP
-                        proxy_reader_thread = try std.Thread.spawn(.{}, proxy.runWSReader, .{
-                            alloc,                 cfg.proxy.remote_host, cfg.proxy.remote_port,
-                            cfg.proxy.remote_path, cfg.listen_port,       cfg.listen_host,
-                            cfg.listen_port,
-                        });
-                        std.debug.print("[p2p] 代理客户端(WS): {s}:{d}{s} → route {s}:{d} (listener {s}:{d})\n", .{
-                            cfg.proxy.remote_host, cfg.proxy.remote_port, cfg.proxy.remote_path,
-                            cfg.proxy.route_host,  cfg.proxy.route_port,  cfg.listen_host,
-                            cfg.listen_port,
-                        });
-                    } else {
-                        std.debug.print("[p2p] 代理客户端(TCP): 按需连接 {s}:{d}\n", .{
-                            cfg.proxy.remote_host, cfg.proxy.remote_port,
-                        });
-                    }
-                }
-            }
-
-            // Bootstrap 加入网络：多引导节点学习（跨环融合）
-            if (boot_addrs.len > 0) {
-                for (boot_addrs) |boot_addr| {
-                    std.debug.print("[chord] Bootstrap 节点: {s}:{d}\n", .{ boot_addr.host, boot_addr.port });
-                }
-                chord.joinMulti(boot_addrs) catch |err| {
-                    std.debug.print("[chord] Bootstrap 全部失败: {}\n", .{err});
-                };
-            } else {
-                std.debug.print("[chord] 无 Bootstrap 配置, 作为孤立节点\n", .{});
-            }
-
-            // UDP Echo 调试服务（仅当配置了端口时启动）
-            if (cfg.proxy.udp_echo_port > 0) {
-                const echo_server = try alloc.create(@import("src/p2p/udpecho.zig").UdpEchoServer);
-                echo_server.* = try @import("src/p2p/udpecho.zig").UdpEchoServer.init(cfg.proxy.udp_echo_port);
-                _ = try std.Thread.spawn(.{}, struct {
-                    fn run(server: *@import("src/p2p/udpecho.zig").UdpEchoServer) void {
-                        server.run();
-                    }
-                }.run, .{echo_server});
-            }
+            control_server = try control_mod.Server.init(alloc, .{
+                .host = cfg.control_host,
+                .port = cfg.control_port,
+                .token = if (top_cfg) |c| c.value.control_token else null,
+            }, pluginControlHandler);
+            try control_server.start();
+            control_active = true;
 
             std.debug.print("=== [P2P] 初始化完成 ===\n\n", .{});
         } else {
@@ -1391,7 +1010,7 @@ pub fn main() !void {
             std.debug.print("[skip] {s}: embedded file {s} not found\n", .{ name, plug_cfg.embed_path });
             continue;
         };
-        const thread = std.Thread.spawn(.{}, runPlugin, .{ plug_cfg, wasm_data, maybe_chord }) catch |err| {
+        const thread = std.Thread.spawn(.{}, runPlugin, .{ plug_cfg, wasm_data, network_enabled }) catch |err| {
             std.debug.print("[error] 无法启动插件线程 {s}: {}\n", .{ name, err });
             continue;
         };
@@ -1402,156 +1021,10 @@ pub fn main() !void {
     threads.clearRetainingCapacity();
     std.debug.print("\nAll plugins executed.\n", .{});
 
-    // P2P 保活：给 stabilize 协议足够时间运行
-    if (p2p_cfg != null and p2p_cfg.?.enabled) {
+    // Tokio 在 sidecar 内驱动网络；宿主仅按配置保持进程与控制面存活。
+    if (network_enabled) {
         const run_duration = p2p_cfg.?.run_duration_s;
-        std.debug.print("[chord] 保持运行 {d}s 以完成 stabilize...\n", .{run_duration});
-        const print_interval = if (run_duration > 20) run_duration / 4 else run_duration;
-        var elapsed_s: u64 = 0;
-        var ticks_this_s: u32 = 0;
-        while (elapsed_s < run_duration) {
-            // 持续驱动事件循环（收消息/stabilize/看门狗/控制通道），100ms 一拍
-            if (maybe_chord) |chord| {
-                chord.tick() catch |err| {
-                    std.debug.print("[chord] tick 错误: {}\n", .{err});
-                };
-            }
-            std.time.sleep(100 * std.time.ns_per_ms);
-            ticks_this_s += 1;
-            if (ticks_this_s >= 10) {
-                ticks_this_s = 0;
-                elapsed_s += 1;
-                if (maybe_chord) |chord| {
-                    if (elapsed_s % print_interval == 0 or elapsed_s == run_duration) {
-                        chord.printState();
-                    }
-                }
-            }
-        }
+        std.debug.print("[p2p] sidecar 已就绪，保持运行 {d}s\n", .{run_duration});
+        std.time.sleep(run_duration * std.time.ns_per_s);
     }
-
-    // ── 关闭代理服务器 ────────────────────────────────────
-    if (proxy_server_thread) |t| {
-        if (maybe_proxy_server) |ps| {
-            std.debug.print("[proxy] 正在关闭代理服务器...\n", .{});
-            ps.deinit();
-        }
-        t.join();
-        std.debug.print("[proxy] 代理服务器已关闭\n", .{});
-    }
-    if (maybe_proxy_server) |ps| {
-        alloc.destroy(ps);
-    }
-
-    // ── 关闭代理 Reader ────────────────────────────────────
-    if (proxy_reader_thread) |t| {
-        std.debug.print("[proxy] 正在关闭代理 reader...\n", .{});
-        t.join();
-        std.debug.print("[proxy] 代理 reader 已关闭\n", .{});
-    }
-
-    // ── 关闭 Relay Reader ────────────────────────────────────
-    if (relay_reader_thread) |t| {
-        if (maybe_relay_client) |rc| {
-            rc.running = false;
-        }
-        t.join();
-        std.debug.print("[relay] reader 已关闭\n", .{});
-    }
-    if (maybe_relay_client) |rc| {
-        rc.deinit();
-        alloc.destroy(rc);
-    }
-
-    // ── 关闭加密中继客户端 ──────────────────────────────
-    if (maybe_encrypted_relay) |erc| {
-        erc.deinit();
-        alloc.destroy(erc);
-        std.debug.print("[encrypted_relay] 适配器已关闭\n", .{});
-    }
-
-    // ── 关闭 Relay Server ────────────────────────────────────
-    if (relay_server_thread) |t| {
-        if (maybe_relay_server) |rs| {
-            rs.stop();
-        }
-        t.join();
-        std.debug.print("[relay] 服务器已关闭\n", .{});
-    }
-    if (maybe_relay_server) |rs| {
-        rs.deinit();
-        alloc.destroy(rs);
-    }
-
-    // ── 关闭 WSS 服务器 ────────────────────────────────────
-    if (wss_server_thread) |t| {
-        if (maybe_wss_server) |ws| {
-            ws.stop();
-        }
-        t.join();
-        std.debug.print("[wss] 服务器已关闭\n", .{});
-    }
-    if (maybe_wss_server) |ws| {
-        ws.deinit();
-        alloc.destroy(ws);
-    }
-
-    // ── 关闭 P2P 网络 ────────────────────────────────────────
-    if (chord_thread) |ct| {
-        if (maybe_chord) |chord| {
-            std.debug.print("[chord] 正在关闭 P2P 网络...\n", .{});
-            chord.running = false;
-        }
-        ct.join();
-        std.debug.print("[chord] 已关闭\n", .{});
-    }
-    if (maybe_chord) |chord| {
-        chord.deinit();
-    }
-}
-
-/// 从 HTTP URL 获取 Bootstrap 节点列表
-/// 期望响应格式: [{"host":"...","port":...,"tcp_port":...}]
-fn fetchBootstrapFromUrl(alloc: std.mem.Allocator, url: []const u8) ![]chord_types.NodeAddr {
-    if (!std.mem.startsWith(u8, url, "http://")) return error.UnsupportedProtocol;
-    const rest = url["http://".len..];
-    const slash_pos = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
-    const host_port = rest[0..slash_pos];
-    const path = if (slash_pos < rest.len) rest[slash_pos..] else "/";
-
-    const colon = std.mem.indexOfScalar(u8, host_port, ':') orelse return error.InvalidUrl;
-    const host = host_port[0..colon];
-    const port = try std.fmt.parseInt(u16, host_port[colon + 1 ..], 10);
-
-    const addr = try std.net.Address.parseIp(host, port);
-    const stream = try std.net.tcpConnectToAddress(addr);
-    defer stream.close();
-
-    var req = std.ArrayList(u8).init(alloc);
-    defer req.deinit();
-    try req.writer().print("GET {s} HTTP/1.0\r\nHost: {s}\r\nConnection: close\r\n\r\n", .{ path, host });
-    try stream.writeAll(req.items);
-
-    var resp: [8192]u8 = undefined;
-    const n = try stream.readAll(&resp);
-    if (n == 0) return error.EmptyResponse;
-
-    const body_start = std.mem.indexOf(u8, resp[0..n], "\r\n\r\n") orelse return error.InvalidResponse;
-    const body = resp[body_start + 4 .. n];
-
-    const parsed = try std.json.parseFromSlice([]const p2p_config_mod.BootstrapAddr, alloc, body, .{
-        .ignore_unknown_fields = true,
-    });
-    defer parsed.deinit();
-
-    var list = std.ArrayList(chord_types.NodeAddr).init(alloc);
-    for (parsed.value) |b| {
-        try list.append(chord_types.NodeAddr{
-            .id = 0,
-            .host = try alloc.dupe(u8, b.host),
-            .port = b.port,
-            .tcp_port = b.tcp_port,
-        });
-    }
-    return list.toOwnedSlice();
 }

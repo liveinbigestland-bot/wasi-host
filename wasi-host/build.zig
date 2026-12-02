@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// 获取 git describe 版本字符串
 fn getGitDescribe(b: *std.Build) ?[]const u8 {
@@ -83,27 +84,10 @@ pub fn build(b: *std.Build) void {
     // 其暂存目录可能在构建其他目标（如 test）时被缓存清理清空）
     exe.addIncludePath(b.path("wasm3/source"));
 
-    // 检测是否本机编译（不是交叉编译）
-    const native_target = b.resolveTargetQuery(.{});
-    const building_natively = host_target.result.cpu.arch == native_target.result.cpu.arch and
-        host_target.result.os.tag == native_target.result.os.tag;
-
-    std.debug.print("[build] Platform: {s}, Arch: {s}, Building natively: {}\n", .{
+    std.debug.print("[build] Platform: {s}, Arch: {s}\n", .{
         @tagName(host_target.result.os.tag),
         @tagName(host_target.result.cpu.arch),
-        building_natively,
     });
-
-    // WSS TLS 支持需要 OpenSSL（仅本机 Linux 编译）
-    const wss_tls_enabled = building_natively and host_target.result.os.tag == .linux;
-    if (wss_tls_enabled) {
-        exe.linkSystemLibrary("ssl");
-        exe.linkSystemLibrary("crypto");
-    }
-
-    const options = b.addOptions();
-    options.addOption(bool, "wss_tls_enabled", wss_tls_enabled);
-    exe.root_module.addOptions("build_options", options);
 
     // Add logging module
     const logging_module = b.createModule(.{
@@ -115,17 +99,28 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(exe);
 
-    // ── Encrypted Relay Server 独立二进制 ──
-    const relay_server = b.addExecutable(.{
-        .name = "relay-server",
-        .root_source_file = b.path("src/relay/main.zig"),
-        .target = host_target,
-        .optimize = optimize,
-        .strip = optimize != .Debug,
-    });
-    relay_server.linkLibC();
-    relay_server.root_module.addImport("logging", logging_module);
-    b.installArtifact(relay_server);
+    // host+sidecar 必须作为同一目标的一对产物安装。
+    const rust_triple: []const u8 = switch (host_target.result.os.tag) {
+        .windows => if (host_target.result.cpu.arch == .x86_64)
+            "x86_64-pc-windows-msvc"
+        else
+            @panic("unsupported Windows Rust target"),
+        .linux => switch (host_target.result.cpu.arch) {
+            .x86_64 => "x86_64-unknown-linux-musl",
+            .arm => "armv7-unknown-linux-musleabihf",
+            else => @panic("unsupported Linux Rust target"),
+        },
+        else => @panic("unsupported sidecar target"),
+    };
+    const native_windows = host_target.result.os.tag == .windows and builtin.os.tag == .windows;
+    const cargo_build = b.addSystemCommand(&.{"cargo"});
+    cargo_build.addArg(if (native_windows) "build" else "zigbuild");
+    cargo_build.addArgs(&.{ "--manifest-path", "sidecar/Cargo.toml", "--locked", "--release", "--target", rust_triple });
+    const rust_bin_name = if (host_target.result.os.tag == .windows) "wasi-host-p2pd.exe" else "wasi-host-p2pd";
+    const rust_bin_path = b.fmt("sidecar/target/{s}/release/{s}", .{ rust_triple, rust_bin_name });
+    const install_sidecar = b.addInstallBinFile(b.path(rust_bin_path), rust_bin_name);
+    install_sidecar.step.dependOn(&cargo_build.step);
+    b.getInstallStep().dependOn(&install_sidecar.step);
 
     // ── wasi-hostd 守护进程 ──
     const daemon = b.addExecutable(.{
@@ -165,32 +160,20 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_test.step);
     }
 
-    // chord core（ring/types/routing/node 互相 import；node 虽无 test 块但编译即做依赖校验）
-    inline for (.{
-        "src/p2p/chord/ring.zig",
-        "src/p2p/chord/types.zig",
-        "src/p2p/chord/routing.zig",
-        "src/p2p/chord/node.zig",
-    }) |path| {
-        const test_obj = b.addTest(.{
-            .root_source_file = b.path(path),
-            .target = host_target,
-            .optimize = optimize,
-        });
-        const run_test = b.addRunArtifact(test_obj);
-        test_step.dependOn(&run_test.step);
-    }
-
-    // Discovery 接缝层：接口含 vtable 派发测试；适配器无 test 块但编译即校验依赖
+    // Discovery、配置和独立控制面契约。
     inline for (.{
         "src/p2p/discovery.zig",
-        "src/p2p/chord/chord_discovery.zig",
+        "src/p2p/config.zig",
+        "src/p2p/sidecar_discovery.zig",
+        "src/control/server.zig",
     }) |path| {
         const test_obj = b.addTest(.{
             .root_source_file = b.path(path),
             .target = host_target,
             .optimize = optimize,
         });
+        test_obj.linkLibC();
+        if (host_target.result.os.tag == .windows) test_obj.linkSystemLibrary("ws2_32");
         const run_test = b.addRunArtifact(test_obj);
         test_step.dependOn(&run_test.step);
     }
@@ -247,4 +230,7 @@ pub fn build(b: *std.Build) void {
     daemon_test.linkLibC();
     const run_daemon_test = b.addRunArtifact(daemon_test);
     test_step.dependOn(&run_daemon_test.step);
+
+    const cargo_test = b.addSystemCommand(&.{ "cargo", "test", "--manifest-path", "sidecar/Cargo.toml", "--locked" });
+    test_step.dependOn(&cargo_test.step);
 }
