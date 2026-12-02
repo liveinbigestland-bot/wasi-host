@@ -129,6 +129,10 @@ pub const TcpTransport = struct {
     }
 
     /// Accept 循环：接收 TCP 连接 → 帧解码 → UDP 注入本地 Chord → TCP 回复
+    ///
+    /// 每连接独立线程处理：单个请求最长 5s 的 UDP 等待绝不能阻塞 accept，
+    /// 否则中继注入与远端节点 TCP 直连请求互相排队（监听器为本节点全部
+    /// 入站 TCP 共用），引发连锁超时与对端误判失联。
     pub fn acceptLoop(self: *TcpTransport, udp_port: u16) void {
         log.info("[tcp] accept 循环启动, UDP 目标 127.0.0.1:{d}", .{udp_port});
         while (self.running) {
@@ -138,8 +142,12 @@ pub const TcpTransport = struct {
                 continue;
             };
             log.info("[tcp] 接受连接: {}", .{conn.address});
-            self.handleConnection(conn, udp_port);
-            log.info("[tcp] 连接处理完成: {}", .{conn.address});
+            const t = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, handleConnection, .{ self, conn, udp_port }) catch {
+                // 线程创建失败退化为同步处理
+                handleConnection(self, conn, udp_port);
+                continue;
+            };
+            t.detach();
         }
     }
 
@@ -182,12 +190,14 @@ pub const TcpTransport = struct {
         };
         posix.connect(udp_fd, @as(*const posix.sockaddr, @ptrCast(&target)), @sizeOf(posix.sockaddr.in)) catch |err| {
             log.info("[tcp] UDP connect 127.0.0.1:{d} 失败: {}", .{ udp_port, err });
+            writeEmptyResponse(conn);
             return;
         };
 
         // 注入消息到本地 Chord
         _ = posix.send(udp_fd, buf[0..msg_len], 0) catch |err| {
             log.info("[tcp] UDP 注入失败: {}", .{err});
+            writeEmptyResponse(conn);
             return;
         };
 
@@ -208,6 +218,7 @@ pub const TcpTransport = struct {
             } else {
                 log.info("[tcp] UDP 接收错误: {}", .{err});
             }
+            writeEmptyResponse(conn);
             return;
         };
         resp_len = r;
@@ -219,5 +230,12 @@ pub const TcpTransport = struct {
         conn.stream.writeAll(recv_buf[0..resp_len]) catch |err| {
             log.info("[tcp] TCP 回复失败: {}", .{err});
         };
+    }
+
+    /// 快速失败：UDP 注入链路异常时显式回写零长响应，让上游立即收到
+    /// 完整帧并进入 fallback，而不是空等超时后收到 ConnectionReset。
+    fn writeEmptyResponse(conn: std.net.Server.Connection) void {
+        const zero: [4]u8 = .{ 0, 0, 0, 0 };
+        conn.stream.writeAll(&zero) catch {};
     }
 };

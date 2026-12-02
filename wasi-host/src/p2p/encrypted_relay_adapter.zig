@@ -25,6 +25,10 @@ pub const EncryptedRelayConfig = struct {
     heartbeat_interval_ms: u64 = 25_000,
     timeout_ms: u64 = 5_000,
     listen_port: u16 = 20808,
+    /// 入站请求注入本地 Chord TCP 监听器的地址（默认 loopback）
+    inject_host: []const u8 = "127.0.0.1",
+    /// 入站请求注入端口（0 = 用 listen_port）
+    inject_port: u16 = 0,
 };
 
 /// 单个在途请求：reader 按 req_id 填充响应并 set event
@@ -135,16 +139,19 @@ pub const EncryptedRelayAdapter = struct {
             call.event.timedWait(timeout_ms * std.time.ns_per_ms) catch break :blk false;
             break :blk true;
         };
-        self.removeCall(req_id, call);
 
         if (!signaled) {
+            self.removeCall(req_id, call);
             self.consecutive_failures += 1;
             return error.Timeout;
         }
 
+        // 必须先从 call 拷贝响应，再 removeCall（removeCall 会 destroy call，
+        // 否则此处为释放后使用，响应恰好到达时段错误）
         self.consecutive_failures = 0;
         const copy_len = @min(call.len, resp_buf.len);
         @memcpy(resp_buf[0..copy_len], call.data[0..copy_len]);
+        self.removeCall(req_id, call);
         return copy_len;
     }
 
@@ -217,9 +224,13 @@ fn readerLoopFn(adapter: *EncryptedRelayAdapter) void {
 
         const rev = pfds[0].revents;
         var failed = false;
-        if ((rev & (posix.POLL.ERR | posix.POLL.NVAL)) != 0) failed = true;
+        if ((rev & (posix.POLL.ERR | posix.POLL.NVAL)) != 0) {
+            failed = true;
+        }
         // HUP 但仍有 IN：先读完再说
-        if ((rev & posix.POLL.HUP) != 0 and (rev & posix.POLL.IN) == 0) failed = true;
+        if ((rev & posix.POLL.HUP) != 0 and (rev & posix.POLL.IN) == 0) {
+            failed = true;
+        }
 
         if (!failed and (rev & posix.POLL.IN) != 0) {
             var got_any = false;
@@ -295,65 +306,112 @@ fn processFrame(adapter: *EncryptedRelayAdapter, frame: []const u8) void {
         }
         adapter.calls_mutex.unlock();
     } else {
-        handleIncomingRequest(adapter, req_id, &peer_id, payload);
+        dispatchInject(adapter, req_id, peer_id, payload);
     }
+}
+
+/// 异步注入任务：payload 为调用方复制的独立副本
+const InjectJob = struct {
+    adapter: *EncryptedRelayAdapter,
+    req_id: u32,
+    peer_id: NodeID,
+    payload: []u8,
+};
+
+fn injectWorker(job: *InjectJob) void {
+    const adapter = job.adapter;
+    defer {
+        adapter.alloc.free(job.payload);
+        adapter.alloc.destroy(job);
+    }
+    handleIncomingRequest(adapter, job.req_id, &job.peer_id, job.payload);
+}
+
+/// reader 是唯一读 fd 的线程，绝不能被最长 5s 的本地 sendAndWait 卡住：
+/// 否则其他 pending 响应无人读取（连锁超时）、outbox 无法 pump（本端
+/// 响应迟到 → 对端超时）。复制 payload 后交给短命工作线程，reader
+/// 立即回到事件循环。
+fn dispatchInject(adapter: *EncryptedRelayAdapter, req_id: u32, peer_id: NodeID, payload: []const u8) void {
+    const payload_copy = adapter.alloc.dupe(u8, payload) catch return;
+    const job = adapter.alloc.create(InjectJob) catch {
+        adapter.alloc.free(payload_copy);
+        return;
+    };
+    job.* = .{ .adapter = adapter, .req_id = req_id, .peer_id = peer_id, .payload = payload_copy };
+    const t = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, injectWorker, .{job}) catch {
+        adapter.alloc.free(job.payload);
+        adapter.alloc.destroy(job);
+        return;
+    };
+    t.detach();
 }
 
 /// 入站请求经本地 TCP 注入 Chord 节点，响应以同 req_id 回写
 fn handleIncomingRequest(adapter: *EncryptedRelayAdapter, req_id: u32, peer_id: *const NodeID, payload: []const u8) void {
+    const inject_port = if (adapter.config.inject_port > 0) adapter.config.inject_port else adapter.config.listen_port;
     var resp_buf: [65536]u8 = undefined;
     const resp_n = TcpTransport.sendAndWait(
-        "127.0.0.1",
-        adapter.config.listen_port,
+        adapter.config.inject_host,
+        inject_port,
         payload,
         &resp_buf,
         5000,
-    ) catch return;
+    ) catch {
+        // 注入失败也回写空响应：上游收到完整帧后立即进入 fallback，
+        // 不必空等满超时（与 tcp.zig 的 UDP 快速失败语义对齐）
+        adapter.client.sendData(peer_id.*, req_id, relay_client.FLAG_RESPONSE, &.{}) catch {};
+        return;
+    };
 
     adapter.client.sendData(peer_id.*, req_id, relay_client.FLAG_RESPONSE, resp_buf[0..resp_n]) catch {};
 }
 
-/// 断连处理：标记离线 → relay 切换 → backoff → 重连。
-/// 返回 false = 所有中继耗尽，reader 应退出。
+/// 断连处理：标记离线 → relay 轮换 → backoff → 重连。
+/// 返回 false = reader 应退出（仅当未配置中继或被显式标记 exhausted）。
+/// 单中继场景绝不永久放弃：relay 重启期间节点靠指数退避循环重连。
 fn handleDisconnect(adapter: *EncryptedRelayAdapter, consecutive_fails: *u32) bool {
     adapter.connected = false;
     adapter.client.clearOutbox();
-    consecutive_fails.* += 1;
 
-    if (adapter.relays_exhausted) return false;
+    if (adapter.config.relays.len == 0 or adapter.relays_exhausted) return false;
 
-    adapter.attempts_on_relay += 1;
-    if (adapter.attempts_on_relay >= adapter.relay_switch_threshold) {
-        adapter.relay_index += 1;
-        adapter.attempts_on_relay = 0;
-        if (adapter.relay_index >= adapter.config.relays.len) {
-            adapter.relays_exhausted = true;
-            log.info("[encrypted_relay/reader] 所有 {} 个中继均不可用，标记 exhausted", .{adapter.config.relays.len});
-            return false;
+    var attempt: u32 = 0;
+    while (true) {
+        consecutive_fails.* += 1;
+
+        // 每 relay_switch_threshold 次失败轮换一个中继（取模循环，不永久放弃）
+        if (attempt > 0 and attempt % adapter.relay_switch_threshold == 0) {
+            adapter.relay_index = (adapter.relay_index + 1) % adapter.config.relays.len;
+            log.info("[encrypted_relay/reader] 切换到中继[{}]", .{adapter.relay_index});
         }
-        log.info("[encrypted_relay/reader] 切换到中继[{}]", .{adapter.relay_index});
+
+        const shift: u6 = @intCast(@min(consecutive_fails.*, @as(u32, 6)));
+        const backoff_ms: u64 = @min(@as(u64, 1000) << shift, @as(u64, 60000));
+        log.info("[encrypted_relay/reader] 断开, {}ms 后重试#{}", .{ backoff_ms, consecutive_fails.* });
+        std.time.sleep(backoff_ms * std.time.ns_per_ms);
+
+        if (readerConnectLocked(adapter)) {
+            consecutive_fails.* = 0;
+            adapter.attempts_on_relay = 0;
+            log.info("[encrypted_relay/reader] 重连成功", .{});
+            return true;
+        }
+        attempt += 1;
     }
-
-    const shift: u6 = @intCast(@min(consecutive_fails.*, @as(u32, 6)));
-    const backoff_ms: u64 = @min(@as(u64, 1000) << shift, @as(u64, 60000));
-    log.info("[encrypted_relay/reader] 断开, {}ms 后重试#{}", .{ backoff_ms, consecutive_fails.* });
-    std.time.sleep(backoff_ms * std.time.ns_per_ms);
-
-    if (adapter.relays_exhausted) return false;
-
-    if (readerConnectLocked(adapter)) {
-        log.info("[encrypted_relay/reader] 重连成功", .{});
-        return true;
-    }
-    return false;
 }
 
 fn readerConnectLocked(adapter: *EncryptedRelayAdapter) bool {
     adapter.connect_mutex.lock();
     defer adapter.connect_mutex.unlock();
-    if (adapter.connected) return true;
-    adapter.client.connectTo(adapter.relay_index) catch return false;
-    adapter.client.register() catch return false;
+    if (adapter.connected) {
+        return true;
+    }
+    adapter.client.connectTo(adapter.relay_index) catch {
+        return false;
+    };
+    adapter.client.register() catch {
+        return false;
+    };
     adapter.connected = true;
     return true;
 }

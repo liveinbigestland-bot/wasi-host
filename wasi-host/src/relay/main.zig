@@ -265,8 +265,8 @@ pub const RelayServer = struct {
         authenticated = true;
 
         if (replaced_fd) |old_fd| {
-            std.debug.print("[relay2] 节点 {s} 重连，替换旧连接\n", .{std.fmt.fmtSliceHexLower(&node_id)});
-            _ = posix.shutdown(old_fd, .both) catch {};
+            // posix.shutdown 在 Linux/Windows 对失效 fd 走 unreachable，必须用容错版本
+            safeShutdown(old_fd);
         }
 
         // ── 2. 非阻塞 poll 事件循环 ──
@@ -281,21 +281,33 @@ pub const RelayServer = struct {
                 .events = posix.POLL.IN | (if (has_out) posix.POLL.OUT else @as(i16, 0)),
                 .revents = 0,
             }};
-            const poll_rc = posix.poll(&pfds, self.config.io_poll_ms) catch break;
+            const poll_rc = posix.poll(&pfds, self.config.io_poll_ms) catch {
+                break;
+            };
             if (poll_rc == 0) continue;
             const rev = pfds[0].revents;
 
-            if ((rev & (posix.POLL.ERR | posix.POLL.NVAL)) != 0) break;
+            if ((rev & (posix.POLL.ERR | posix.POLL.NVAL)) != 0) {
+                break;
+            }
 
             if ((rev & posix.POLL.IN) != 0) {
                 while (true) {
                     const n = posix.recv(fd, &io_buf, 0) catch |err| switch (err) {
                         error.WouldBlock => break,
-                        error.ConnectionResetByPeer => return,
-                        else => return,
+                        error.ConnectionResetByPeer => {
+                            return;
+                        },
+                        else => {
+                            return;
+                        },
                     };
-                    if (n == 0) return;
-                    rs.append(io_buf[0..n]) catch return;
+                    if (n == 0) {
+                        return;
+                    }
+                    rs.append(io_buf[0..n]) catch {
+                        return;
+                    };
                 }
 
                 while (rs.nextFrame()) |frame_const| {
@@ -322,7 +334,9 @@ pub const RelayServer = struct {
             }
 
             if ((rev & posix.POLL.OUT) != 0) {
-                self.registry.pumpOutbox(fd) catch break;
+                self.registry.pumpOutbox(fd) catch {
+                    break;
+                };
             }
 
             // POLL.HUP 且数据已排空：nextFrame 无帧时下次 poll 仍 HUP，

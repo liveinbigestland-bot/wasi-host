@@ -193,7 +193,14 @@ pub const RelayClient = struct {
     pub fn connect(self: *RelayClient) !void {
         for (self.config.relays, 0..) |relay, i| {
             const addr = resolveRelay(self.alloc, relay) catch continue;
-            const fd = connectTCP(addr) catch continue;
+            const fd = connectTCP(addr, @intCast(self.config.timeout_ms)) catch continue;
+            // 与 connectTo 一致：替换 fd 前必须关闭旧连接，否则竞态重连时
+            // （ensureConnected 与 reader 的 handleDisconnect 并发）泄漏 fd，
+            // 在对端 FIN 后堆积为 CLOSE-WAIT。
+            if (self.fd != invalid_socket) {
+                posix.close(self.fd);
+                self.fd = invalid_socket;
+            }
             self.fd = fd;
             self.relay_addr = addr;
             self.current_relay_index = i;
@@ -211,7 +218,7 @@ pub const RelayClient = struct {
         }
         const relay = self.config.relays[index];
         const addr = resolveRelay(self.alloc, relay) catch return error.AllRelaysFailed;
-        const fd = connectTCP(addr) catch return error.AllRelaysFailed;
+        const fd = connectTCP(addr, @intCast(self.config.timeout_ms)) catch return error.AllRelaysFailed;
         self.fd = fd;
         self.relay_addr = addr;
         self.current_relay_index = index;
@@ -371,7 +378,10 @@ fn sendAll(fd: posix.socket_t, data: []const u8) !void {
     var written: usize = 0;
     while (written < data.len) {
         const n = posix.send(fd, data[written..], 0) catch |err| switch (err) {
-            error.WouldBlock => continue,
+            error.WouldBlock => {
+                std.time.sleep(1 * std.time.ns_per_ms);
+                continue;
+            },
             else => return err,
         };
         if (n == 0) return error.ConnectionClosed;
@@ -383,7 +393,10 @@ fn recvExact(fd: posix.socket_t, buf: []u8) !void {
     var total: usize = 0;
     while (total < buf.len) {
         const n = posix.recv(fd, buf[total..], 0) catch |err| switch (err) {
-            error.WouldBlock, error.ConnectionTimedOut => continue,
+            error.WouldBlock, error.ConnectionTimedOut => {
+                std.time.sleep(1 * std.time.ns_per_ms);
+                continue;
+            },
             else => return err,
         };
         if (n == 0) return error.ConnectionClosed;
@@ -416,12 +429,39 @@ fn resolveRelay(alloc: std.mem.Allocator, relay: RelayAddr) !std.net.Address {
     return list.addrs[0];
 }
 
-fn connectTCP(addr: std.net.Address) !posix.socket_t {
+fn connectTCP(addr: std.net.Address, timeout_ms: u32) !posix.socket_t {
     const fd = try posix.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
     errdefer posix.close(fd);
+    // 非阻塞 connect + poll 超时，避免不可达地址长时间挂住调用线程
+    try setNonblocking(fd);
     posix.connect(fd, &addr.any, addr.getOsSockLen()) catch |err| switch (err) {
         error.WouldBlock => {},
         else => return err,
     };
+    var pfd = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
+    const rc = try posix.poll(&pfd, @intCast(timeout_ms));
+    if (rc == 0) return error.ConnectionTimedOut;
+    // Zig 0.14 posix.getsockopt 有 len 断言（Windows/Linux 均可能触发 panic），
+    // 统一用 raw 调用取 SO_ERROR，返回码直接丢弃。
+    var soerr: c_int = 0;
+    var optlen: c_int = @sizeOf(c_int);
+    if (builtin.os.tag == .windows) {
+        _ = std.os.windows.ws2_32.getsockopt(fd, std.os.windows.ws2_32.SOL.SOCKET, std.os.windows.ws2_32.SO.ERROR, @ptrCast(&soerr), &optlen);
+    } else {
+        _ = std.os.linux.getsockopt(fd, std.os.linux.SOL.SOCKET, std.os.linux.SO.ERROR, @ptrCast(&soerr), @ptrCast(&optlen));
+    }
+    if (soerr != 0) return error.ConnectionRefused;
     return fd;
+}
+
+/// readerLoop 依赖非阻塞 fd（recv 遇 WouldBlock 退出），握手 recvExact 也容忍 WouldBlock
+fn setNonblocking(fd: posix.socket_t) !void {
+    if (builtin.os.tag == .windows) {
+        var nonblock: u32 = 1;
+        const rc = std.os.windows.ws2_32.ioctlsocket(fd, std.os.windows.ws2_32.FIONBIO, &nonblock);
+        if (rc != 0) return error.IoctlFailed;
+    } else {
+        const fl = std.os.linux.fcntl(fd, std.os.linux.F.GETFL, 0);
+        _ = std.os.linux.fcntl(fd, std.os.linux.F.SETFL, fl | @as(usize, std.os.linux.SOCK.NONBLOCK));
+    }
 }

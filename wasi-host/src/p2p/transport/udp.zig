@@ -8,13 +8,20 @@ pub const UdpSocket = struct {
     fd: posix.socket_t,
 
     pub fn bind(port: u16) !UdpSocket {
+        return bindHost("0.0.0.0", port);
+    }
+
+    pub fn bindHost(host: []const u8, port: u16) !UdpSocket {
         const fd = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM, posix.IPPROTO.UDP);
+        errdefer posix.close(fd);
 
         const opt: c_int = 1;
         try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, &std.mem.toBytes(opt));
 
-        const addr = std.net.Address.initIp4(.{ 0, 0, 0, 0 }, port);
-        try posix.bind(fd, &addr.any, @sizeOf(posix.sockaddr.in));
+        // 解析失败回退 0.0.0.0（兼容主机名配置）
+        const parsed = std.net.Address.parseIp(host, port) catch
+            std.net.Address.initIp4(.{ 0, 0, 0, 0 }, port);
+        try posix.bind(fd, &parsed.any, @sizeOf(posix.sockaddr.in));
 
         // 设置非阻塞模式
         setNonblocking(fd, true) catch {};
