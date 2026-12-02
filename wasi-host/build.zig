@@ -181,6 +181,20 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_test.step);
     }
 
+    // Discovery 接缝层：接口含 vtable 派发测试；适配器无 test 块但编译即校验依赖
+    inline for (.{
+        "src/p2p/discovery.zig",
+        "src/p2p/chord/chord_discovery.zig",
+    }) |path| {
+        const test_obj = b.addTest(.{
+            .root_source_file = b.path(path),
+            .target = host_target,
+            .optimize = optimize,
+        });
+        const run_test = b.addRunArtifact(test_obj);
+        test_step.dependOn(&run_test.step);
+    }
+
     // transport（tcp/udp 需要 linkLibC）
     inline for (.{
         "src/p2p/transport/tcp.zig",

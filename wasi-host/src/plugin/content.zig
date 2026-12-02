@@ -13,7 +13,7 @@
 /// - 本地缓存：wasm-cache/<hex>.wasm
 const std = @import("std");
 
-const chord_node = @import("../p2p/chord/node.zig");
+const discovery = @import("../p2p/discovery.zig");
 const ring = @import("../p2p/chord/ring.zig");
 const meta_types = @import("../p2p/metadata/types.zig");
 const Permission = meta_types.Permission;
@@ -26,17 +26,6 @@ pub const HASH_HEX_LEN: usize = 64;
 pub const max_plugin_bytes: usize = 40 * 1024;
 
 pub const cache_dir = "wasm-cache";
-
-/// 进程内 ChordNode 引用（由 main 设置），供无参路径取用
-var global_chord: ?*chord_node.ChordNode = null;
-
-pub fn setChord(c: ?*chord_node.ChordNode) void {
-    global_chord = c;
-}
-
-pub fn getChord() ?*chord_node.ChordNode {
-    return global_chord;
-}
 
 const b64_enc = std.base64.standard.Encoder;
 const b64_dec = std.base64.standard.Decoder;
@@ -155,7 +144,7 @@ pub fn writeCache(hex: []const u8, bytes: []const u8) !void {
 // ── DHT 发布 / 拉取 ───────────────────────────────
 
 /// 发布字节码到内容键；返回内容 hash
-pub fn publish(chord: *chord_node.ChordNode, alloc: std.mem.Allocator, bytes: []const u8) ![HASH_HEX_LEN]u8 {
+pub fn publish(alloc: std.mem.Allocator, bytes: []const u8) ![HASH_HEX_LEN]u8 {
     if (bytes.len == 0) return error.EmptyPlugin;
     if (bytes.len > max_plugin_bytes) return error.PluginTooLarge;
 
@@ -168,48 +157,28 @@ pub fn publish(chord: *chord_node.ChordNode, alloc: std.mem.Allocator, bytes: []
     const value_b64 = try b64Encode(alloc, bytes);
     defer alloc.free(value_b64);
 
-    const target = try chord.locateKey(keyToId(key));
-
-    const resp = try chord.sendAndWait(.{
-        .dht_put = .{
-            .key = key,
-            .value = value_b64,
-            .owner = owner,
-            .permission = @intFromEnum(Permission.public_read),
-            .version = 0,
-            .timestamp = std.time.milliTimestamp(),
-        },
-    }, .dht_put_resp, target, 10_000);
-
-    switch (resp) {
-        .dht_put_resp => |body| {
-            if (!body.ok) return error.PublishRejected;
-        },
-        else => return error.UnexpectedResponse,
-    }
+    const disc = discovery.getDiscovery() orelse return error.NoDiscovery;
+    const ok = try disc.dhtPut(keyToId(key), key, value_b64, owner, @intFromEnum(Permission.public_read));
+    if (!ok) return error.PublishRejected;
     return hex;
 }
 
 /// 从 DHT 拉取并验证；hash 不匹配即拒绝（防止持有节点以假内容应答）
-pub fn fetch(chord: *chord_node.ChordNode, alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
+pub fn fetch(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
     if (!isValidHash(hex)) return error.InvalidHash;
 
     const key = try contentKey(alloc, hex);
     defer alloc.free(key);
 
-    const target = try chord.locateKey(keyToId(key));
+    const disc = discovery.getDiscovery() orelse return error.NoDiscovery;
+    const entry = (try disc.dhtGet(alloc, keyToId(key), key)) orelse return error.NotFound;
+    defer {
+        alloc.free(entry.key);
+        alloc.free(entry.value);
+        alloc.free(entry.owner);
+    }
 
-    const resp = try chord.sendAndWait(.{
-        .dht_get = .{ .key = key },
-    }, .dht_get_resp, target, 10_000);
-
-    const body = switch (resp) {
-        .dht_get_resp => |b| b,
-        else => return error.UnexpectedResponse,
-    };
-    if (!body.found) return error.NotFound;
-
-    const bytes = try b64Decode(alloc, body.value);
+    const bytes = try b64Decode(alloc, entry.value);
     errdefer alloc.free(bytes);
 
     const got = hashHex(bytes);

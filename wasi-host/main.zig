@@ -25,13 +25,17 @@ const p2p_bindings = @import("src/host/p2p_bindings.zig");
 const posix = std.posix;
 const plugin_mod = @import("src/plugin/manager.zig");
 const content_mod = @import("src/plugin/content.zig");
+const discovery_mod = @import("src/p2p/discovery.zig");
+const chord_discovery = @import("src/p2p/chord/chord_discovery.zig");
 
 /// 进程级分配器（runPlugin 作为线程入口时无法通过参数获得）
 var g_alloc: std.mem.Allocator = undefined;
 /// 动态插件运行时管理器（worker 完成时回写结果）
 var g_plugin_manager: ?*plugin_mod.Manager = null;
-/// 当前 Chord 节点（动态插件 network=true 时使用）
+/// 当前 Chord 节点（动态插件 network=true 时使用；生命周期编排保留在组合根）
 var g_chord: ?*chord_node.ChordNode = null;
+/// Discovery 接口实例（包装 ChordNode），数据面与状态上报经此取用
+var g_disc: ?discovery_mod.Discovery = null;
 
 const plug_ai = @embedFile("plug/ai_plugin.wasm");
 const plug_api = @embedFile("plug/api_plugin.wasm");
@@ -369,12 +373,13 @@ fn pluginControlHandler(
 ) ?[]u8 {
     // 节点状态查询（不依赖 plugin manager）
     if (std.mem.eql(u8, action, "node_status")) {
-        const chord = g_chord orelse {
+        const disc = discovery_mod.getDiscovery() orelse {
             return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = "chord unavailable" }, .{}) catch null;
         };
-        const nid_hex = arena.dupe(u8, &chord_ring.idToHex(chord.own_id)) catch return null;
-        const succ = chord.routing.successor;
-        const pred = chord.routing.predecessor;
+        const st = disc.state();
+        const nid_hex = arena.dupe(u8, &chord_ring.idToHex(st.own_id)) catch return null;
+        const succ = st.successor;
+        const pred = st.predecessor;
         const succ_hex = if (succ) |s| (arena.dupe(u8, &chord_ring.idToHex(s.id)) catch return null) else "";
         const pred_hex = if (pred) |p| (arena.dupe(u8, &chord_ring.idToHex(p.id)) catch return null) else "";
         const succ_addr = if (succ) |s| (std.fmt.allocPrint(arena, "{s}:{d}", .{ s.host, s.port }) catch return null) else "";
@@ -420,15 +425,15 @@ fn pluginControlHandler(
         if (ref != .string) {
             return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = "ref must be string" }, .{}) catch null;
         }
-        const chord = g_chord orelse {
+        if (discovery_mod.getDiscovery() == null) {
             return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = "p2p unavailable" }, .{}) catch null;
-        };
+        }
 
         const local_bytes = readLocalPluginBytes(arena, ref.string) catch |err| {
             return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = @errorName(err) }, .{}) catch null;
         };
 
-        const hex = content_mod.publish(chord, arena, local_bytes) catch |err| {
+        const hex = content_mod.publish(arena, local_bytes) catch |err| {
             return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = @errorName(err) }, .{}) catch null;
         };
         return std.json.stringifyAlloc(arena, .{
@@ -458,10 +463,10 @@ fn pluginControlHandler(
         var source: []const u8 = "cache";
         var bytes: []u8 = blk: {
             if (content_mod.readCache(arena, &hex) catch null) |b| break :blk b;
-            const chord = g_chord orelse {
+            if (discovery_mod.getDiscovery() == null) {
                 return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = "p2p unavailable" }, .{}) catch null;
-            };
-            const fetched = content_mod.fetch(chord, arena, &hex) catch |err| {
+            }
+            const fetched = content_mod.fetch(arena, &hex) catch |err| {
                 return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = @errorName(err) }, .{}) catch null;
             };
             content_mod.writeCache(&hex, fetched) catch |err| {
@@ -595,10 +600,10 @@ fn pluginControlHandler(
         var source: []const u8 = "cache";
         const bytes: []u8 = blk: {
             if (content_mod.readCache(arena, &hex) catch null) |b| break :blk b;
-            const chord = g_chord orelse {
+            if (discovery_mod.getDiscovery() == null) {
                 return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = "p2p unavailable" }, .{}) catch null;
-            };
-            const fetched = content_mod.fetch(chord, arena, &hex) catch |err| {
+            }
+            const fetched = content_mod.fetch(arena, &hex) catch |err| {
                 return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = @errorName(err) }, .{}) catch null;
             };
             content_mod.writeCache(&hex, fetched) catch {};
@@ -727,8 +732,8 @@ fn launchPlugin(
     var env_owned: bool = true;
     defer if (env_owned) wasm3.m3_FreeEnvironment(env);
 
-    const chord_userdata: ?*anyopaque = @ptrCast(maybe_chord);
-    const runtime = wasm3.m3_NewRuntime(env, cfg.mem_kb * 1024, chord_userdata) orelse {
+    const disc_userdata: ?*anyopaque = if (discovery_mod.getDiscovery()) |d| @ptrCast(d) else null;
+    const runtime = wasm3.m3_NewRuntime(env, cfg.mem_kb * 1024, disc_userdata) orelse {
         std.debug.print("[错误] {s}: 创建运行时失败\n", .{name});
         reportPluginError(handle, -1, "Failed to create WASM runtime");
         return error.PluginLaunchFailed;
@@ -1217,10 +1222,14 @@ pub fn main() !void {
             );
             maybe_chord = &chord;
             g_chord = &chord;
-            content_mod.setChord(&chord);
-            chord.control_handler = pluginControlHandler;
+            // 构造 Discovery 接缝：Chord 作为首个可替换后端，数据面/状态上报经此访问
+            g_disc = discovery_mod.Discovery{ .ctx = @ptrCast(&chord), .vtable = &chord_discovery.vtable };
+            if (g_disc) |*d| discovery_mod.setDiscovery(d);
+            if (g_disc) |*d| d.setControlHandler(pluginControlHandler);
             if (top_cfg) |c| {
-                if (c.value.control_token) |tok| chord.control_token = tok;
+                if (c.value.control_token) |tok| {
+                    if (g_disc) |*d| d.setControlToken(tok);
+                }
             }
 
             // 启动加密中继 readerLoop（接收其他节点转发来的数据）
@@ -1234,7 +1243,7 @@ pub fn main() !void {
             // 启动 TCP 监听器（transport_mode == tcp 或 dual 时）
             // 实际本地监听端口用 listen_port；tcp_port 仅用于对外通告（二者在平台映射场景可不同）
             if (cfg.transport_mode != .udp) {
-                chord.startTcpListener(cfg.listen_host, cfg.listen_port) catch |err| {
+                g_disc.?.startTcpListener(cfg.listen_host, cfg.listen_port) catch |err| {
                     std.debug.print("[chord] TCP 监听器启动失败: {}\n", .{err});
                 };
             }

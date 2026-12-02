@@ -1,21 +1,24 @@
-/// P2P 宿主函数：给 WASM 插件调用 DHT 能力
+/// P2P 宿主函数：给 WASM 插件调用 DHT 能力。
+///
+/// Phase 1：经 Discovery 接口访问网络后端（当前为 Chord 适配器），
+/// 不再直接持有 *ChordNode。行为与迁移前逐字一致。
 const std = @import("std");
 const wasm3 = @cImport({
     @cInclude("wasm3.h");
 });
 
-const chord_node = @import("../p2p/chord/node.zig");
-const chord_types = @import("../p2p/chord/types.zig");
+const discovery_mod = @import("../p2p/discovery.zig");
+const Discovery = discovery_mod.Discovery;
 const meta_types = @import("../p2p/metadata/types.zig");
 const Permission = meta_types.Permission;
 
-const ChordNode = chord_node.ChordNode;
-const Message = chord_types.Message;
-
-/// 从 wasm3 运行时获取 Chord 节点指针
-fn getChordNode(runtime: wasm3.IM3Runtime) ?*ChordNode {
+/// 从 wasm3 运行时获取 Discovery 指针（由 main 在创建 runtime 时注入）
+fn getDiscovery(runtime: wasm3.IM3Runtime) ?*Discovery {
     const userdata = wasm3.m3_GetUserData(runtime);
-    return @as(?*ChordNode, @ptrCast(@alignCast(userdata)));
+    if (userdata) |u| {
+        return @as(*Discovery, @ptrCast(@alignCast(u)));
+    }
+    return null;
 }
 
 /// 从 WASM 线性内存读取字符串
@@ -47,18 +50,19 @@ fn setRet(sp: ?*u64, val: i32) void {
     @as(*i32, @ptrCast(@alignCast(sp.?))).* = val;
 }
 
-/// 计算 key 的 SHA-1 哈希（与 Chord ID 生成一致）
-fn hashKey(key: []const u8) [20]u8 {
+/// 计算 key 的 SHA-1 哈希（与 Chord ID 生成一致），转成环位置 NodeId
+fn hashKeyId(key: []const u8) discovery_mod.NodeId {
     var ctx = std.crypto.hash.Sha1.init(.{});
     ctx.update(key);
-    return ctx.finalResult();
+    const digest = ctx.finalResult();
+    return std.mem.readInt(discovery_mod.NodeId, &digest, .big);
 }
 
 /// dht_get(key_ptr: i32, key_len: i32) → value_ptr: i32
 /// 从 DHT 获取值，返回指向 WASM 内存中 JSON 字符串的指针（0=未找到）
 pub fn host_dht_get(rt: ?*anyopaque, _: ?*anyopaque, sp: ?*u64, _: ?*anyopaque) callconv(.C) ?*const anyopaque {
     const runtime = @as(wasm3.IM3Runtime, @ptrCast(rt));
-    const chord = getChordNode(runtime) orelse {
+    const disc = getDiscovery(runtime) orelse {
         setRet(sp, 0);
         return null;
     };
@@ -71,71 +75,31 @@ pub fn host_dht_get(rt: ?*anyopaque, _: ?*anyopaque, sp: ?*u64, _: ?*anyopaque) 
         return null;
     }
 
-    const key_id = hashKey(key);
-    const target = chord.routing.findSuccessor(std.mem.readInt(u160, &key_id, .big));
-
-    // 本地查询
-    const is_local = target.id == chord.own_id or
-        (std.mem.eql(u8, target.host, chord.own_host) and target.port == chord.own_port);
-
-    if (is_local) {
-        if (chord.store.get(key)) |entry| {
-            if (entry.permission == .public_read or entry.permission == .group) {
-                const json = std.json.stringifyAlloc(std.heap.page_allocator, .{
-                    .found = true,
-                    .key = entry.key,
-                    .value = entry.value,
-                    .owner = entry.owner,
-                    .permission = @intFromEnum(entry.permission),
-                    .version = entry.version,
-                }, .{}) catch {
-                    setRet(sp, 0);
-                    return null;
-                };
-                defer std.heap.page_allocator.free(json);
-                setRet(sp, @intCast(writeWasmMem(runtime, json)));
-                return null;
-            }
-        }
-        setRet(sp, 0);
-        return null;
-    }
-
-    // 远程查询
-    const resp = chord.sendAndWait(Message{ .dht_get = .{ .key = key } }, .dht_get_resp, target, 5000) catch {
+    const alloc = std.heap.page_allocator;
+    // entry 的切片由 alloc 拥有，用完须释放（本地/远程路径均如此）
+    const entry = disc.dhtGet(alloc, hashKeyId(key), key) catch null orelse {
         setRet(sp, 0);
         return null;
     };
-
-    switch (resp) {
-        .dht_get_resp => |body| {
-            if (body.found) {
-                const json = std.json.stringifyAlloc(std.heap.page_allocator, .{
-                    .found = true,
-                    .key = body.key,
-                    .value = body.value,
-                    .owner = body.owner,
-                    .permission = body.permission,
-                    .version = body.version,
-                }, .{}) catch {
-                    setRet(sp, 0);
-                    return null;
-                };
-                defer std.heap.page_allocator.free(json);
-                setRet(sp, @intCast(writeWasmMem(runtime, json)));
-            } else {
-                setRet(sp, 0);
-            }
-        },
-        else => setRet(sp, 0),
+    defer {
+        alloc.free(entry.key);
+        alloc.free(entry.value);
+        alloc.free(entry.owner);
     }
+
+    const json = std.json.stringifyAlloc(alloc, entry, .{}) catch {
+        setRet(sp, 0);
+        return null;
+    };
+    defer alloc.free(json);
+    setRet(sp, @intCast(writeWasmMem(runtime, json)));
     return null;
 }
 
 /// dht_put(key_ptr, key_len, value_ptr, value_len, permission) → i32(0=ok, 1=err)
 pub fn host_dht_put(rt: ?*anyopaque, _: ?*anyopaque, sp: ?*u64, _: ?*anyopaque) callconv(.C) ?*const anyopaque {
     const runtime = @as(wasm3.IM3Runtime, @ptrCast(rt));
-    const chord = getChordNode(runtime) orelse {
+    const disc = getDiscovery(runtime) orelse {
         setRet(sp, 1);
         return null;
     };
@@ -154,41 +118,16 @@ pub fn host_dht_put(rt: ?*anyopaque, _: ?*anyopaque, sp: ?*u64, _: ?*anyopaque) 
         return null;
     }
 
+    // 归一化 permission（与迁移前一致：非法值钳制为 private），再交给后端
     const perm = Permission.fromU8(@as(u8, @truncate(permission)));
-    const key_id = hashKey(key);
-    const target = chord.routing.findSuccessor(std.mem.readInt(u160, &key_id, .big));
+    const owner = disc.state().own_pk_hex;
+    const ok = disc.dhtPut(hashKeyId(key), key, value, owner, @intFromEnum(perm)) catch false;
 
-    const is_local = target.id == chord.own_id or
-        (std.mem.eql(u8, target.host, chord.own_host) and target.port == chord.own_port);
-
-    if (is_local) {
-        _ = chord.store.put(key, value, chord.own_pk_hex, perm) catch {
-            setRet(sp, 1);
-            return null;
-        };
-        if (chord.store.get(key)) |entry| {
-            chord.replication_mgr.enqueue(&entry) catch {};
-        }
+    if (ok) {
         std.debug.print("[p2p_bindings] dht_put: key={s} 已存储\n", .{key});
         setRet(sp, 0);
-        return null;
-    }
-
-    const resp = chord.sendAndWait(Message{ .dht_put = .{
-        .key = key,
-        .value = value,
-        .owner = chord.own_pk_hex,
-        .permission = @intFromEnum(perm),
-        .version = 0,
-        .timestamp = std.time.milliTimestamp(),
-    } }, .dht_put_resp, target, 5000) catch {
+    } else {
         setRet(sp, 1);
-        return null;
-    };
-
-    switch (resp) {
-        .dht_put_resp => |body| setRet(sp, if (body.ok) 0 else 1),
-        else => setRet(sp, 1),
     }
     return null;
 }
@@ -196,26 +135,27 @@ pub fn host_dht_put(rt: ?*anyopaque, _: ?*anyopaque, sp: ?*u64, _: ?*anyopaque) 
 /// node_info() → ptr: i32
 pub fn host_node_info(rt: ?*anyopaque, _: ?*anyopaque, sp: ?*u64, _: ?*anyopaque) callconv(.C) ?*const anyopaque {
     const runtime = @as(wasm3.IM3Runtime, @ptrCast(rt));
-    const chord = getChordNode(runtime) orelse {
+    const disc = getDiscovery(runtime) orelse {
         setRet(sp, 0);
         return null;
     };
 
+    const st = disc.state();
     const info = std.json.stringifyAlloc(std.heap.page_allocator, .{
-        .id = std.mem.toBytes(chord.own_id),
-        .host = chord.own_host,
-        .port = chord.own_port,
-        .successor = if (chord.routing.successor) |s| .{
+        .id = std.mem.toBytes(st.own_id),
+        .host = st.own_host,
+        .port = st.own_port,
+        .successor = if (st.successor) |s| .{
             .id = std.mem.toBytes(s.id),
             .host = s.host,
             .port = s.port,
         } else null,
-        .predecessor = if (chord.routing.predecessor) |p| .{
+        .predecessor = if (st.predecessor) |p| .{
             .id = std.mem.toBytes(p.id),
             .host = p.host,
             .port = p.port,
         } else null,
-        .store_count = chord.store.count(),
+        .store_count = st.store_count,
     }, .{}) catch {
         setRet(sp, 0);
         return null;
