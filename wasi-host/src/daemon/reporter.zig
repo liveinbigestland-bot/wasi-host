@@ -127,10 +127,7 @@ pub const Reporter = struct {
         try writer.print("  \"connected_peers\": {d},\n", .{node.connected_peers});
         try writer.print("  \"routing_peers\": {d},\n", .{node.routing_peers});
         try writer.print("  \"autonat_status\": \"{s}\",\n", .{node.autonat_status});
-        if (node.relay_peer_id) |peer_id| {
-            try writer.print("  \"relay_peer_id\": \"{s}\",\n", .{peer_id});
-            try writer.print("  \"relay_reservation\": {},\n", .{node.relay_reservation});
-        }
+        try writer.print("  \"relay_enabled\": {},\n", .{node.relay_enabled});
         try writer.print("  \"sidecar_epoch\": {d},\n", .{node.sidecar_epoch});
         try writer.print("  \"sidecar_ready\": {}\n", .{node.sidecar_ready});
         try writer.writeAll("},\n");

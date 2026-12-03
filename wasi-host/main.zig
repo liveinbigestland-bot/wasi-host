@@ -378,8 +378,7 @@ fn pluginControlHandler(
             .routing_peers = st.routing_peers,
             .store_count = st.store_count,
             .autonat_status = st.autonat_status,
-            .relay_peer_id = st.relay_peer_id,
-            .relay_reservation = st.relay_reservation,
+            .relay_enabled = st.relay_enabled,
             .sidecar_epoch = st.epoch,
             .sidecar_ready = true,
         }, .{}) catch null;

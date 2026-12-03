@@ -20,8 +20,7 @@ pub const NodeState = struct {
     routing_peers: u32,
     store_count: usize,
     autonat_status: []u8,
-    relay_peer_id: ?[]u8,
-    relay_reservation: bool,
+    relay_enabled: bool,
     epoch: u64,
 
     pub fn deinit(self: *NodeState, alloc: std.mem.Allocator) void {
@@ -31,7 +30,6 @@ pub const NodeState = struct {
         freeStrings(alloc, self.listen_addrs);
         freeStrings(alloc, self.external_addrs);
         alloc.free(self.autonat_status);
-        if (self.relay_peer_id) |peer| alloc.free(peer);
         self.* = undefined;
     }
 
@@ -126,8 +124,7 @@ test "Discovery vtable dispatch and snapshot ownership" {
                     .routing_peers = 1,
                     .store_count = 2,
                     .autonat_status = try alloc.dupe(u8, "private"),
-                    .relay_peer_id = null,
-                    .relay_reservation = false,
+                    .relay_enabled = false,
                     .epoch = 3,
                 };
             }

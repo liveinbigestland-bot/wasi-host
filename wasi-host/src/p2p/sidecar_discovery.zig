@@ -58,15 +58,14 @@ const Ready = struct {
 const StateWire = struct {
     management_id: []const u8,
     peer_id: []const u8,
-    public_key_hex: []const u8,
+    public_key: []const u8,
     listen_addrs: []const []const u8,
     external_addrs: []const []const u8,
     connected_peers: u32,
     routing_peers: u32,
     store_count: usize,
     autonat_status: []const u8,
-    relay_peer_id: ?[]const u8,
-    relay_reservation: bool,
+    relay_enabled: bool,
     epoch: u64,
 };
 
@@ -1118,28 +1117,25 @@ fn stateFn(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror!NodeState {
     errdefer allocator.free(management_id);
     const peer_id = try allocator.dupe(u8, wire.peer_id);
     errdefer allocator.free(peer_id);
-    const public_key_hex = try allocator.dupe(u8, wire.public_key_hex);
-    errdefer allocator.free(public_key_hex);
+    const public_key = try allocator.dupe(u8, wire.public_key);
+    errdefer allocator.free(public_key);
     const listen_addrs = try dupeStrings(allocator, wire.listen_addrs);
     errdefer freeStrings(allocator, listen_addrs);
     const external_addrs = try dupeStrings(allocator, wire.external_addrs);
     errdefer freeStrings(allocator, external_addrs);
     const autonat_status = try allocator.dupe(u8, wire.autonat_status);
     errdefer allocator.free(autonat_status);
-    const relay_peer_id = if (wire.relay_peer_id) |peer| try allocator.dupe(u8, peer) else null;
-    errdefer if (relay_peer_id) |peer| allocator.free(peer);
     return .{
         .management_id = management_id,
         .peer_id = peer_id,
-        .public_key_hex = public_key_hex,
+        .public_key_hex = public_key,
         .listen_addrs = listen_addrs,
         .external_addrs = external_addrs,
         .connected_peers = wire.connected_peers,
         .routing_peers = wire.routing_peers,
         .store_count = wire.store_count,
         .autonat_status = autonat_status,
-        .relay_peer_id = relay_peer_id,
-        .relay_reservation = wire.relay_reservation,
+        .relay_enabled = wire.relay_enabled,
         .epoch = wire.epoch,
     };
 }

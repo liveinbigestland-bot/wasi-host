@@ -78,15 +78,14 @@ fn makeStateResult(allocator: std.mem.Allocator, epoch: u64) ![]u8 {
     return std.json.stringifyAlloc(allocator, .{
         .management_id = "0123456789012345678901234567890123456789",
         .peer_id = "12D3KooWMock",
-        .public_key_hex = "a1b2c3",
+        .public_key = "a1b2c3",
         .listen_addrs = listen,
         .external_addrs = external,
         .connected_peers = 3,
         .routing_peers = 2,
         .store_count = 7,
         .autonat_status = "public",
-        .relay_peer_id = @as(?[]const u8, "12D3KooWRelay"),
-        .relay_reservation = true,
+        .relay_enabled = false,
         .epoch = epoch,
     }, .{});
 }

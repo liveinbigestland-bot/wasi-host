@@ -287,7 +287,7 @@ pub const ApiServer = struct {
         try response.writer().print("sidecar_ready: {}\n", .{node.sidecar_ready});
         try response.writer().print("routing_peers: {d}\n", .{node.routing_peers});
         try response.writer().print("connected_peers: {d}\n", .{node.connected_peers});
-        try response.writer().print("relay_reservation: {}\n", .{node.relay_reservation});
+        try response.writer().print("relay_enabled: {}\n", .{node.relay_enabled});
     }
 
     fn handleSetSucc(_: *ApiServer, response: *std.ArrayList(u8), id_str: []const u8, host: []const u8, port: u16) !void {

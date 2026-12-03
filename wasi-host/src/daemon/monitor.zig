@@ -15,8 +15,7 @@ pub const NodeStatus = struct {
     routing_peers: u32 = 0,
     store_count: usize = 0,
     autonat_status: []const u8 = "",
-    relay_peer_id: ?[]const u8 = null,
-    relay_reservation: bool = false,
+    relay_enabled: bool = false,
     sidecar_epoch: u64 = 0,
     sidecar_ready: bool = false,
     alive: bool = false,
@@ -28,9 +27,6 @@ pub const NodeStatus = struct {
         freeStringList(alloc, self.listen_addrs);
         freeStringList(alloc, self.external_addrs);
         if (self.autonat_status.len > 0) alloc.free(self.autonat_status);
-        if (self.relay_peer_id) |peer_id| {
-            if (peer_id.len > 0) alloc.free(peer_id);
-        }
         self.* = NodeStatus{};
     }
 
@@ -66,8 +62,7 @@ const NodeStatusResp = struct {
     routing_peers: u32,
     store_count: usize,
     autonat_status: []const u8,
-    relay_peer_id: ?[]const u8 = null,
-    relay_reservation: bool,
+    relay_enabled: bool,
     sidecar_epoch: u64,
     sidecar_ready: bool,
 };
@@ -141,7 +136,7 @@ pub const Monitor = struct {
         if (!node.alive) return .sidecar_unavailable;
         if (!node.sidecar_ready or node.listen_addrs.len == 0) return .not_ready;
         if (self.bootstrap_required and node.routing_peers == 0) return .no_routing_peers;
-        if (self.relay_required and !node.relay_reservation) return .relay_unavailable;
+        if (self.relay_required and !node.relay_enabled) return .relay_unavailable;
         return .ready;
     }
 
@@ -206,9 +201,6 @@ pub fn parseNodeStatus(alloc: std.mem.Allocator, response: []const u8) !NodeStat
     {
         return error.InvalidResponse;
     }
-    if (r.relay_peer_id) |peer_id| {
-        if (peer_id.len == 0) return error.InvalidResponse;
-    }
 
     var status = NodeStatus{};
     errdefer status.deinit(alloc);
@@ -224,8 +216,7 @@ pub fn parseNodeStatus(alloc: std.mem.Allocator, response: []const u8) !NodeStat
     status.routing_peers = r.routing_peers;
     status.store_count = r.store_count;
     status.autonat_status = try alloc.dupe(u8, r.autonat_status);
-    if (r.relay_peer_id) |peer_id| status.relay_peer_id = try alloc.dupe(u8, peer_id);
-    status.relay_reservation = r.relay_reservation;
+    status.relay_enabled = r.relay_enabled;
     status.sidecar_epoch = r.sidecar_epoch;
     status.sidecar_ready = r.sidecar_ready;
     status.alive = true;

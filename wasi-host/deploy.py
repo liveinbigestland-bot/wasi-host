@@ -296,6 +296,28 @@ class RemoteNode:
             state["successor"] = {"host": m.group(1), "port": int(m.group(2)), "id": m.group(3)}
         return state
 
+    def get_p2p_state(self):
+        """通过 UDP control API 查询 libp2p sidecar 状态（Kademlia）"""
+        import io
+        query = '''python3 -c "
+import socket, json
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(5)
+req = json.dumps({'control': {'node_status': {}}})
+s.sendto(req.encode(), ('127.0.0.1', 20810))
+try:
+    data, _ = s.recvfrom(65536)
+    print(data.decode())
+except Exception as e:
+    print(json.dumps({'ok': False, 'error': str(e)}))
+"'''
+        try:
+            stdin, stdout, stderr = self.client.exec_command(query, timeout=10)
+            raw = stdout.read().decode().strip()
+            return json.loads(raw)
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
 
 # ── 命令: 部署 ───────────────────────────────────────────────────────
 def cmd_deploy():
@@ -441,9 +463,9 @@ def cmd_status(verbose=False):
 
 # ── 命令: 测试（路由验证）────────────────────────────────────────────
 def cmd_test():
-    """验证所有节点的路由状态和环一致性"""
+    """验证所有节点的 libp2p + Kademlia 状态"""
     print("=" * 55)
-    print("  Chord DHT 路由验证")
+    print("  libp2p / Kademlia DHT 验证")
     print("=" * 55)
     print()
 
@@ -452,57 +474,36 @@ def cmd_test():
         print(f"  [{m['name']}] ({m['host']})")
         try:
             with RemoteNode(m) as n:
-                state = n.get_routing_state()
-                results.append({"name": m["name"], **state})
+                st = n.get_p2p_state()
+                results.append({"name": m["name"], "ok": st.get("ok", False), "routing_peers": st.get("routing_peers", 0)})
 
-                if state["own_id"]:
-                    print(f"    本机: {state['own_id']}")
-                if state["predecessor"]:
-                    p = state["predecessor"]
-                    print(f"    前驱: {p['id'][:6]} ({p['host']}:{p['port']})")
+                if st.get("ok"):
+                    print(f"    ✅ Ready!")
+                    print(f"    PeerId:       {st.get('peer_id', '?')[:40]}...")
+                    listens = st.get('listen_addrs', [])
+                    print(f"    Listen:       {listens}")
+                    print(f"    Kademlia:     {st.get('routing_peers', 0)} routing entries, {st.get('connected_peers', 0)} connected")
+                    print(f"    DHT Store:    {st.get('store_count', 0)} records")
+                    print(f"    Relay:        {'enabled' if st.get('relay_enabled') else 'disabled'}")
                 else:
-                    print(f"    前驱: (无)")
-                if state["successor"]:
-                    s = state["successor"]
-                    print(f"    后继: {s['id'][:6]} ({s['host']}:{s['port']})")
-                else:
-                    print(f"    后继: (无)")
-
-                # Finger 表
-                filled = n.grep_log("已填充", 1)
-                if filled:
-                    print(f"    {filled.strip()}")
-                # DHT
-                dht = n.grep_log("DHT 存储", 1)
-                if dht:
-                    print(f"    {dht.strip()}")
+                    print(f"    ❌ {st.get('error', 'unknown')}")
         except Exception as e:
-            print(f"    [ERR] {e}")
-            results.append({"name": m["name"], "own_id": None, "predecessor": None, "successor": None})
+            print(f"    ❌ {e}")
+            results.append({"name": m["name"], "ok": False, "routing_peers": 0})
         print()
 
-    # 环一致性检查
-    valid = [r for r in results if r["successor"] and r["own_id"]]
-    print("── 环一致性 ──")
-    if len(valid) >= 2:
-        node_map = {r["own_id"]: r for r in valid}
-        ok_count = 0
-        for r in valid:
-            succ_id = r["successor"]["id"]
-            succ_node = node_map.get(succ_id)
-            if succ_node:
-                pred = succ_node.get("predecessor")
-                if pred and pred["id"] == r["own_id"]:
-                    print(f"  [OK] {r['name']} -> {succ_node['name']} (双向确认)")
-                    ok_count += 1
-                else:
-                    pred_name = pred["id"][:6] if pred else "?"
-                    print(f"  [!!] {r['name']} -> {succ_node['name']} (前驱={pred_name})")
-            else:
-                print(f"  [..] {r['name']} -> {succ_id[:6]} (在线节点外)")
-        print(f"\n  {ok_count}/{len(valid)} 双向确认")
+    online = [r for r in results if r["ok"]]
+    print("── Kademlia 集群状态 ──")
+    print(f"  在线节点: {len(online)}/{len(results)}")
+    for r in results:
+        flag = "✅" if r["ok"] else "❌"
+        print(f"  {flag} {r['name']:8s} routing={r['routing_peers']}")
+    if len(online) >= 2 and all(r["routing_peers"] > 0 for r in online):
+        print("\n  🎉 所有在线节点 Kademlia routing table 非空 — DHT 集群 LIVE!")
+    elif len(online) >= 2:
+        print("\n  ⚠️  部分节点 routing table 为空，可能需要更多 bootstrap 时间")
     else:
-        print(f"  [!!] 只有 {len(valid)} 个节点有路由状态")
+        print("\n  需要 ≥2 节点在线才能验证")
 
 
 # ── 命令: 清理 ───────────────────────────────────────────────────────

@@ -147,8 +147,7 @@ pub fn host_node_info(rt: ?*anyopaque, _: ?*anyopaque, sp: ?*u64, _: ?*anyopaque
         .connected_peers = st.connected_peers,
         .routing_peers = st.routing_peers,
         .autonat_status = st.autonat_status,
-        .relay_peer_id = st.relay_peer_id,
-        .relay_reservation = st.relay_reservation,
+        .relay_enabled = st.relay_enabled,
         .sidecar_epoch = st.epoch,
         .store_count = st.store_count,
     }, .{}) catch {
