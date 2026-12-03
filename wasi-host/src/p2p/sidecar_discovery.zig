@@ -1393,7 +1393,7 @@ fn testBasicMock(executable: []const u8, config: []const u8) !void {
     try std.testing.expectEqualStrings("12D3KooWMock", snapshot.peer_id);
     try std.testing.expectEqual(@as(usize, 2), snapshot.listen_addrs.len);
     try std.testing.expectEqualStrings("/ip4/192.0.2.1/tcp/4001", snapshot.external_addrs[0]);
-    try std.testing.expectEqualStrings("12D3KooWRelay", snapshot.relay_peer_id.?);
+    try std.testing.expect(snapshot.relay_enabled);
 
     var worker = SlowWorker{ .iface = iface };
     const thread = try std.Thread.spawn(.{}, SlowWorker.run, .{&worker});

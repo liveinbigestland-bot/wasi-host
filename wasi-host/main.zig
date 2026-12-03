@@ -384,6 +384,46 @@ fn pluginControlHandler(
         }, .{}) catch null;
     }
 
+    // DHT put
+    if (std.mem.eql(u8, action, "dht_put")) {
+        const disc = discovery_mod.getDiscovery() orelse {
+            return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = "sidecar unavailable" }, .{}) catch null;
+        };
+        const key = params.object.get("key") orelse {
+            return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = "missing key" }, .{}) catch null;
+        };
+        const value = params.object.get("value") orelse {
+            return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = "missing value" }, .{}) catch null;
+        };
+        const accepted = disc.dhtPut(key.string, value.string, "lan-test", 2) catch |err| {
+            return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = @errorName(err) }, .{}) catch null;
+        };
+        return std.json.stringifyAlloc(arena, .{ .ok = true, .accepted = accepted }, .{}) catch null;
+    }
+
+    // DHT get
+    if (std.mem.eql(u8, action, "dht_get")) {
+        const disc = discovery_mod.getDiscovery() orelse {
+            return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = "sidecar unavailable" }, .{}) catch null;
+        };
+        const key_val = params.object.get("key") orelse {
+            return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = "missing key" }, .{}) catch null;
+        };
+        const entry = disc.dhtGet(arena, key_val.string) catch |err| {
+            return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = @errorName(err) }, .{}) catch null;
+        };
+        if (entry) |e| {
+            return std.json.stringifyAlloc(arena, .{
+                .ok = true,
+                .found = true,
+                .key = e.key,
+                .value = e.value,
+                .owner = e.owner,
+            }, .{}) catch null;
+        }
+        return std.json.stringifyAlloc(arena, .{ .ok = true, .found = false }, .{}) catch null;
+    }
+
     const pm = g_plugin_manager orelse {
         return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = "plugin manager unavailable" }, .{}) catch null;
     };
