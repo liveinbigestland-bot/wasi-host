@@ -2,6 +2,7 @@ pub mod config;
 pub mod identity;
 pub mod ipc;
 pub mod network;
+pub mod protocol;
 pub mod store;
 
 use std::env;
@@ -30,7 +31,8 @@ pub async fn run() -> Result<()> {
     let identity = Identity::load(&config.key_file)?;
     let mut ipc = Ipc::connect(&ipc_addr, &token, SIDECAR_VERSION, NETWORK_PROTOCOL).await?;
     let epoch = ipc.epoch();
-    let mut node = Node::new(config, identity, epoch)?;
+    let mut node = Node::new(config, identity, epoch)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let run_duration = Duration::from_secs(node.config().run_duration_s);
     let shutdown_at = Instant::now() + run_duration;
@@ -60,7 +62,15 @@ pub async fn run() -> Result<()> {
                     }
                 }
             }
-            _ = tokio::time::sleep(tokio::time::Duration::from_millis(100)) => { /* Phase 2.1 无 Swarm */ },
+            event = node.next_swarm_event() => {
+                match event {
+                    Some(e) => {
+                        node.handle_swarm_event(e);
+                        node.update_listeners();
+                    }
+                    None => { /* swarm closed normally */ },
+                }
+            }
             _ = deadlines.tick() => node.expire_requests(),
             _ = maintenance.tick() => node.maintain(),
             _ = state_updates.tick(), if node.ready() => {

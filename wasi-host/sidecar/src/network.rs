@@ -1,27 +1,72 @@
-//! libp2p Node 占位。Phase 2.1 构建探针：提供 crate 其余模块所需 API 轮廓，
-//! 使 cargo build 能通过。完整 Swarm/Kademlia/AutoNAT/Relay v2 在 Phase 2.4/2.5。
+//! libp2p Node：真实 Swarm + 组合 behaviour + 事件驱动主循环。
+//!
+//! libp2p 版本 =0.57.1。关键变化见文件底部注释。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::error::Error;
+use std::sync::Arc;
 
-use anyhow::Result;
-use libp2p::identity::PeerId;
+use futures::StreamExt;
+use libp2p::core::Transport;
+use libp2p::{
+    PeerId, Swarm,
+    autonat, dcutr, identify, kad, noise, ping,
+    request_response, relay, tcp, yamux,
+    multiaddr::Multiaddr,
+    identity::Keypair,
+    swarm::{NetworkBehaviour, SwarmEvent},
+};
+use libp2p::swarm::Config as SwarmConfig;
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::identity::Identity;
 use crate::ipc::{HostRequest, RpcError};
+use crate::protocol::{self, DhtRequest, DhtResponse, key_hash, request_response as build_request_response};
 use crate::store::Store;
 
+type DhtBehaviour = request_response::json::Behaviour<DhtRequest, DhtResponse>;
+type DhtEvent = request_response::Event<DhtRequest, DhtResponse>;
+
+#[derive(NetworkBehaviour)]
+#[behaviour(to_swarm = "NodeEvent")]
+pub struct NodeBehaviour {
+    pub identify: identify::Behaviour,
+    pub ping: ping::Behaviour,
+    pub kademlia: kad::Behaviour<kad::store::MemoryStore>,
+    pub dht: DhtBehaviour,
+    pub autonat: autonat::Behaviour,
+    pub relay: relay::Behaviour,
+    pub dcutr: dcutr::Behaviour,
+}
+
+#[derive(Debug)]
+pub enum NodeEvent {
+    Identify(identify::Event),
+    Ping(ping::Event),
+    Kademlia(kad::Event),
+    Dht(DhtEvent),
+    AutoNat(autonat::Event),
+    Relay(relay::Event),
+    Dcutr(dcutr::Event),
+}
+
+impl From<identify::Event> for NodeEvent { fn from(e: identify::Event) -> Self { Self::Identify(e) } }
+impl From<ping::Event> for NodeEvent { fn from(e: ping::Event) -> Self { Self::Ping(e) } }
+impl From<kad::Event> for NodeEvent { fn from(e: kad::Event) -> Self { Self::Kademlia(e) } }
+impl From<DhtEvent> for NodeEvent { fn from(e: DhtEvent) -> Self { Self::Dht(e) } }
+impl From<autonat::Event> for NodeEvent { fn from(e: autonat::Event) -> Self { Self::AutoNat(e) } }
+impl From<relay::Event> for NodeEvent { fn from(e: relay::Event) -> Self { Self::Relay(e) } }
+impl From<dcutr::Event> for NodeEvent { fn from(e: dcutr::Event) -> Self { Self::Dcutr(e) } }
+
+// ═══════════════════════════════════════════════════════════════
+// Effect / State
+// ═══════════════════════════════════════════════════════════════
+
 pub enum Effect {
-    Ready {
-        peer_id: String,
-        listen_addrs: Vec<String>,
-    },
-    Respond {
-        id: u64,
-        result: Result<Value, RpcError>,
-    },
+    Ready { peer_id: String, listen_addrs: Vec<String> },
+    Respond { id: u64, result: Result<Value, RpcError> },
     StateChanged,
 }
 
@@ -36,35 +81,149 @@ pub struct State {
     pub routing_peers: u32,
     pub store_count: u64,
     pub autonat_status: String,
-    pub relay_peer_id: Option<String>,
-    pub relay_reservation: bool,
+    pub relay_enabled: bool,
     pub epoch: u64,
 }
 
+// ═══════════════════════════════════════════════════════════════
+// 挂起的远程 get/put 请求
+// ═══════════════════════════════════════════════════════════════
+
+#[derive(Debug, Clone, Copy)]
+enum QueryStage { WaitingForPeers, WaitingForResponses }
+
+struct PendingRequest {
+    host_id: u64,
+    started_at: std::time::Instant,
+    deadline_ms: u64,
+    sent: HashSet<PeerId>,
+    results: Vec<(PeerId, Result<DhtResponse, String>)>,
+    kind: PendingKind,
+}
+
+enum PendingKind {
+    Get {
+        key: String,
+        local: Option<crate::store::Record>,
+    },
+    Put {
+        record: crate::store::Record,
+    },
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Node
+// ═══════════════════════════════════════════════════════════════
+
 pub struct Node {
+    pub swarm: Swarm<NodeBehaviour>,
     pub peer_id: PeerId,
     config: Config,
     identity: Identity,
     epoch: u64,
     store: Store,
+
     effects: VecDeque<Effect>,
     shutdown_ack_id: Option<u64>,
     state: State,
-    listen_addrs_raw: Vec<String>,
+
+    pending_requests: HashMap<u64, PendingRequest>,
+    outstanding_queries: HashMap<kad::QueryId, (u64, QueryStage)>,
+    outgoing_rpcs: HashMap<request_response::OutboundRequestId, (u64, PeerId)>,
 }
 
+// ——— Swarm 构造 ———
+
+pub fn build_swarm(
+    keypair: &Keypair,
+    local_peer_id: PeerId,
+    config: &Config,
+) -> Result<Swarm<NodeBehaviour>, Box<dyn Error + Send + Sync>> {
+    // Transport: tcp + noise + yamux
+    let tcp_transport = tcp::tokio::Transport::new(tcp::Config::default());
+
+    let transport = tcp_transport
+        .upgrade(libp2p::core::upgrade::Version::V1Lazy)
+        .authenticate(noise::Config::new(keypair)?)
+        .multiplex(yamux::Config::default())
+        .boxed();
+
+    // 构造 behaviour
+    let identify = identify::Behaviour::new(
+        identify::Config::new("wasi-host/identify".to_string(), keypair.public())
+    );
+    let ping = ping::Behaviour::new(ping::Config::default());
+    let kademlia = kad::Behaviour::new(
+        local_peer_id,
+        kad::store::MemoryStore::new(local_peer_id),
+    );
+    let dht = build_request_response();
+    let autonat = autonat::Behaviour::new(local_peer_id, Default::default());
+    let relay = relay::Behaviour::new(local_peer_id, Default::default());
+    let dcutr = dcutr::Behaviour::new(local_peer_id);
+
+    let behaviour = NodeBehaviour {
+        identify,
+        ping,
+        kademlia,
+        dht,
+        autonat,
+        relay,
+        dcutr,
+    };
+
+    let swarm_config = SwarmConfig::with_executor(|f| { tokio::spawn(f); });
+    let mut swarm = Swarm::new(transport, behaviour, local_peer_id, swarm_config);
+
+    for addr in &config.listen_addrs {
+        let _ = swarm.listen_on(addr.clone())?;
+    }
+    for addr in &config.external_addrs {
+        swarm.add_external_address(addr.clone());
+    }
+
+    for peer_addr in &config.bootstrap {
+        swarm.behaviour_mut().kademlia.add_address(&peer_addr.peer_id, peer_addr.address.clone());
+        let _ = swarm.dial(peer_addr.full_address.clone());
+    }
+    if !config.bootstrap.is_empty() {
+        let _ = swarm.behaviour_mut().kademlia.bootstrap();
+    }
+
+    Ok(swarm)
+}
+
+/// 让 swarm 用 tokio executor。
+///
+/// libp2p swarm::Executor trait 有 blanket impl `impl<F: Fn(Pin<Box<...>>)> Executor for F`，
+/// 所以直接传闭包即可：`SwarmConfig::with_executor(|f| tokio::spawn(f))`
+
 impl Node {
-    pub fn new(config: Config, identity: Identity, epoch: u64) -> Result<Self> {
+    pub fn new(
+        config: Config,
+        identity: Identity,
+        epoch: u64,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let peer_id = identity.keypair.public().to_peer_id();
-        let store = Store::in_memory(1024 * 1024);
-        let listen_addrs_raw: Vec<String> = config.listen_addrs.iter().map(|a| a.to_string()).collect();
-        let external_addrs: Vec<String> = config.external_addrs.iter().map(|a| a.to_string()).collect();
-        let relay_peer_id = config.relay_addresses.first().map(|a| a.peer_id.clone());
-        let management_id = identity.management_id.clone();
         let public_key_hex = identity.public_key_hex.clone();
+        let management_id = identity.management_id.clone();
+        let external_addrs: Vec<String> = config.external_addrs.iter().map(|a| a.to_string()).collect();
+        let relay_enabled = config.relay.server;
+        let data_dir = config.data_dir.clone();
+        let max_record_bytes = config.max_record_bytes;
+
+        let store = if data_dir.as_os_str().is_empty() {
+            Store::in_memory(max_record_bytes)
+        } else {
+            Store::load(&data_dir, max_record_bytes)?
+        };
+        let store_count = store.count() as u64;
+
+        let swarm = build_swarm(&identity.keypair, peer_id, &config)?;
+
         Ok(Self {
+            swarm,
             peer_id,
-            listen_addrs_raw: listen_addrs_raw.clone(),
             config,
             identity,
             epoch,
@@ -75,59 +234,387 @@ impl Node {
                 management_id,
                 peer_id: peer_id.to_string(),
                 public_key: public_key_hex,
-                listen_addrs: listen_addrs_raw.clone(),
+                listen_addrs: Vec::new(),
                 external_addrs,
                 connected_peers: 0,
                 routing_peers: 0,
-                store_count: 0,
-                autonat_status: "private".to_string(),
-                relay_peer_id: relay_peer_id.map(|p| p.to_string()),
-                relay_reservation: false,
+                store_count,
+                autonat_status: "unknown".to_string(),
+                relay_enabled,
                 epoch,
             },
+            pending_requests: HashMap::new(),
+            outstanding_queries: HashMap::new(),
+            outgoing_rpcs: HashMap::new(),
         })
     }
 
     pub fn config(&self) -> &Config { &self.config }
     pub fn identity(&self) -> &Identity { &self.identity }
     pub fn store(&self) -> &Store { &self.store }
-
-    pub fn ready(&self) -> bool { !self.state.listen_addrs.is_empty() || !self.listen_addrs_raw.is_empty() }
+    pub fn store_mut(&mut self) -> &mut Store { &mut self.store }
+    pub fn ready(&self) -> bool { !self.state.listen_addrs.is_empty() }
     pub fn state(&self) -> Value { serde_json::to_value(&self.state).unwrap_or(json!({})) }
     pub fn shutdown_ack_id(&self) -> Option<u64> { self.shutdown_ack_id }
-
     pub fn drain_effects(&mut self) -> impl Iterator<Item = Effect> + use<'_> { self.effects.drain(..) }
+
+    // — Host request 入口 —
 
     pub fn handle_host_request(&mut self, request: HostRequest) {
         let id = request.id;
-        let response = match request.method.as_str() {
+        let result = match request.method.as_str() {
             "ping" => Ok(json!({"ok": true})),
             "shutdown" => {
                 self.shutdown_ack_id = Some(id);
                 Ok(json!({"ok": true}))
             }
-            "get" => match request.params.get("key").and_then(|v| v.as_str()) {
-                Some(_) => Ok(json!({"entry": null})),
-                None => Err(RpcError::invalid("missing key")),
-            },
-            "put" => {
-                let accepted = request.params.get("key").and_then(|v| v.as_str()).is_some()
-                    && request.params.get("value").and_then(|v| v.as_str()).is_some();
-                if accepted {
-                    self.state.store_count += 1;
-                    Ok(json!({"accepted": true}))
-                } else {
-                    Err(RpcError::invalid("missing key/value"))
-                }
-            }
             "state" => Ok(self.state()),
+            "get" => self.handle_get_host(id, &request),
+            "put" => self.handle_put_host(id, &request),
             other => Err(RpcError::invalid(format!("unknown method {other}"))),
         };
-        self.effects.push_back(Effect::Respond { id, result: response });
+        self.effects.push_back(Effect::Respond { id, result });
     }
 
-    pub fn swarm_mut(&mut self) -> Option<()> { None }
-    pub fn handle_swarm_event(&mut self, _event: ()) {}
-    pub fn expire_requests(&mut self) {}
-    pub fn maintain(&mut self) {}
+    fn handle_get_host(&mut self, host_id: u64, request: &HostRequest) -> Result<Value, RpcError> {
+        let key = request.params.get("key").and_then(|v| v.as_str())
+            .ok_or_else(|| RpcError::invalid("missing key"))?
+            .to_string();
+        let local = self.store.get(&key).cloned();
+
+        if local.as_ref().is_some_and(|r| r.visible_to_host()) {
+            return Ok(build_get_response(&key, local.as_ref()));
+        }
+
+        let h = key_hash(&key);
+        // [u8; 32] 没有 From into KBucketKey，用 Vec<u8>
+        let query_id = self.swarm.behaviour_mut().kademlia.get_closest_peers(h.to_vec());
+        let deadline_ms = request.params.get("deadline_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(self.config.request_timeout_ms);
+
+        self.pending_requests.insert(host_id, PendingRequest {
+            host_id,
+            started_at: std::time::Instant::now(),
+            deadline_ms,
+            sent: HashSet::new(),
+            results: Vec::new(),
+            kind: PendingKind::Get { key: key.clone(), local: local.clone() },
+        });
+        self.outstanding_queries.insert(query_id, (host_id, QueryStage::WaitingForPeers));
+
+        Err(RpcError::unavailable("querying DHT — retry or check store"))
+    }
+
+    fn handle_put_host(&mut self, host_id: u64, request: &HostRequest) -> Result<Value, RpcError> {
+        let key = request.params.get("key").and_then(|v| v.as_str())
+            .ok_or_else(|| RpcError::invalid("missing key"))?
+            .to_string();
+        let value = request.params.get("value").and_then(|v| v.as_str())
+            .ok_or_else(|| RpcError::invalid("missing value"))?
+            .to_string();
+        let owner = request.params.get("owner").and_then(|v| v.as_str())
+            .unwrap_or(self.identity.management_id.as_str())
+            .to_string();
+        let permission = request.params.get("permission").and_then(|v| v.as_u64())
+            .map(|v| v as u8).unwrap_or(0);
+
+        let record = match self.store.put_local(key.clone(), value, owner, permission) {
+            Ok(r) => r,
+            Err(e) => return Err(RpcError::internal(e.to_string())),
+        };
+        self.state.store_count = self.store.count() as u64;
+        self.effects.push_back(Effect::StateChanged);
+
+        // 异步 closest peers + put replicated
+        let h = key_hash(&key);
+        let query_id = self.swarm.behaviour_mut().kademlia.get_closest_peers(h.to_vec());
+        self.outstanding_queries.insert(query_id, (host_id, QueryStage::WaitingForPeers));
+        self.pending_requests.insert(host_id, PendingRequest {
+            host_id,
+            started_at: std::time::Instant::now(),
+            deadline_ms: self.config.request_timeout_ms,
+            sent: HashSet::new(),
+            results: Vec::new(),
+            kind: PendingKind::Put { record: record.clone() },
+        });
+
+        Ok(json!({"accepted": true, "version": record.version, "owner": record.owner, "permission": record.permission}))
+    }
+
+    pub fn store_count(&self) -> usize { self.store.count() }
+
+    /// 首次 swarm 事件后更新 listen 地址并 push Ready effect。
+    pub fn update_listeners(&mut self) {
+        if !self.state.listen_addrs.is_empty() { return; }
+        let addrs: Vec<String> = self.swarm.listeners().map(|a| a.to_string()).collect();
+        if addrs.is_empty() { return; }
+        self.state.listen_addrs = addrs.clone();
+        let peer_id = self.peer_id.to_string();
+        self.effects.push_back(Effect::Ready { peer_id, listen_addrs: addrs });
+    }
+
+    pub fn handle_swarm_event(&mut self, event: NodeEvent) {
+        match event {
+            NodeEvent::Identify(e) => self.on_identify(e),
+            NodeEvent::Ping(e) => self.on_ping(e),
+            NodeEvent::Kademlia(e) => self.on_kademlia(e),
+            NodeEvent::Dht(e) => self.on_dht(e),
+            NodeEvent::AutoNat(e) => self.on_autonat(e),
+            NodeEvent::Relay(e) => self.on_relay(e),
+            NodeEvent::Dcutr(e) => self.on_dcutr(e),
+        }
+    }
+
+    fn on_identify(&mut self, event: identify::Event) { let _ = event; }
+    fn on_ping(&mut self, event: ping::Event) { let _ = event; }
+
+    fn on_kademlia(&mut self, event: kad::Event) {
+        match event {
+            kad::Event::OutboundQueryProgressed { id, result, .. } => {
+                self.on_query_progressed(id, result);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_query_progressed(&mut self, id: kad::QueryId, result: kad::QueryResult) {
+        let Some((host_id, _)) = self.outstanding_queries.remove(&id) else { return };
+        let pending = match self.pending_requests.get_mut(&host_id) {
+            Some(p) => p,
+            None => return,
+        };
+
+        match result {
+            kad::QueryResult::GetClosestPeers(Ok(closest)) => {
+                let peers: Vec<PeerId> = closest.peers.iter().map(|p| p.peer_id).collect();
+                let num_copies = 3.min(peers.len().max(1));
+                for peer_id in peers.iter().take(num_copies) {
+                    if pending.sent.contains(peer_id) { continue; }
+                    let request = match &pending.kind {
+                        PendingKind::Get { local, .. } => {
+                            if local.as_ref().is_some_and(|r| r.visible_to_host()) { break; }
+                            dht_request_from_kind(&pending.kind)
+                        }
+                        PendingKind::Put { .. } => dht_request_from_kind(&pending.kind),
+                    };
+                    let rpc_id = self.swarm.behaviour_mut().dht.send_request(peer_id, request);
+                    self.outgoing_rpcs.insert(rpc_id, (host_id, *peer_id));
+                    pending.sent.insert(*peer_id);
+                }
+            }
+            kad::QueryResult::GetClosestPeers(Err(_)) => {
+                self.pending_requests.remove(&host_id);
+                self.effects.push_back(Effect::Respond {
+                    id: host_id,
+                    result: Err(RpcError::unavailable("kademlia query failed")),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn on_dht(&mut self, event: DhtEvent) {
+        use request_response::{Event, Message, OutboundFailure};
+        match event {
+            Event::Message { peer, message, .. } => match message {
+                Message::Request { request, channel, .. } => {
+                    self.handle_inbound_dht(peer, request, channel);
+                }
+                Message::Response { request_id, response } => {
+                    let Some((host_id, remote)) = self.outgoing_rpcs.remove(&request_id) else { return };
+                    let pending = match self.pending_requests.get_mut(&host_id) {
+                        Some(p) => p,
+                        None => return,
+                    };
+                    pending.results.push((remote, Ok(response)));
+                    self.try_complete_pending(host_id);
+                }
+            },
+            Event::OutboundFailure { request_id, error, .. } => {
+                let Some((host_id, _remote)) = self.outgoing_rpcs.remove(&request_id) else { return };
+                let pending = match self.pending_requests.get_mut(&host_id) {
+                    Some(p) => p,
+                    None => return,
+                };
+                let msg = match error {
+                    OutboundFailure::DialFailure => "dial failure",
+                    OutboundFailure::ConnectionClosed => "connection closed",
+                    OutboundFailure::UnsupportedProtocols => "unsupported protocol",
+                    OutboundFailure::Timeout => "timeout",
+                    _ => "other",
+                };
+                let last_peer = pending.sent.iter().last().copied().unwrap_or(PeerId::random());
+                pending.results.push((last_peer, Err(msg.to_string())));
+                self.try_complete_pending(host_id);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_inbound_dht(
+        &mut self,
+        peer: PeerId,
+        request: DhtRequest,
+        channel: request_response::ResponseChannel<DhtResponse>,
+    ) {
+        let response = match request {
+            DhtRequest::Get { key, key_hash: received_hash } => {
+                let local_hash = protocol::key_hash(&key);
+                if local_hash != received_hash {
+                    DhtResponse::Internal { message: "key_hash mismatch".into() }
+                } else {
+                    match self.store.get(&key) {
+                        Some(record) => {
+                            if record.visible_to_peer(&peer) {
+                                DhtResponse::Found { record: record.clone() }
+                            } else {
+                                DhtResponse::Forbidden
+                            }
+                        }
+                        None => DhtResponse::NotFound,
+                    }
+                }
+            }
+            DhtRequest::Put { record, replicated } => {
+                if !replicated {
+                    if record.owner != self.identity.management_id {
+                        DhtResponse::Forbidden
+                    } else {
+                        match self.store.put_local(record.key.clone(), record.value.clone(), record.owner.clone(), record.permission) {
+                            Ok(r) => DhtResponse::Accepted { outcome: "inserted".into(), new_version: Some(r.version) },
+                            Err(e) => DhtResponse::Internal { message: e.to_string() },
+                        }
+                    }
+                } else {
+                    match self.store.apply_replica(record) {
+                        Ok(crate::store::ApplyOutcome::Inserted) => DhtResponse::Accepted { outcome: "inserted".into(), new_version: None },
+                        Ok(crate::store::ApplyOutcome::Updated) => DhtResponse::Accepted { outcome: "updated".into(), new_version: None },
+                        Ok(crate::store::ApplyOutcome::Duplicate) => DhtResponse::Accepted { outcome: "duplicate".into(), new_version: None },
+                        Ok(crate::store::ApplyOutcome::Stale) => DhtResponse::Accepted { outcome: "stale".into(), new_version: None },
+                        Err(e) => DhtResponse::Internal { message: e.to_string() },
+                    }
+                }
+            }
+        };
+        let _ = self.swarm.behaviour_mut().dht.send_response(channel, response);
+    }
+
+    fn try_complete_pending(&mut self, host_id: u64) {
+        let Some(pending) = self.pending_requests.get(&host_id) else { return };
+        let num_sent = pending.sent.len();
+        let num_done = pending.results.len();
+        let deadline_hit = std::time::Instant::now()
+            .duration_since(pending.started_at)
+            .as_millis() as u64 >= pending.deadline_ms;
+
+        if !deadline_hit && num_done < num_sent { return; }
+
+        let result = match &pending.kind {
+            PendingKind::Get { key, local } => {
+                let mut found: Option<crate::store::Record> = None;
+                let mut forbidden = false;
+                for (_peer_id, res) in &pending.results {
+                    match res {
+                        Ok(DhtResponse::Found { record }) => {
+                            if found.is_none() || record.version > found.as_ref().unwrap().version {
+                                found = Some(record.clone());
+                            }
+                        }
+                        Ok(DhtResponse::Forbidden) => { forbidden = true; }
+                        _ => {}
+                    }
+                }
+                match (found, local) {
+                    (Some(f), Some(l)) if l.version >= f.version && l.visible_to_host() =>
+                        Ok(build_get_response(key, Some(l))),
+                    (Some(f), _) => Ok(build_get_response(key, Some(&f))),
+                    (None, Some(l)) if l.visible_to_host() => Ok(build_get_response(key, Some(l))),
+                    (None, _) if forbidden => Err(RpcError::unavailable("permission denied")),
+                    (None, _) => Ok(build_get_response(key, None)),
+                }
+            }
+            PendingKind::Put { .. } => {
+                let any_ok = pending.results.iter().any(|(_, r)| matches!(r, Ok(DhtResponse::Accepted { .. })));
+                if any_ok {
+                    Ok(json!({"accepted": true, "replicated": true}))
+                } else if pending.results.is_empty() {
+                    Err(RpcError::timeout())
+                } else {
+                    Ok(json!({"accepted": false, "replicated": false}))
+                }
+            }
+        };
+
+        self.pending_requests.remove(&host_id);
+        self.effects.push_back(Effect::Respond { id: host_id, result });
+    }
+
+    pub fn expire_requests(&mut self) {
+        let mut expired = Vec::new();
+        for (host_id, pending) in &self.pending_requests {
+            let elapsed = std::time::Instant::now()
+                .duration_since(pending.started_at).as_millis() as u64;
+            if elapsed >= pending.deadline_ms {
+                expired.push(*host_id);
+            }
+        }
+        for id in expired {
+            self.try_complete_pending(id);
+        }
+    }
+
+    pub fn maintain(&mut self) {
+        let connected = self.swarm.connected_peers().count() as u32;
+        let changed = self.state.connected_peers != connected
+            || self.state.store_count != self.store.count() as u64;
+        self.state.connected_peers = connected;
+        self.state.store_count = self.store.count() as u64;
+        if changed {
+            self.effects.push_back(Effect::StateChanged);
+        }
+    }
+
+    fn on_autonat(&mut self, event: autonat::Event) {
+        match event {
+            autonat::Event::StatusChanged { new, .. } => {
+                self.state.autonat_status = format!("{new:?}").to_ascii_lowercase();
+                self.effects.push_back(Effect::StateChanged);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_relay(&mut self, event: relay::Event) { let _ = event; }
+    fn on_dcutr(&mut self, event: dcutr::Event) { let _ = event; }
+
+    pub async fn next_swarm_event(&mut self) -> Option<NodeEvent> {
+        match self.swarm.next().await {
+            Some(SwarmEvent::Behaviour(e)) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// helpers
+// ═══════════════════════════════════════════════════════════════
+
+fn build_get_response(key: &str, record: Option<&crate::store::Record>) -> Value {
+    match record {
+        Some(r) => json!({"key": key, "found": true, "record": r}),
+        None => json!({"key": key, "found": false}),
+    }
+}
+
+fn dht_request_from_kind(kind: &PendingKind) -> DhtRequest {
+    match kind {
+        PendingKind::Get { key, .. } => {
+            let h = key_hash(key);
+            DhtRequest::Get { key: key.clone(), key_hash: h }
+        }
+        PendingKind::Put { record } => {
+            DhtRequest::Put { record: record.clone(), replicated: true }
+        }
+    }
 }
