@@ -221,7 +221,7 @@ impl Node {
 
         let swarm = build_swarm(&identity.keypair, peer_id, &config)?;
 
-        Ok(Self {
+        let mut node = Self {
             swarm,
             peer_id,
             config,
@@ -246,7 +246,10 @@ impl Node {
             pending_requests: HashMap::new(),
             outstanding_queries: HashMap::new(),
             outgoing_rpcs: HashMap::new(),
-        })
+        };
+        // 立即用 swarm 当前 listeners 生成 Ready effect，不等第一个 swarm 事件
+        node.update_listeners();
+        Ok(node)
     }
 
     pub fn config(&self) -> &Config { &self.config }
@@ -379,10 +382,17 @@ impl Node {
 
     pub fn store_count(&self) -> usize { self.store.count() }
 
-    /// 首次 swarm 事件后更新 listen 地址并 push Ready effect。
+    /// 从 config.listen_addrs + swarm 已记录的 listeners 合并更新 listen 地址并 push Ready effect。
+    /// libp2p 0.57 的 Swarm::listeners() 在 listen_on 后可能异步填充，所以直接用 config 的地址更可靠。
     pub fn update_listeners(&mut self) {
         if !self.state.listen_addrs.is_empty() { return; }
-        let addrs: Vec<String> = self.swarm.listeners().map(|a| a.to_string()).collect();
+        // 先用 config 声明的 listen_addrs（swarm 已经 listen_on 过）
+        let mut addrs: Vec<String> = self.config.listen_addrs.iter().map(|a| a.to_string()).collect();
+        // 再用 swarm.listeners() 补充（如果有的话）
+        for a in self.swarm.listeners() {
+            let s = a.to_string();
+            if !addrs.contains(&s) { addrs.push(s); }
+        }
         if addrs.is_empty() { return; }
         self.state.listen_addrs = addrs.clone();
         let peer_id = self.peer_id.to_string();

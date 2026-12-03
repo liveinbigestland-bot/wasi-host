@@ -31,8 +31,14 @@ import paramiko
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 BINARIES = {
-    "arm": os.path.join(PROJECT_DIR, "zig-out", "bin", "wasi-host-arm-v5"),
-    "x86_64": os.path.join(PROJECT_DIR, "zig-out", "bin", "wasi-host-x86_64"),
+    "arm": os.path.join(PROJECT_DIR, "zig-out-arm", "bin", "wasi-host"),
+    "x86_64": os.path.join(PROJECT_DIR, "zig-out-x64", "bin", "wasi-host"),
+}
+
+# libp2p sidecar binary (per-arch, alongside host)
+SIDECAR_BINARIES = {
+    "arm": os.path.join(PROJECT_DIR, "zig-out-arm", "bin", "wasi-host-p2pd"),
+    "x86_64": os.path.join(PROJECT_DIR, "zig-out-x64", "bin", "wasi-host-p2pd"),
 }
 
 RELAY_BINARY = os.path.join(PROJECT_DIR, "zig-out", "bin", "relay-server-x86_64")
@@ -152,7 +158,7 @@ class RemoteNode:
         time.sleep(1)
 
     def upload_binary(self):
-        """上传并安装 binary（经 /tmp 中转避免 SFTP 直接写 /root/ 失败）"""
+        """上传并安装 wasi-host binary（经 /tmp 中转避免 SFTP 直接写 /root/ 失败）"""
         remote_tmp = "/tmp/wasi-host-deploy"
         sftp = self.client.open_sftp()
         sftp.put(BINARIES[self.m["arch"]], remote_tmp)
@@ -162,6 +168,25 @@ class RemoteNode:
             f" && chmod +x {self.m['remote_bin']} && rm -f {remote_tmp}",
             timeout=10,
         )
+
+    def upload_sidecar(self):
+        """上传 libp2p sidecar binary（与 host 同目录）"""
+        local_sidecar = SIDECAR_BINARIES.get(self.m["arch"])
+        if not local_sidecar or not os.path.exists(local_sidecar):
+            print(f"    [WARN] sidecar binary not found for {self.m['name']} ({self.m['arch']})")
+            return
+        remote_dir = os.path.dirname(self.m["remote_bin"])
+        remote_sidecar = f"{remote_dir}/wasi-host-p2pd"
+        remote_tmp = "/tmp/wasi-host-p2pd-deploy"
+        sftp = self.client.open_sftp()
+        sftp.put(local_sidecar, remote_tmp)
+        sftp.close()
+        self.exec(
+            f"cp {remote_tmp} {remote_sidecar}"
+            f" && chmod +x {remote_sidecar} && rm -f {remote_tmp}",
+            timeout=10,
+        )
+        print(f"    [OK] sidecar uploaded → {remote_sidecar}")
 
     def upload_config(self):
         """上传配置文件"""
@@ -303,8 +328,9 @@ def cmd_deploy():
             with RemoteNode(m) as n:
                 print(f"  {m['name']}: ", end="", flush=True)
                 n.upload_binary()
+                n.upload_sidecar()
                 n.upload_config()
-                print("binary + config 已上传")
+                print("binary + sidecar + config 已上传")
         except Exception as e:
             print(f"  {m['name']}: [跳过] {e}")
 

@@ -155,11 +155,15 @@ const Process = struct {
         allocator.free(self.argv);
     }
 
-    fn spawn(self: *Process, env: *const std.process.EnvMap) !void {
+    fn spawn(self: *Process, env: *const std.process.EnvMap, cwd: ?[]const u8) !void {
         self.child.stdin_behavior = .Ignore;
         self.child.stdout_behavior = .Ignore;
-        self.child.stderr_behavior = .Pipe;
+        // Linux: 让 stderr 重定向到 /dev/null（spawnLinuxWithPdeathsig 已处理），
+        // Windows: 用 Pipe 由 stderr thread 读取（避免阻塞 sidecar 同时保留调试信息）
+        self.child.stderr_behavior = if (builtin.os.tag == .linux) .Ignore else .Pipe;
         self.child.env_map = env;
+        // sidecar 需要在 config 文件同目录（key_file 是相对路径）
+        self.child.cwd = cwd orelse std.fs.path.dirname(self.argv[0]);
 
         if (builtin.os.tag == .linux) {
             try spawnLinuxWithPdeathsig(&self.child);
@@ -254,12 +258,6 @@ fn spawnLinuxWithPdeathsig(child: *std.process.Child) !void {
     const argv_buf = try arena.allocSentinel(?[*:0]const u8, child.argv.len, null);
     for (child.argv, 0..) |arg, i| argv_buf[i] = (try arena.dupeZ(u8, arg)).ptr;
     const envp = try std.process.createEnvironFromMap(arena, child.env_map.?, .{});
-    const pipe_flags: posix.O = .{ .CLOEXEC = true };
-    const stderr_pipe = try posix.pipe2(pipe_flags);
-    errdefer {
-        posix.close(stderr_pipe[0]);
-        posix.close(stderr_pipe[1]);
-    }
     const dev_null = try posix.openZ("/dev/null", .{ .ACCMODE = .RDWR }, 0);
     errdefer posix.close(dev_null);
     const parent_pid = std.os.linux.getpid();
@@ -270,18 +268,17 @@ fn spawnLinuxWithPdeathsig(child: *std.process.Child) !void {
         if (std.os.linux.getppid() != parent_pid) posix.exit(126);
         posix.dup2(dev_null, posix.STDIN_FILENO) catch posix.exit(126);
         posix.dup2(dev_null, posix.STDOUT_FILENO) catch posix.exit(126);
-        posix.dup2(stderr_pipe[1], posix.STDERR_FILENO) catch posix.exit(126);
+        posix.dup2(dev_null, posix.STDERR_FILENO) catch posix.exit(126);
         posix.execvpeZ(argv_buf[0].?, argv_buf.ptr, envp.ptr) catch posix.exit(127);
     }
 
-    posix.close(stderr_pipe[1]);
     posix.close(dev_null);
     child.id = pid;
     child.term = null;
     child.err_pipe = null;
     child.stdin = null;
     child.stdout = null;
-    child.stderr = .{ .handle = stderr_pipe[0] };
+    child.stderr = null;
 }
 
 const windows_job = struct {
@@ -354,7 +351,7 @@ const Core = struct {
     reader_thread: ?std.Thread = null,
     stderr_thread: ?std.Thread = null,
     monitor_thread: ?std.Thread = null,
-    last_recv_ms: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    last_recv_ms: i64 = 0,
     current_token: [64]u8 = [_]u8{0} ** 64,
 
     restart_times: [6]i64 = [_]i64{0} ** 6,
@@ -440,11 +437,13 @@ const Core = struct {
     }
 
     fn startThreadsInitial(self: *Core) !void {
-        self.stderr_thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, stderrMain, .{ self, self.process.?.child.stderr.? });
-        errdefer {
-            self.process.?.terminate();
-            self.stderr_thread.?.join();
-            self.stderr_thread = null;
+        if (self.process.?.child.stderr) |stderr| {
+            self.stderr_thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, stderrMain, .{ self, stderr });
+            errdefer {
+                self.process.?.terminate();
+                self.stderr_thread.?.join();
+                self.stderr_thread = null;
+            }
         }
         self.reader_thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, readerMain, .{ self, self.stream.?, self.epoch });
         errdefer {
@@ -456,11 +455,13 @@ const Core = struct {
     }
 
     fn startIoThreads(self: *Core) !void {
-        self.stderr_thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, stderrMain, .{ self, self.process.?.child.stderr.? });
-        errdefer {
-            self.process.?.terminate();
-            self.stderr_thread.?.join();
-            self.stderr_thread = null;
+        if (self.process.?.child.stderr) |stderr| {
+            self.stderr_thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, stderrMain, .{ self, stderr });
+            errdefer {
+                self.process.?.terminate();
+                self.stderr_thread.?.join();
+                self.stderr_thread = null;
+            }
         }
         self.reader_thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, readerMain, .{ self, self.stream.?, self.epoch });
     }
@@ -550,7 +551,9 @@ const Core = struct {
         process.* = try Process.init(self.allocator, self.sidecar_path);
         self.process = process;
         self.recordRestart(std.time.milliTimestamp());
-        try process.spawn(&env);
+        // 用 config 文件所在目录作为 sidecar cwd（key_file、data_dir 都是相对路径）
+        const cfg_dir = std.fs.path.dirname(self.config_path);
+        try process.spawn(&env, cfg_dir);
 
         const deadline = std.time.milliTimestamp() + @as(i64, @intCast(self.request_timeout_ms));
         const connection = try self.acceptWithDeadline(deadline);
@@ -563,7 +566,7 @@ const Core = struct {
 
         self.mutex.lock();
         self.ready = true;
-        self.last_recv_ms.store(@intCast(std.time.milliTimestamp()), .release);
+        self.last_recv_ms = std.time.milliTimestamp();
         self.condition.broadcast();
         self.mutex.unlock();
     }
@@ -858,7 +861,7 @@ fn readerMain(core: *Core, stream: std.net.Stream, epoch: u64) void {
             else => break,
         };
         if (read_count == 0) break;
-        core.last_recv_ms.store(@intCast(std.time.milliTimestamp()), .release);
+        core.last_recv_ms = std.time.milliTimestamp();
         decoder.push(buffer[0..read_count]) catch break;
         while (true) {
             const maybe_frame = decoder.next(core.allocator) catch return core.markDisconnected(epoch);
@@ -1567,7 +1570,11 @@ test "real sidecar: ping + state + put + get end-to-end" {
 
     // sidecar 二进制路径（zig test 从项目根运行，zig-out/bin 是构建产物位置）
     const sidecar_name = if (builtin.os.tag == .windows) "wasi-host-p2pd.exe" else "wasi-host-p2pd";
-    const sidecar_path = try std.fs.path.join(allocator, &.{ "zig-out", "bin", sidecar_name });
+    const sidecar_rel = try std.fs.path.join(allocator, &.{ "zig-out", "bin", sidecar_name });
+    defer allocator.free(sidecar_rel);
+    const cwd = std.process.getCwdAlloc(allocator) catch ".";
+    defer allocator.free(cwd);
+    const sidecar_path = try std.fs.path.resolve(allocator, &.{ cwd, sidecar_rel });
     defer allocator.free(sidecar_path);
     const ok = (std.fs.accessAbsolute(sidecar_path, .{}) catch null) != null;
     if (!ok) {
