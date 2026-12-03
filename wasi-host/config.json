@@ -2,8 +2,7 @@
   "p2p": {
     "enabled": true,
     "listen_addrs": [
-      "/ip4/127.0.0.1/tcp/20808",
-      "/ip4/127.0.0.1/udp/20808/quic-v1"
+      "/ip4/127.0.0.1/tcp/20808"
     ],
     "external_addrs": [],
     "bootstrap": [],

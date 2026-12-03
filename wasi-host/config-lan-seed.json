@@ -2,11 +2,12 @@
   "p2p": {
     "enabled": true,
     "listen_addrs": [
-      "/ip4/0.0.0.0/tcp/20808",
-      "/ip4/0.0.0.0/udp/20808/quic-v1"
+      "/ip4/0.0.0.0/tcp/20808"
     ],
     "external_addrs": [],
-    "bootstrap": ["/ip4/170.106.170.85/tcp/20808/p2p/12D3KooWRWiM6RqzhbmSDrWdhKAHJqHZvsvGTrtKeYc76xGendbA"],
+    "bootstrap": [
+      "/ip4/170.106.170.85/tcp/20808/p2p/12D3KooWRWiM6RqzhbmSDrWdhKAHJqHZvsvGTrtKeYc76xGendbA"
+    ],
     "key_file": "p2p_key_seed.bin",
     "data_dir": "p2p_data",
     "run_duration_s": 86400,
@@ -16,7 +17,9 @@
     "relay": {
       "client": true,
       "server": false,
-      "addresses": ["/ip4/170.106.170.85/tcp/20808/p2p/12D3KooWRWiM6RqzhbmSDrWdhKAHJqHZvsvGTrtKeYc76xGendbA"]
+      "addresses": [
+        "/ip4/170.106.170.85/tcp/20808/p2p/12D3KooWRWiM6RqzhbmSDrWdhKAHJqHZvsvGTrtKeYc76xGendbA"
+      ]
     }
   },
   "plugins": []

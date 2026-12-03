@@ -19,12 +19,10 @@
   "p2p": {
     "enabled": true,
     "listen_addrs": [
-      "/ip4/0.0.0.0/tcp/20808",
-      "/ip4/0.0.0.0/udp/20808/quic-v1"
+      "/ip4/0.0.0.0/tcp/20808"
     ],
     "external_addrs": [
-      "/ip4/170.106.170.85/tcp/20808",
-      "/ip4/170.106.170.85/udp/20808/quic-v1"
+      "/ip4/170.106.170.85/tcp/20808"
     ],
     "bootstrap": [],
     "key_file": "p2p_key_ext2.bin",
