@@ -1,0 +1,26 @@
+{
+  "p2p": {
+    "enabled": true,
+    "key_file": "node.key",
+    "data_dir": "p2p_data_node",
+    "run_duration_s": 300,
+    "listen_addrs": ["/ip4/127.0.0.1/tcp/15201"],
+    "external_addrs": [],
+    "bootstrap": ["/ip4/127.0.0.1/tcp/15200/p2p/12D3KooWPjceQrSwdWXPyLLeABRXmuqt69Rg3sBYbU1Nft9HyQ6X"],
+    "control_host": "127.0.0.1",
+    "control_port": 20810,
+    "sidecar_path": "",
+    "request_timeout_ms": 5000,
+    "max_frame_bytes": 1048576,
+    "max_record_bytes": 1048576,
+    "relay": {
+      "client": false,
+      "server": false,
+      "addresses": [],
+      "max_reservations": 128,
+      "max_circuits_per_peer": 8,
+      "max_circuit_duration_s": 3600,
+      "max_circuit_bytes": 67108864
+    }
+  }
+}

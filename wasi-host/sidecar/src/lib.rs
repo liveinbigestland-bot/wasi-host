@@ -14,11 +14,16 @@ use identity::Identity;
 use ipc::{Ipc, IpcEvent, RpcError};
 use network::{Effect, Node};
 use tokio::time::{Instant, MissedTickBehavior};
+use tracing_subscriber::EnvFilter;
 
 pub const SIDECAR_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const NETWORK_PROTOCOL: &str = "/wasi-host/1.0.0";
 
 pub async fn run() -> Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "wasi_host_p2pd=trace,libp2p_kad=info".into()))
+        .try_init();
+
     let ipc_addr = required_env("WASI_HOST_P2P_IPC_ADDR")?;
     let token = required_env("WASI_HOST_P2P_IPC_TOKEN")?;
     let config_path = required_env("WASI_HOST_P2P_CONFIG")?;

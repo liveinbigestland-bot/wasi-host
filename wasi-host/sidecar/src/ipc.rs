@@ -127,21 +127,6 @@ impl Ipc {
                 }
             }
         });
-        tokio::spawn(async move {
-            let mut stdin = tokio::io::stdin();
-            let mut discarded = Vec::new();
-            match stdin.read_to_end(&mut discarded).await {
-                Ok(_) => {
-                    let _ = sender.send(IpcEvent::Eof).await;
-                }
-                Err(error) => {
-                    let _ = sender
-                        .send(IpcEvent::Fatal(format!("stdin watch failed: {error}")))
-                        .await;
-                }
-            }
-        });
-
         Ok(Self {
             epoch: hello_ok.epoch,
             max_frame_bytes: MAX_IPC_FRAME_BYTES,

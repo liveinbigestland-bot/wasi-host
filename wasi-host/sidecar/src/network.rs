@@ -263,36 +263,72 @@ impl Node {
     pub fn handle_host_request(&mut self, request: HostRequest) {
         let id = request.id;
         let result = match request.method.as_str() {
-            "ping" => Ok(json!({"ok": true})),
+            "ping" => Some(Ok(json!({"ok": true}))),
             "shutdown" => {
                 self.shutdown_ack_id = Some(id);
-                Ok(json!({"ok": true}))
+                Some(Ok(json!({"ok": true})))
             }
-            "state" => Ok(self.state()),
+            "state" => Some(Ok(self.state())),
             "get" => self.handle_get_host(id, &request),
-            "put" => self.handle_put_host(id, &request),
-            other => Err(RpcError::invalid(format!("unknown method {other}"))),
+            "put" => Some(self.handle_put_host(id, &request)),
+            other => Some(Err(RpcError::invalid(format!("unknown method {other}")))),
         };
-        self.effects.push_back(Effect::Respond { id, result });
+        if let Some(result) = result {
+            self.effects.push_back(Effect::Respond { id, result });
+        }
+        // None = 异步 pending，稍后 try_complete_pending / expire_requests 会发真正的 response
     }
 
-    fn handle_get_host(&mut self, host_id: u64, request: &HostRequest) -> Result<Value, RpcError> {
-        let key = request.params.get("key").and_then(|v| v.as_str())
-            .ok_or_else(|| RpcError::invalid("missing key"))?
-            .to_string();
+    /// 返回 Some(result) 表示同步完成；返回 None 表示已建立 pending，稍后 async 完成。
+    fn handle_get_host(&mut self, host_id: u64, request: &HostRequest) -> Option<Result<Value, RpcError>> {
+        let key = match request.params.get("key").and_then(|v| v.as_str()) {
+            Some(k) => k.to_string(),
+            None => return Some(Err(RpcError::invalid("missing key"))),
+        };
         let local = self.store.get(&key).cloned();
 
+        // 本地有且可见 → 立即返回
         if local.as_ref().is_some_and(|r| r.visible_to_host()) {
-            return Ok(build_get_response(&key, local.as_ref()));
+            return Some(Ok(build_get_response(&key, local.as_ref())));
         }
 
+        // 本地 miss / 不可见 → 查找远端 peer 发 DhtRequest
         let h = key_hash(&key);
-        // [u8; 32] 没有 From into KBucketKey，用 Vec<u8>
-        let query_id = self.swarm.behaviour_mut().kademlia.get_closest_peers(h.to_vec());
         let deadline_ms = request.params.get("deadline_ms")
             .and_then(|v| v.as_u64())
             .unwrap_or(self.config.request_timeout_ms);
+        let num_copies = 3;
 
+        // 优先用同步的本地 routing table peers
+        let binding = kad::KBucketKey::new(h.to_vec());
+        let peers: Vec<PeerId> = self.swarm.behaviour_mut().kademlia
+            .get_closest_local_peers(&binding)
+            .take(num_copies)
+            .map(|k| *k.preimage())
+            .collect();
+
+        // 如果本地有 peers → 直接发 request-response，不经过 kademlia 异步查询
+        if !peers.is_empty() {
+            let mut pending = PendingRequest {
+                host_id,
+                started_at: std::time::Instant::now(),
+                deadline_ms,
+                sent: HashSet::new(),
+                results: Vec::new(),
+                kind: PendingKind::Get { key: key.clone(), local: local.clone() },
+            };
+            for peer_id in &peers {
+                let request = dht_request_from_kind(&pending.kind);
+                let rpc_id = self.swarm.behaviour_mut().dht.send_request(peer_id, request);
+                self.outgoing_rpcs.insert(rpc_id, (host_id, *peer_id));
+                pending.sent.insert(*peer_id);
+            }
+            self.pending_requests.insert(host_id, pending);
+            return None;
+        }
+
+        // 本地无 peers → fallback 到 Kademlia 异步查询
+        let query_id = self.swarm.behaviour_mut().kademlia.get_closest_peers(h.to_vec());
         self.pending_requests.insert(host_id, PendingRequest {
             host_id,
             started_at: std::time::Instant::now(),
@@ -302,8 +338,7 @@ impl Node {
             kind: PendingKind::Get { key: key.clone(), local: local.clone() },
         });
         self.outstanding_queries.insert(query_id, (host_id, QueryStage::WaitingForPeers));
-
-        Err(RpcError::unavailable("querying DHT — retry or check store"))
+        None
     }
 
     fn handle_put_host(&mut self, host_id: u64, request: &HostRequest) -> Result<Value, RpcError> {
@@ -355,6 +390,7 @@ impl Node {
     }
 
     pub fn handle_swarm_event(&mut self, event: NodeEvent) {
+        tracing::debug!("handle_swarm_event: {:?}", std::mem::discriminant(&event));
         match event {
             NodeEvent::Identify(e) => self.on_identify(e),
             NodeEvent::Ping(e) => self.on_ping(e),
@@ -366,7 +402,31 @@ impl Node {
         }
     }
 
-    fn on_identify(&mut self, event: identify::Event) { let _ = event; }
+    fn on_identify(&mut self, event: identify::Event) {
+        match event {
+            identify::Event::Received { peer_id, info, .. } => {
+                let mut addrs = info.listen_addrs;
+                // 如果 identify 还没报告 listen addrs（race: listen_on 异步注册），
+                // 用已知 bootstrap peer 的地址作为 fallback
+                if addrs.is_empty() {
+                    for b in &self.config.bootstrap {
+                        if b.peer_id == peer_id {
+                            addrs.push(b.address.clone());
+                        }
+                    }
+                }
+                if !addrs.is_empty() {
+                    for addr in &addrs {
+                        let _ = self.swarm.behaviour_mut().kademlia.add_address(&peer_id, addr.clone());
+                    }
+                    let _ = self.swarm.behaviour_mut().kademlia.bootstrap();
+                }
+                self.state.routing_peers = self.swarm.connected_peers().count() as u32;
+                self.effects.push_back(Effect::StateChanged);
+            }
+            _ => {}
+        }
+    }
     fn on_ping(&mut self, event: ping::Event) { let _ = event; }
 
     fn on_kademlia(&mut self, event: kad::Event) {
@@ -379,7 +439,9 @@ impl Node {
     }
 
     fn on_query_progressed(&mut self, id: kad::QueryId, result: kad::QueryResult) {
-        let Some((host_id, _)) = self.outstanding_queries.remove(&id) else { return };
+        let Some((host_id, _)) = self.outstanding_queries.remove(&id) else {
+            return;
+        };
         let pending = match self.pending_requests.get_mut(&host_id) {
             Some(p) => p,
             None => return,
@@ -403,7 +465,7 @@ impl Node {
                     pending.sent.insert(*peer_id);
                 }
             }
-            kad::QueryResult::GetClosestPeers(Err(_)) => {
+            kad::QueryResult::GetClosestPeers(Err(_e)) => {
                 self.pending_requests.remove(&host_id);
                 self.effects.push_back(Effect::Respond {
                     id: host_id,
@@ -589,7 +651,22 @@ impl Node {
     fn on_dcutr(&mut self, event: dcutr::Event) { let _ = event; }
 
     pub async fn next_swarm_event(&mut self) -> Option<NodeEvent> {
-        match self.swarm.next().await {
+        let ev = self.swarm.next().await;
+        match &ev {
+            Some(SwarmEvent::NewListenAddr { address, .. }) => tracing::info!(%address, "swarm: new listen addr"),
+            Some(SwarmEvent::ConnectionEstablished { peer_id, .. }) => {
+                tracing::info!(%peer_id, "swarm: connection established");
+            }
+            Some(SwarmEvent::ConnectionClosed { peer_id, .. }) => {
+                tracing::info!(%peer_id, "swarm: connection closed");
+            }
+            Some(SwarmEvent::Dialing { peer_id: Some(p), .. }) => tracing::info!(%p, "swarm: dialing"),
+            Some(SwarmEvent::OutgoingConnectionError { peer_id: Some(p), error, .. }) => {
+                tracing::warn!(%p, ?error, "swarm: dial failure");
+            }
+            _ => {}
+        }
+        match ev {
             Some(SwarmEvent::Behaviour(e)) => Some(e),
             _ => None,
         }
