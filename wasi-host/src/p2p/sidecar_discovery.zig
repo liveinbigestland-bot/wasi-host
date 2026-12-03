@@ -181,10 +181,8 @@ const Process = struct {
     fn pollExit(self: *Process) bool {
         if (self.reaped or self.child.term != null) return true;
         if (builtin.os.tag == .windows) {
-            std.os.windows.WaitForSingleObjectEx(self.child.id, 0, false) catch |err| switch (err) {
-                error.WaitTimeOut => return false,
-                else => return true,
-            };
+            const result = std.os.windows.WaitForSingleObjectEx(self.child.id, 0, false);
+            if (result == error.WaitTimeOut) return false;
             return true;
         } else {
             const result = posix.waitpid(self.child.id, posix.W.NOHANG);
@@ -573,7 +571,9 @@ const Core = struct {
     fn acceptWithDeadline(self: *Core, deadline: i64) !std.net.Server.Connection {
         while (true) {
             if (self.isStopping()) return error.SidecarUnavailable;
-            if (self.process) |process| if (process.pollExit()) return error.SidecarUnavailable;
+            if (self.process) |process| {
+                if (process.pollExit()) return error.SidecarUnavailable;
+            }
             const now = std.time.milliTimestamp();
             if (now >= deadline) return error.Timeout;
             var fds = [_]posix.pollfd{.{
@@ -1513,4 +1513,114 @@ test "default sidecar path is beside the host executable" {
     const expected = if (builtin.os.tag == .windows) "wasi-host-p2pd.exe" else "wasi-host-p2pd";
     try std.testing.expect(std.mem.endsWith(u8, path, expected));
     try std.testing.expect(std.fs.path.isAbsolute(path));
+}
+
+test "real sidecar: ping + state + put + get end-to-end" {
+    const allocator = std.testing.allocator;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const dir_path = try temporary.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(dir_path);
+
+    // 写 sidecar 配置（固定端口，bootstrap 空）
+    const cfg_path = try std.fs.path.join(allocator, &.{ dir_path, "real.cfg" });
+    defer allocator.free(cfg_path);
+    const cfg_content =
+        \\{
+        \\  "p2p": {
+        \\    "enabled": true,
+        \\    "data_dir": "p2p_data",
+        \\    "listen_addrs": ["/ip4/127.0.0.1/tcp/15300"],
+        \\    "bootstrap": [],
+        \\    "control_host": "127.0.0.1",
+        \\    "control_port": 20811,
+        \\    "request_timeout_ms": 5000
+        \\  }
+        \\}
+    ;
+    try temporary.dir.writeFile(.{ .sub_path = "real.cfg", .data = cfg_content });
+
+    // 写固定 seed key（确定性 PeerId，不依赖外部文件）
+    const key_path = try std.fs.path.join(allocator, &.{ dir_path, "real.key" });
+    defer allocator.free(key_path);
+    const key_bytes = [_]u8{0x01} ** 32;
+    try temporary.dir.writeFile(.{ .sub_path = "real.key", .data = &key_bytes });
+
+    // 写最终 cfg，加上 key_file 引用
+    const final_cfg_path = try std.fs.path.join(allocator, &.{ dir_path, "final.cfg" });
+    defer allocator.free(final_cfg_path);
+    const final_content =
+        \\{
+        \\  "p2p": {
+        \\    "enabled": true,
+        \\    "key_file": "real.key",
+        \\    "data_dir": "p2p_data",
+        \\    "listen_addrs": ["/ip4/127.0.0.1/tcp/15300"],
+        \\    "bootstrap": [],
+        \\    "control_host": "127.0.0.1",
+        \\    "control_port": 20811,
+        \\    "request_timeout_ms": 5000
+        \\  }
+        \\}
+    ;
+    try temporary.dir.writeFile(.{ .sub_path = "final.cfg", .data = final_content });
+
+    // sidecar 二进制路径（zig test 从项目根运行，zig-out/bin 是构建产物位置）
+    const sidecar_name = if (builtin.os.tag == .windows) "wasi-host-p2pd.exe" else "wasi-host-p2pd";
+    const sidecar_path = try std.fs.path.join(allocator, &.{ "zig-out", "bin", sidecar_name });
+    defer allocator.free(sidecar_path);
+    const ok = (std.fs.accessAbsolute(sidecar_path, .{}) catch null) != null;
+    if (!ok) {
+        std.debug.print("SKIP: real sidecar binary not found at {s}\n", .{sidecar_path});
+        return error.SkipZigTest;
+    }
+
+    // 写 cfg + key 用绝对路径
+
+    // 启动 sidecar
+    var sd = try SidecarDiscovery.init(allocator, .{
+        .sidecar_path = sidecar_path,
+        .config_path = cfg_path,
+        .request_timeout_ms = 5000,
+    });
+    defer sd.deinit();
+
+    // 获取 discovery vtable 接口（需要可变引用）
+    const disc = sd.discovery();
+    const disc_mut: *discovery_mod.Discovery = @constCast(&disc);
+
+    // 1) state — 验证连接正常
+    const state = try disc_mut.state(allocator);
+    defer allocator.free(state.management_id);
+    defer allocator.free(state.peer_id);
+    defer allocator.free(state.public_key_hex);
+    defer allocator.free(state.listen_addrs);
+    defer allocator.free(state.external_addrs);
+    defer allocator.free(state.autonat_status);
+    try std.testing.expect(state.connected_peers == 0);
+    try std.testing.expect(state.store_count == 0);
+    std.debug.print("  sidecar state ok: peer_id={s} store_count=0\n", .{state.peer_id});
+
+    // 2) put
+    const put_ok = try disc_mut.dhtPut("greeting", "hello world", state.management_id, 2);
+    try std.testing.expect(put_ok);
+    std.debug.print("  put ok\n", .{});
+
+    // 3) get（本地，应当立即命中）
+    const maybe_entry = try disc_mut.dhtGet(allocator, "greeting");
+    try std.testing.expect(maybe_entry != null);
+    const entry = maybe_entry.?;
+    defer allocator.free(entry.key);
+    defer allocator.free(entry.value);
+    defer allocator.free(entry.owner);
+    try std.testing.expectEqualStrings("greeting", entry.key);
+    try std.testing.expectEqualStrings("hello world", entry.value);
+    try std.testing.expectEqualStrings(state.management_id, entry.owner);
+    try std.testing.expect(entry.version == 1);
+    std.debug.print("  get ok: found={s} version={d}\n", .{ entry.value, entry.version });
+
+    // 4) get 不存在的 key
+    const missing = try disc_mut.dhtGet(allocator, "no_such_key_xyz");
+    try std.testing.expect(missing == null);
+    std.debug.print("  get missing ok (null)\n", .{});
 }

@@ -679,8 +679,15 @@ impl Node {
 
 fn build_get_response(key: &str, record: Option<&crate::store::Record>) -> Value {
     match record {
-        Some(r) => json!({"key": key, "found": true, "record": r}),
-        None => json!({"key": key, "found": false}),
+        Some(r) => json!({"found": true, "entry": {
+            "found": true,
+            "key": key,
+            "value": r.value,
+            "owner": r.owner,
+            "permission": r.permission,
+            "version": r.version,
+        }}),
+        None => json!({"found": false}),
     }
 }
 

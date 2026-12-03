@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, tcp::OwnedWriteHalf};
 use tokio::sync::{Mutex, mpsc};
-use tokio::time::{Duration, timeout};
+use tokio::time::Duration;
 
 use crate::config::MAX_IPC_FRAME_BYTES;
 
@@ -75,9 +75,21 @@ impl Ipc {
         if !socket.ip().is_loopback() {
             bail!("host IPC address must be loopback");
         }
-        let mut stream = timeout(Duration::from_secs(10), TcpStream::connect(socket))
-            .await
-            .context("connect host IPC timed out")??;
+        // 重试：host 可能还没开始 listen（Windows 上 spawn 有调度延迟）
+        let mut last_err: Option<anyhow::Error> = None;
+        let mut stream = None;
+        const MAX_RETRIES: u32 = 50;
+        for attempt in 1..=MAX_RETRIES {
+            match TcpStream::connect(socket).await {
+                Ok(s) => { stream = Some(s); break; }
+                Err(e) => {
+                    last_err = Some(anyhow::Error::new(e));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+        let mut stream = stream.context("connect host IPC: retries exhausted")?;
+        let mut stream = stream;
         stream.set_nodelay(true)?;
         let hello = json!({
             "v": 1,
