@@ -10,7 +10,7 @@
   python deploy.py cleanup             # 停止所有节点
   python deploy.py logs                # 查看各节点最新日志
   python deploy.py check-stale         # 检查残留旧进程
-  python deploy.py inspect             # 完整巡检（同 ring_inspect.py）
+  python deploy.py inspect             # 完整巡检
 
 选项:
   --quick      跳过资源使用检查（仅影响 inspect 模式）
@@ -548,7 +548,7 @@ def cmd_check_stale():
             print(f"\n── {m['name']}: [ERR] {e}")
 
 
-# ── 命令: 巡检（复用 ring_inspect.py 逻辑）─────────────────────────
+# ── 命令: 巡检 ────────────────────────────────────────────────────
 def cmd_inspect(quick=False, json_mode=False):
     """完整巡检：进程、资源、Kademlia 路由、异常"""
     results = []
