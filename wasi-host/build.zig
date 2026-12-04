@@ -193,13 +193,11 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&run_test.step);
     }
 
-    // crypto / plugin / relay 独立模块
+    // crypto / plugin 独立模块
     inline for (.{
         "src/p2p/crypto/hash.zig",
         "src/p2p/crypto/identity.zig",
         "src/plugin/content.zig",
-        "src/relay/registry.zig",
-        "src/relay/forwarder.zig",
     }) |path| {
         const test_obj = b.addTest(.{
             .root_source_file = b.path(path),
@@ -208,18 +206,6 @@ pub fn build(b: *std.Build) void {
         });
         const run_test = b.addRunArtifact(test_obj);
         test_step.dependOn(&run_test.step);
-    }
-
-    // relay-server 测试需要 linkLibC（posix.recvfrom 需要 libc）
-    {
-        const relay_test = b.addTest(.{
-            .root_source_file = b.path("src/relay/main.zig"),
-            .target = host_target,
-            .optimize = optimize,
-        });
-        relay_test.linkLibC();
-        const run_relay_test = b.addRunArtifact(relay_test);
-        test_step.dependOn(&run_relay_test.step);
     }
 
     const daemon_test = b.addTest(.{

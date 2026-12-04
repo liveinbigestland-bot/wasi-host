@@ -7,8 +7,6 @@ const udp = @import("../transport/udp.zig");
 const tcp_mod = @import("../transport/tcp.zig");
 const bootstrap_mod = @import("../transport/bootstrap.zig");
 const proxy = @import("../proxy.zig");
-const relay = @import("../relay_v2.zig");
-const encrypted_relay_mod = @import("../encrypted_relay_adapter.zig");
 const kv_store = @import("../metadata/store.zig");
 const meta_permission = @import("../metadata/permission.zig");
 const replication = @import("../metadata/replication.zig");
@@ -88,10 +86,6 @@ pub const ChordNode = struct {
     proxy_remote_path: []const u8 = "/chord",
     proxy_route_host: []const u8 = "",
     proxy_route_port: u16 = 0,
-    // 原生 TCP Relay 客户端（替代 index.js）
-    relay_client: ?*relay.RelayClient = null,
-    // 加密中继适配器
-    encrypted_relay: ?*encrypted_relay_mod.EncryptedRelayAdapter = null,
     // 中继服务审批状态
     relay_service_approved: bool = false,
     /// 中继服务请求次数（上限 3 次）
@@ -144,8 +138,6 @@ pub const ChordNode = struct {
         proxy_route_port: u16,
         data_dir: []const u8,
         own_pk_hex: []const u8,
-        relay_client: ?*relay.RelayClient,
-        encrypted_relay: ?*encrypted_relay_mod.EncryptedRelayAdapter,
         transport_mode: TransportMode,
         tcp_port: u16,
         external_tcp_port: u16,
@@ -155,7 +147,9 @@ pub const ChordNode = struct {
         const actual_port = socket.localPort();
         std.debug.print("[chord] UDP 监听 {s}:{d}\n", .{ bind_host, actual_port });
 
-        const using_relay = relay_client != null;
+        // relay_client / encrypted_relay 已废弃（自定义 relay-server 已删除，
+        // 统一使用 sidecar 内置的 libp2p circuit relay）
+        const using_relay = false;
         var node = ChordNode{
             .alloc = alloc,
             .msg_arena = std.heap.ArenaAllocator.init(alloc),
@@ -175,8 +169,6 @@ pub const ChordNode = struct {
             .proxy_remote_path = proxy_remote_path,
             .proxy_route_host = proxy_route_host,
             .proxy_route_port = proxy_route_port,
-            .relay_client = relay_client,
-            .encrypted_relay = encrypted_relay,
             .store = KVStore.init(alloc, try alloc.dupe(u8, data_dir)),
             .replication_mgr = ReplicationManager.init(alloc),
             .own_pk_hex = try alloc.dupe(u8, own_pk_hex),
