@@ -7,8 +7,8 @@
 | **seed** | 192.168.2.210:20808 | (local Windows) | x86_64 | LAN 种子节点 |
 | **node59** | 192.168.2.57:20808 | root / ecoo1234 | armv7l | LAN 加入节点 |
 | **node60** | 192.168.2.58:20808 | root / ecoo1234 | armv7l | LAN 加入节点 |
-| **ext** | ssh-metaai.alwaysdata.net:20808 | metaai / 1qaz@WSXasdfasdf | x86_64 | 外网加入节点 (UDP inbound blocked, TCP direct port 8400) |
-| **外2** | 170.106.170.85:20808 | ubuntu / A?G|4Ed7a#3sHPb | x86_64 Ubuntu 24.04 | 公网主控/种子节点 + 加密中继 (20808/udp + 20809 relay + 80 监控 web_api；无 8444/8356/WSS) |
+| ~~ext~~ | ~~ssh-metaai.alwaysdata.net~~ | ~~metaai~~ | ~~x86_64~~ | ❌ **账号已失效** (alwaysdata NXDOMAIN, 2026-12) |
+| **外2** | 170.106.170.85:20808 | ubuntu / A?G\|4Ed7a#3sHPb | x86_64 Ubuntu 24.04 | 公网种子 + **libp2p circuit relay server** + 80 监控 web_api |
 
 ## 构建命令
 
@@ -19,8 +19,8 @@ zig build
 # ARM (armv7l 节点，Cortex-A5：cortex_a7 会生成不支持的指令导致 Illegal instruction)
 zig build -Dtarget=arm-linux-musleabihf -Dcpu=cortex_a5 -p /d/tmp/zig-out-arm && cp /d/tmp/zig-out-arm/bin/wasi-host zig-out/bin/wasi-host-arm-v5
 
-# x86_64 Linux (外网服务器 + relay-server)
-zig build -Dtarget=x86_64-linux-gnu -p /d/tmp/zig-out-x64 && cp /d/tmp/zig-out-x64/bin/wasi-host zig-out/bin/wasi-host-x86_64 && cp /d/tmp/zig-out-x64/bin/relay-server zig-out/bin/relay-server-x86_64
+# x86_64 Linux (外网服务器)
+zig build -Dtarget=x86_64-linux-gnu -p /d/tmp/zig-out-x64 && cp /d/tmp/zig-out-x64/bin/wasi-host zig-out/bin/wasi-host-x86_64
 ```
 
 ## 配置映射
