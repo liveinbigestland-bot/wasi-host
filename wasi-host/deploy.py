@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Chord DHT 统一部署管理脚本
+"""libp2p / Kademlia DHT 统一部署管理脚本
 
 整合了 deploy-remote.py / deploy_tcp.py / deploy-relay-fix.py 的所有功能。
 
@@ -281,21 +281,6 @@ class RemoteNode:
         )
         return "NO_LISTENER" not in out
 
-    def get_routing_state(self):
-        """从日志解析路由状态"""
-        log = self.grep_log("本机|前驱|后继|已填充|DHT 存储", 20)
-        state = {"own_id": None, "predecessor": None, "successor": None}
-        m = re.search(r"本机 ID:\s*(\S+)", log)
-        if m:
-            state["own_id"] = m.group(1)
-        m = re.search(r"前驱:\s+(\S+):(\d+)\s+\(id=(\S+)\)", log)
-        if m:
-            state["predecessor"] = {"host": m.group(1), "port": int(m.group(2)), "id": m.group(3)}
-        m = re.search(r"后继:\s+(\S+):(\d+)\s+\(id=(\S+)\)", log)
-        if m:
-            state["successor"] = {"host": m.group(1), "port": int(m.group(2)), "id": m.group(3)}
-        return state
-
     def get_p2p_state(self):
         """通过 UDP control API 查询 libp2p sidecar 状态（Kademlia）"""
         import io
@@ -323,7 +308,7 @@ except Exception as e:
 def cmd_deploy():
     """完整部署流程"""
     print("=" * 55)
-    print("  Chord DHT 集群部署")
+    print("  libp2p / Kademlia 集群部署")
     print("=" * 55)
 
     for arch, path in BINARIES.items():
@@ -565,58 +550,81 @@ def cmd_check_stale():
 
 # ── 命令: 巡检（复用 ring_inspect.py 逻辑）─────────────────────────
 def cmd_inspect(quick=False, json_mode=False):
-    """完整巡检：进程、资源、路由、异常"""
-    try:
-        from ring_inspect import (
-            check_ring_consistency,
-            inspect_local_seed,
-            inspect_node,
-            print_report,
-        )
-    except ImportError:
-        print("[ERR] ring_inspect.py 未找到，请确认在同一目录")
-        sys.exit(1)
-
+    """完整巡检：进程、资源、Kademlia 路由、异常"""
     results = []
-    results.append(inspect_local_seed())
 
-    # 标准化机器字典（ring_inspect.inspect_node 需要 `log` 键）
-    def _normalize(m):
-        d = dict(m)
-        d["log"] = m["remote_log"]
-        return d
+    def _inspect(m):
+        r = {
+            "name": m["name"], "host": m["host"],
+            "reachable": False, "proc_count": 0, "port": False,
+            "p2p_ok": False, "peer_id": "?", "kad_peers": 0, "store": 0,
+            "sidecar_pid": "?", "error": None,
+        }
+        try:
+            with RemoteNode(m) as n:
+                r["reachable"] = True
+                r["proc_count"] = len(n.pgrep("wasi-host"))
+                r["port"] = n.check_port(20808)
+                _, out, _ = n.exec("ps -C wasi-host-p2pd -o pid= 2>/dev/null || echo NO_SIDECAR", timeout=5)
+                r["sidecar_pid"] = out.strip() or "NO_SIDECAR"
+                st = n.get_p2p_state()
+                if st.get("ok"):
+                    r["p2p_ok"] = True
+                    r["peer_id"] = st.get("peer_id", "?")[:30] + "..."
+                    r["kad_peers"] = st.get("routing_peers", 0)
+                    r["store"] = st.get("store_count", 0)
+                else:
+                    r["error"] = st.get("error", "p2p api fail")[:40]
+        except Exception as e:
+            r["error"] = str(e)[:60]
+        return r
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        futures = {
-            pool.submit(inspect_node, _normalize(m), quick=quick): m["name"]
-            for m in MACHINES
-        }
+        futures = {pool.submit(_inspect, m): m["name"] for m in MACHINES}
         for future in as_completed(futures):
-            name = futures[future]
-            try:
-                results.append(future.result())
-            except Exception as e:
-                results.append({
-                    "name": name, "host": "?",
-                    "reachable": False, "status": "error",
-                    "error_samples": [str(e)],
-                })
+            results.append(future.result())
 
-    results.sort(key=lambda r: NAME_ORDER.get(r.get("name", ""), 999))
-    consistency = check_ring_consistency(results)
-    print_report(results, consistency, json_mode=json_mode)
+    results.sort(key=lambda r: NAME_ORDER.get(r["name"], ""))
 
-    has_error = any(
-        r["status"] in ("unreachable", "error") or r.get("error_count", 0) > 0
-        for r in results
-    )
-    sys.exit(1 if has_error else 0)
+    if json_mode:
+        print(json.dumps(results, indent=2, ensure_ascii=False))
+        return
+
+    print("=" * 65)
+    print("  libp2p / Kademlia 集群巡检")
+    print("=" * 65)
+    online = sum(1 for r in results if r["p2p_ok"])
+    print(f"  在线: {online}/{len(results)}  存活: {sum(1 for r in results if r['reachable'])}/{len(results)}")
+    print()
+
+    for r in results:
+        reach = "✅" if r["reachable"] else "❌"
+        port = "🎯" if r["port"] else "—"
+        p2p = "🟢" if r["p2p_ok"] else ("🔴" if r["reachable"] else "⚫")
+        print(f"  {reach} [{r['name']:7s}] {r['host']:20s}  proc={r['proc_count']}  port={port} p2p={p2p}")
+        if r["p2p_ok"]:
+            print(f"       PeerId: {r['peer_id']}")
+            print(f"       Kademlia routing={r['kad_peers']}  store={r['store']}  sidecar={r['sidecar_pid']}")
+        elif r.get("error"):
+            print(f"       ❌ {r['error']}")
+
+    # 集群健康度
+    print()
+    if online >= 2:
+        print(f"  🎉 Kademlia 集群正常（{online} 节点在线）")
+    elif online == 1:
+        print(f"  ⚠️  单节点模式（seed 自举，无其他 peer）")
+    else:
+        print(f"  ❌ 集群无在线节点")
+
+    has_error = any(not r["p2p_ok"] for r in results)
+    sys.exit(1 if has_error and online < 2 else 0)
 
 
 # ── 主入口 ────────────────────────────────────────────────────────────
 def main():
     parser = argparse.ArgumentParser(
-        description="Chord DHT 统一部署管理",
+        description="libp2p / Kademlia DHT 统一部署管理",
         epilog=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
