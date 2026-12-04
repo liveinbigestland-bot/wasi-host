@@ -159,7 +159,19 @@ pub fn build_swarm(
     );
     let dht = build_request_response();
     let autonat = autonat::Behaviour::new(local_peer_id, Default::default());
-    let relay = relay::Behaviour::new(local_peer_id, Default::default());
+    // relay Behaviour 默认同时支持 client + server, 映射 JSON 里的限制参数
+    let relay_config = relay::Config {
+        max_reservations: config.relay.max_reservations as usize,
+        max_reservations_per_peer: relay::Config::default().max_reservations_per_peer,
+        reservation_duration: relay::Config::default().reservation_duration,
+        reservation_rate_limiters: Vec::new(),
+        max_circuits: config.relay.max_reservations as usize, // 默认上限
+        max_circuits_per_peer: config.relay.max_circuits_per_peer as usize,
+        max_circuit_duration: std::time::Duration::from_secs(config.relay.max_circuit_duration_s),
+        max_circuit_bytes: config.relay.max_circuit_bytes,
+        circuit_src_rate_limiters: Vec::new(),
+    };
+    let relay = relay::Behaviour::new(local_peer_id, relay_config);
     let dcutr = dcutr::Behaviour::new(local_peer_id);
 
     let behaviour = NodeBehaviour {
@@ -190,6 +202,12 @@ pub fn build_swarm(
         let _ = swarm.behaviour_mut().kademlia.bootstrap();
     }
 
+    // 连接已知 relay servers (作为 relay client)
+    for relay_addr in &config.relay_addresses {
+        tracing::info!(peer=%relay_addr.peer_id, "dialing relay server");
+        let _ = swarm.dial(relay_addr.full_address.clone());
+    }
+
     Ok(swarm)
 }
 
@@ -208,7 +226,8 @@ impl Node {
         let public_key_hex = identity.public_key_hex.clone();
         let management_id = identity.management_id.clone();
         let external_addrs: Vec<String> = config.external_addrs.iter().map(|a| a.to_string()).collect();
-        let relay_enabled = config.relay.server;
+        // relay_enabled = 作为 server 开启 OR 作为 client 连接了 relay
+        let relay_enabled = config.relay.server || !config.relay_addresses.is_empty();
         let data_dir = config.data_dir.clone();
         let max_record_bytes = config.max_record_bytes;
 
