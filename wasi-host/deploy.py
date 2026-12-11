@@ -140,8 +140,9 @@ class RemoteNode:
         err = stderr.read().decode("utf-8", errors="replace").strip()
         return exit_code, out, err
 
-    def pgrep(self, pattern="wasi-host"):
-        _, out, _ = self.exec(f"pgrep -f {pattern} || echo NOT_RUNNING", timeout=5)
+    def pgrep(self, name="wasi-host"):
+        """精确匹配进程名（使用 comm 精确匹配，避免 -f 子串误匹配 deploy.py 自身的 bash 命令）"""
+        _, out, _ = self.exec(f"pgrep -x {name} || echo NOT_RUNNING", timeout=5)
         if "NOT_RUNNING" in out:
             return None
         return [p.strip() for p in out.split("\n") if p.strip()]
@@ -149,12 +150,26 @@ class RemoteNode:
     # ── 操作 ──────────────────────────────────────────────
 
     def kill_all(self):
-        """停止所有相关进程"""
-        self.exec("pkill -f wasi-host 2>/dev/null || true", timeout=5)
+        """彻底停止 wasi-host + sidecar + relay-server，等待端口释放"""
+        hosts = ["wasi-host-p2pd", "wasi-host"]
+        for t in hosts:
+            self.exec(f"pkill -9 -x {t} 2>/dev/null || true", timeout=5)
+        # relay-server 名不固定（可能有 -x relay-server 也可能有其他变体）
+        self.exec("pkill -f relay-server 2>/dev/null || true", timeout=5)
+        # 旧 web 服务残留（已废弃但保留清理）
         self.exec("pkill -f 'index.js' 2>/dev/null || true", timeout=5)
         self.exec("pkill -f 'ws-bridge' 2>/dev/null || true", timeout=5)
-        self.exec("pkill -f relay-server 2>/dev/null || true", timeout=5)
-        self.exec("fuser -k 8356/tcp 2>/dev/null || true", timeout=5)
+
+        # 轮询等待进程完全退出（最多 5s）
+        for _ in range(10):
+            time.sleep(0.5)
+            alive = sum(1 for t in hosts if self.pgrep(t))
+            if alive == 0:
+                break
+
+        # 兜底：强杀占用关键端口的残留
+        for port in [20808, 20810, 8356, 20809]:
+            self.exec(f"fuser -k {port}/tcp 2>/dev/null || true", timeout=5)
         time.sleep(1)
 
     def upload_binary(self):
@@ -201,7 +216,7 @@ class RemoteNode:
         )
 
     def start(self):
-        """启动 wasi-host（先 kill 旧进程）"""
+        """启动 wasi-host（先彻底清理旧进程 + 确认端口释放）"""
         self.kill_all()
 
         # Create log directory if it doesn't exist
@@ -211,7 +226,7 @@ class RemoteNode:
 
         cmd = f"nohup {self.m['remote_bin']} {self.m['remote_config']} > {self.m['remote_log']} 2>&1 &"
         self.exec(cmd, timeout=5)
-        time.sleep(2)
+        time.sleep(5)  # 给 sidecar 足够时间启动 + 与主进程建立 IPC
         pids = self.pgrep()
         return pids[0] if pids else None
 
@@ -243,25 +258,24 @@ class RemoteNode:
 
     def start_relay(self):
         """启动 relay-server（后台运行）"""
-        self.exec("pkill -f relay-server 2>/dev/null || true", timeout=5)
-        time.sleep(1)
+        self.exec("pkill -9 -f relay-server 2>/dev/null || true", timeout=5)
+        time.sleep(2)
 
         cmd = "nohup ~/relay-server --config ~/config-relay-server.json > ~/relay-server.log 2>&1 &"
         self.exec(cmd, timeout=5)
         time.sleep(2)
-        _, out, _ = self.exec("pgrep -f relay-server || echo NOT_RUNNING", timeout=5)
+        _, out, _ = self.exec("pgrep -x relay-server || echo NOT_RUNNING", timeout=5)
         if "NOT_RUNNING" in out:
             return None
         return out.strip()
 
     def stop_relay(self):
         """停止 relay-server"""
-        self.exec("pkill -f relay-server 2>/dev/null || true", timeout=5)
+        self.exec("pkill -9 -f relay-server 2>/dev/null || true", timeout=5)
         time.sleep(1)
 
     def stop(self):
-        self.exec("pkill -f wasi-host 2>/dev/null || true", timeout=5)
-        time.sleep(1)
+        self.kill_all()
 
     def grep_log(self, pattern, tail=20):
         """从远程日志中 grep"""
@@ -435,7 +449,7 @@ def cmd_status(verbose=False):
 
                 # relay-server 状态（仅 外2）
                 if m["name"] == "外2":
-                    _, relay_out, _ = n.exec("pgrep -f relay-server || echo NOT_RUNNING", timeout=5)
+                    _, relay_out, _ = n.exec("pgrep -x relay-server || echo NOT_RUNNING", timeout=5)
                     if "NOT_RUNNING" not in relay_out:
                         relay_ok = n.check_port(20809)
                         relay_mark = "[OK]" if relay_ok else "[ERR]"

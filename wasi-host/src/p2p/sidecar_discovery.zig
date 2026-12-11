@@ -157,9 +157,8 @@ const Process = struct {
     fn spawn(self: *Process, env: *const std.process.EnvMap, cwd: ?[]const u8) !void {
         self.child.stdin_behavior = .Ignore;
         self.child.stdout_behavior = .Ignore;
-        // Linux: 让 stderr 重定向到 /dev/null（spawnLinuxWithPdeathsig 已处理），
-        // Windows: 用 Pipe 由 stderr thread 读取（避免阻塞 sidecar 同时保留调试信息）
-        self.child.stderr_behavior = if (builtin.os.tag == .linux) .Ignore else .Pipe;
+        // 全平台捕获 stderr — 用于诊断 sidecar crash 原因（即使 sidecar 正常时也只有很少的 INFO 级别日志）
+        self.child.stderr_behavior = .Pipe;
         self.child.env_map = env;
         // sidecar 需要在 config 文件同目录（key_file 是相对路径）
         self.child.cwd = cwd orelse std.fs.path.dirname(self.argv[0]);
@@ -261,23 +260,43 @@ fn spawnLinuxWithPdeathsig(child: *std.process.Child) !void {
     errdefer posix.close(dev_null);
     const parent_pid = std.os.linux.getpid();
 
+    // 如果要求 capture stderr，创建 pipe
+    var stderr_pipe: ?[2]posix.fd_t = null;
+    if (child.stderr_behavior == .Pipe) {
+        stderr_pipe = posix.pipe() catch |e| {
+            std.log.err("posix.pipe() failed: {!}", .{e});
+            return error.SpawnFailed;
+        };
+    } else {
+        std.log.warn("stderr_behavior is not .Pipe, got {}", .{child.stderr_behavior});
+    }
+
     const pid = try posix.fork();
     if (pid == 0) {
         _ = posix.prctl(.SET_PDEATHSIG, .{posix.SIG.KILL}) catch posix.exit(126);
         if (std.os.linux.getppid() != parent_pid) posix.exit(126);
         posix.dup2(dev_null, posix.STDIN_FILENO) catch posix.exit(126);
         posix.dup2(dev_null, posix.STDOUT_FILENO) catch posix.exit(126);
-        posix.dup2(dev_null, posix.STDERR_FILENO) catch posix.exit(126);
+        if (stderr_pipe) |pipe| {
+            posix.close(pipe[0]); // 关闭读端（子进程不需要）
+            posix.dup2(pipe[1], posix.STDERR_FILENO) catch posix.exit(126);
+            posix.close(pipe[1]);
+        } else {
+            posix.dup2(dev_null, posix.STDERR_FILENO) catch posix.exit(126);
+        }
         posix.execvpeZ(argv_buf[0].?, argv_buf.ptr, envp.ptr) catch posix.exit(127);
     }
 
     posix.close(dev_null);
+    if (stderr_pipe) |pipe| {
+        posix.close(pipe[1]); // 关闭写端（父进程只需要读端）
+        child.stderr = .{ .handle = pipe[0] };
+    }
     child.id = pid;
     child.term = null;
     child.err_pipe = null;
     child.stdin = null;
     child.stdout = null;
-    child.stderr = null;
 }
 
 const windows_job = struct {
@@ -456,11 +475,14 @@ const Core = struct {
     fn startIoThreads(self: *Core) !void {
         if (self.process.?.child.stderr) |stderr| {
             self.stderr_thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, stderrMain, .{ self, stderr });
+            std.log.info("stderr reader thread spawned", .{});
             errdefer {
                 self.process.?.terminate();
                 self.stderr_thread.?.join();
                 self.stderr_thread = null;
             }
+        } else {
+            std.log.warn("no stderr pipe available for sidecar", .{});
         }
         self.reader_thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, readerMain, .{ self, self.stream.?, self.epoch });
     }
@@ -848,18 +870,30 @@ fn readerMain(core: *Core, stream: std.net.Stream, epoch: u64) void {
     var buffer: [16 * 1024]u8 = undefined;
     while (!core.isStopping()) {
         var fds = [_]posix.pollfd{.{ .fd = stream.handle, .events = posix.POLL.IN, .revents = 0 }};
-        const count = posix.poll(&fds, 100) catch break;
+        const count = posix.poll(&fds, 100) catch |err| {
+            std.log.warn("reader: poll error {!}", .{err});
+            break;
+        };
         if (count == 0) continue;
-        if ((fds[0].revents & (posix.POLL.ERR | posix.POLL.NVAL)) != 0) break;
+        if ((fds[0].revents & (posix.POLL.ERR | posix.POLL.NVAL)) != 0) {
+            std.log.warn("reader: poll revent ERR/NVAL revents={x}", .{fds[0].revents});
+            break;
+        }
         if ((fds[0].revents & posix.POLL.IN) == 0) {
-            if ((fds[0].revents & posix.POLL.HUP) != 0) break;
+            if ((fds[0].revents & posix.POLL.HUP) != 0) {
+                std.log.warn("reader: poll HUP revents={x}", .{fds[0].revents});
+                break;
+            }
             continue;
         }
-        const read_count = readSome(stream, &buffer) catch |err| switch (err) {
-            error.WouldBlock => continue,
-            else => break,
+        const read_count = readSome(stream, &buffer) catch |err| {
+            std.log.warn("reader: readSome error {!}", .{err});
+            break;
         };
-        if (read_count == 0) break;
+        if (read_count == 0) {
+            std.log.warn("reader: EOF (sidecar closed IPC)", .{});
+            break;
+        }
         core.last_recv_ms = std.time.milliTimestamp();
         decoder.push(buffer[0..read_count]) catch break;
         while (true) {
@@ -943,7 +977,10 @@ fn monitorMain(core: *Core) void {
         }
 
         var should_restart = core.disconnected;
-        if (!should_restart and core.process != null and core.process.?.pollExit()) should_restart = true;
+        if (!should_restart and core.process != null and core.process.?.pollExit()) {
+            std.log.warn("sidecar pollExit detected, restarting", .{});
+            should_restart = true;
+        }
         const now = std.time.milliTimestamp();
         if (!should_restart and core.ready and now >= next_heartbeat) {
             const ping_result = call(core, "ping", "{}", @min(core.request_timeout_ms, 3000), true) catch null;
@@ -953,10 +990,12 @@ fn monitorMain(core: *Core) void {
                 defer arena.deinit();
                 const parsed = std.json.parseFromSlice(OkResult, arena.allocator(), payload, .{}) catch null;
                 if (parsed == null or !parsed.?.value.ok) {
+                    std.log.warn("sidecar heartbeat ping response invalid, restarting", .{});
                     core.markDisconnected(core.epoch);
                     should_restart = true;
                 }
             } else {
+                std.log.warn("sidecar heartbeat ping timeout, restarting", .{});
                 core.markDisconnected(core.epoch);
                 should_restart = true;
             }
@@ -966,6 +1005,8 @@ fn monitorMain(core: *Core) void {
             std.time.sleep(50 * std.time.ns_per_ms);
             continue;
         }
+
+        std.log.warn("sidecar restarting (disconnected={}, ready={})", .{ core.disconnected, core.ready });
 
         if (now - session_started >= 60 * std.time.ms_per_s) core.restart_delay_ms = 250;
         core.cleanupSession(null);
@@ -1055,6 +1096,7 @@ fn call(core: *Core, method: []const u8, params_json: []const u8, timeout_ms: u6
             return error.OutOfMemory;
         };
         writeFrameDeadline(stream, request.items, core.max_frame_bytes, deadline) catch |err| {
+            std.log.warn("call({s}): writeFrame failed {!}", .{ method, err });
             core.writer_mutex.unlock();
             _ = core.pending.remove(request_key);
             key = null;
