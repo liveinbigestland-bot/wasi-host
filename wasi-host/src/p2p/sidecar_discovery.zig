@@ -266,7 +266,7 @@ fn spawnLinuxWithPdeathsig(child: *std.process.Child) !void {
             return error.SpawnFailed;
         };
     } else {
-        std.log.warn("stderr_behavior is not .Pipe, got {}", .{child.stderr_behavior});
+        std.debug.print("[PROCESS] stderr_behavior is not .Pipe, got {}\n", .{child.stderr_behavior});
     }
 
     const pid = try posix.fork();
@@ -480,7 +480,7 @@ const Core = struct {
                 self.stderr_thread = null;
             }
         } else {
-            std.log.warn("no stderr pipe available for sidecar", .{});
+            std.debug.print("[MONITOR] no stderr pipe available for sidecar\n", .{});
         }
         self.reader_thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 }, readerMain, .{ self, self.stream.?, self.epoch });
     }
@@ -497,7 +497,18 @@ const Core = struct {
 
     fn markDisconnected(self: *Core, epoch: u64) void {
         self.mutex.lock();
+        const now = std.time.milliTimestamp();
+        const since_last_recv = now - self.last_recv_ms;
+        std.debug.print("[DISCONNECT] markDisconnected(epoch={d}, core.epoch={d}, ready={}, disconnected_before={}, since_last_recv={d}ms)\n", .{ epoch, self.epoch, self.ready, self.disconnected, since_last_recv });
         if (self.epoch == epoch) {
+            // Fresh start grace period: 15s 内的 IPC 抖动不触发 disconnect
+            const grace = 15 * std.time.ms_per_s;
+            if (since_last_recv < grace) {
+                std.debug.print("[DISCONNECT] grace period ({d}ms < {d}ms), DEFER disconnected\n", .{ since_last_recv, grace });
+                self.condition.broadcast();
+                self.mutex.unlock();
+                return;
+            }
             self.disconnected = true;
             self.ready = false;
             self.failAllPendingLocked();
@@ -572,11 +583,11 @@ const Core = struct {
         // 用 config 文件所在目录作为 sidecar cwd（key_file、data_dir 都是相对路径）
         const cfg_dir = std.fs.path.dirname(self.config_path);
         try process.spawn(&env, cfg_dir);
-        std.log.warn("startSession: sidecar spawned", .{});
+        std.debug.print("[START] sidecar spawned\n", .{});
 
         const deadline = std.time.milliTimestamp() + @as(i64, @intCast(self.request_timeout_ms));
         const connection = self.acceptWithDeadline(deadline) catch |err| {
-            std.log.warn("startSession: acceptWithDeadline failed {!}", .{err});
+            std.debug.print("[START] acceptWithDeadline failed {!}\n", .{err});
             return err;
         };
         server.deinit();
@@ -584,9 +595,9 @@ const Core = struct {
         const stream = connection.stream;
         self.stream = stream;
         try setNonblocking(stream.handle);
-        std.log.warn("startSession: accept OK, doing handshake...", .{});
+        std.debug.print("[START] accept OK, doing handshake...\n", .{});
         try self.handshake(stream, epoch, &token, deadline);
-        std.log.warn("startSession: handshake OK! marking ready", .{});
+        std.debug.print("[START] handshake OK! marking ready\n", .{});
 
         self.mutex.lock();
         self.ready = true;
@@ -670,12 +681,20 @@ const Core = struct {
         if (stream) |s| s.close();
 
         if (self.process) |process| {
+            // 无论是否有 graceful_deadline，都必须等旧 sidecar 完全退出
+            // 否则旧进程还占着 20808 等端口，新 sidecar bind 会 EADDRINUSE
             if (graceful_deadline) |deadline| {
                 while (!process.pollExit() and std.time.milliTimestamp() < deadline) {
                     std.time.sleep(25 * std.time.ns_per_ms);
                 }
             }
             if (!process.pollExit()) process.terminate();
+            // terminate 后再等最多 2s 让 sidecar 完全退出并释放资源
+            const force_deadline = std.time.milliTimestamp() + 2000;
+            while (!process.pollExit() and std.time.milliTimestamp() < force_deadline) {
+                std.time.sleep(25 * std.time.ns_per_ms);
+            }
+            std.debug.print("[CLEANUP] old sidecar exited={} graceful={}\n", .{ process.pollExit(), graceful_deadline != null });
             if (self.stderr_thread) |thread| {
                 thread.join();
                 self.stderr_thread = null;
@@ -874,36 +893,45 @@ fn readerMain(core: *Core, stream: std.net.Stream, epoch: u64) void {
     while (!core.isStopping()) {
         var fds = [_]posix.pollfd{.{ .fd = stream.handle, .events = posix.POLL.IN, .revents = 0 }};
         const count = posix.poll(&fds, 100) catch |err| {
-            std.log.warn("reader: poll error {!}", .{err});
+            std.debug.print("[READER] poll error {!}\n", .{err});
             break;
         };
         if (count == 0) continue;
         if ((fds[0].revents & (posix.POLL.ERR | posix.POLL.NVAL)) != 0) {
-            std.log.warn("reader: poll revent ERR/NVAL revents={x}", .{fds[0].revents});
+            std.debug.print("[READER] poll revent ERR/NVAL revents={x}\n", .{fds[0].revents});
             break;
         }
         if ((fds[0].revents & posix.POLL.IN) == 0) {
             if ((fds[0].revents & posix.POLL.HUP) != 0) {
-                std.log.warn("reader: poll HUP revents={x}", .{fds[0].revents});
+                std.debug.print("[READER] poll HUP revents={x}\n", .{fds[0].revents});
                 break;
             }
             continue;
         }
         const read_count = readSome(stream, &buffer) catch |err| {
-            std.log.warn("reader: readSome error {!}", .{err});
+            std.debug.print("[READER] readSome error {!}\n", .{err});
             break;
         };
         if (read_count == 0) {
-            std.log.warn("reader: EOF (sidecar closed IPC)", .{});
+            std.debug.print("[READER] EOF (sidecar closed IPC)\n", .{});
             break;
         }
         core.last_recv_ms = std.time.milliTimestamp();
-        decoder.push(buffer[0..read_count]) catch break;
+        decoder.push(buffer[0..read_count]) catch |err| {
+            std.debug.print("[READER] decoder.push error {!} (read_count={d})\n", .{ err, read_count });
+            break;
+        };
         while (true) {
-            const maybe_frame = decoder.next(core.allocator) catch return core.markDisconnected(epoch);
+            const maybe_frame = decoder.next(core.allocator) catch |err| {
+                std.debug.print("[READER] decoder.next error {!}\n", .{err});
+                return core.markDisconnected(epoch);
+            };
             const frame = maybe_frame orelse break;
             defer core.allocator.free(frame);
-            routeFrame(core, epoch, frame) catch return core.markDisconnected(epoch);
+            routeFrame(core, epoch, frame) catch |err| {
+                std.debug.print("[READER] routeFrame error {!} frame={s}\n", .{ err, frame[0..@min(frame.len, 200)] });
+                return core.markDisconnected(epoch);
+            };
         }
     }
     core.markDisconnected(epoch);
@@ -944,7 +972,7 @@ fn emitStderrLine(core: *Core, raw_line: []const u8) void {
         core.stderr_window_ms = now;
         core.stderr_lines = 0;
         if (core.stderr_suppressed > 0) {
-            std.log.warn("sidecar stderr: suppressed {d} lines", .{core.stderr_suppressed});
+            std.debug.print("[STDERR] suppressed {d} lines\n", .{core.stderr_suppressed});
             core.stderr_suppressed = 0;
         }
     }
@@ -959,9 +987,9 @@ fn emitStderrLine(core: *Core, raw_line: []const u8) void {
 
     const line = std.mem.trimRight(u8, raw_line, "\r");
     if (std.mem.indexOf(u8, line, &token)) |index| {
-        std.log.warn("sidecar stderr: {s}[redacted]{s}", .{ line[0..index], line[index + token.len ..] });
+        std.debug.print("[STDERR] {s}[redacted]{s}\n", .{ line[0..index], line[index + token.len ..] });
     } else {
-        std.log.warn("sidecar stderr: {s}", .{line});
+        std.debug.print("[STDERR] {s}\n", .{line});
     }
 }
 
@@ -986,11 +1014,22 @@ fn monitorMain(core: *Core) void {
         core.mutex.unlock();
 
         var should_restart = core.disconnected;
+        var poll_exit = false;
         if (!should_restart and core.process != null and core.process.?.pollExit()) {
-            std.log.warn("sidecar pollExit detected, restarting", .{});
+            std.debug.print("[MONITOR] sidecar pollExit detected, restarting\n", .{});
+            poll_exit = true;
             should_restart = true;
         }
         const now = std.time.milliTimestamp();
+        // Fresh start grace period: 15s 内不要因为 IPC 抖动重启
+        // sidecar 刚起来可能需要几秒稳定，如果 reader 收到意外 frame
+        // 短暂 markDisconnected，也等 15s 让它自然恢复
+        // 但 pollExit（进程真死了）必须立刻重启！
+        if (should_restart and !poll_exit and now - last_recv < 15 * std.time.ms_per_s) {
+            std.debug.print("[MONITOR] grace period (fresh start), ignore disconnected for now\n", .{});
+            std.time.sleep(250 * std.time.ns_per_ms);
+            continue;
+        }
         if (!should_restart and ready and now >= last_recv + 30 * std.time.ms_per_s) {
             // 超过 30s 没收到任何消息 → 发 heartbeat ping
             const ping_timeout: u64 = if (consecutive_crashes == 0) 10000 else core.request_timeout_ms;
@@ -1002,7 +1041,7 @@ fn monitorMain(core: *Core) void {
                 defer arena.deinit();
                 const parsed = std.json.parseFromSlice(OkResult, arena.allocator(), payload, .{}) catch null;
                 if (parsed == null or !parsed.?.value.ok) {
-                    std.log.warn("sidecar heartbeat ping response invalid, restarting", .{});
+                    std.debug.print("[MONITOR] sidecar heartbeat ping response invalid, restarting\n", .{});
                     core.markDisconnected(core.epoch);
                     should_restart = true;
                 } else {
@@ -1013,7 +1052,7 @@ fn monitorMain(core: *Core) void {
                 }
             } else {
                 consecutive_crashes += 1;
-                std.log.warn("sidecar heartbeat ping timeout ({d}ms), restarting (crash_streak={d})", .{ ping_timeout, consecutive_crashes });
+                std.debug.print("[MONITOR] sidecar heartbeat ping timeout ({d}ms), restarting (crash_streak={d})\n", .{ ping_timeout, consecutive_crashes });
                 core.markDisconnected(core.epoch);
                 should_restart = true;
             }
@@ -1023,13 +1062,13 @@ fn monitorMain(core: *Core) void {
             continue;
         }
 
-        std.log.warn("sidecar restarting (disconnected={}, ready={}, crash_streak={})", .{ core.disconnected, ready, consecutive_crashes });
+        std.debug.print("[MONITOR] sidecar restarting (disconnected={}, ready={}, crash_streak={}, restart_delay={d}ms)\n", .{ core.disconnected, ready, consecutive_crashes, core.restart_delay_ms });
 
         // 连续 crash 退避: 1s → 2s → 4s → ... → 最多 15s
         const shift_amount: u6 = @min(consecutive_crashes, 4);
         const backoff: u64 = @min(@as(u64, 1) << shift_amount, @as(u64, 15));
         if (consecutive_crashes >= 3) {
-            std.log.warn("sidecar restart backoff: {d}s (crash_streak={d})", .{ backoff, consecutive_crashes });
+            std.debug.print("[MONITOR] sidecar restart backoff: {d}s (crash_streak={d})\n", .{ backoff, consecutive_crashes });
         }
 
         core.cleanupSession(null);
@@ -1121,7 +1160,7 @@ fn call(core: *Core, method: []const u8, params_json: []const u8, timeout_ms: u6
             return error.OutOfMemory;
         };
         writeFrameDeadline(stream, request.items, core.max_frame_bytes, deadline) catch |err| {
-            std.log.warn("call({s}): writeFrame failed {!}", .{ method, err });
+            std.debug.print("[CALL] writeFrame({s}) failed {!}\n", .{ method, err });
             core.writer_mutex.unlock();
             _ = core.pending.remove(request_key);
             key = null;

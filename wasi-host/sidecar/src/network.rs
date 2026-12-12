@@ -7,11 +7,12 @@ use std::error::Error;
 use std::sync::Arc;
 
 use futures::StreamExt;
+use libp2p::core::transport::OrTransport;
 use libp2p::core::Transport;
 use libp2p::{
     PeerId, Swarm,
     autonat, dcutr, identify, kad, noise, ping,
-    request_response, relay, tcp, yamux,
+    request_response, relay, tcp, websocket, yamux,
     multiaddr::Multiaddr,
     identity::Keypair,
     swarm::{NetworkBehaviour, SwarmEvent},
@@ -139,10 +140,46 @@ pub fn build_swarm(
     local_peer_id: PeerId,
     config: &Config,
 ) -> Result<Swarm<NodeBehaviour>, Box<dyn Error + Send + Sync>> {
-    // Transport: tcp + noise + yamux
+    // WebSocket transport (plain WS over TCP, no TLS)
+    let ws_transport = websocket::Config::new(tcp::tokio::Transport::new(tcp::Config::default()));
+
+    // Raw TCP transport for direct connections
     let tcp_transport = tcp::tokio::Transport::new(tcp::Config::default());
 
-    let transport = tcp_transport
+    // Combine WS and TCP — libp2p auto-selects based on multiaddr.
+    // OrTransport::new(priority, fallback): addresses ending in `/ws` or `/wss` hit WS, plain `/tcp` hit TCP.
+    let mut ws_transport = ws_transport;
+    // Detect whether any listen_addr requests WSS and auto-provision a self-signed TLS cert.
+    let needs_wss = config.listen_addrs.iter().any(|a| {
+        a.iter().any(|p| matches!(p, libp2p::multiaddr::Protocol::Wss(_)))
+            || a.iter().any(|p| matches!(p, libp2p::multiaddr::Protocol::Tls))
+    });
+    if needs_wss {
+        match provision_tls_cert(config) {
+            Ok((key_der, cert_der)) => {
+                let tls_cfg = websocket::tls::Config::new(
+                    websocket::tls::PrivateKey::new(key_der),
+                    [websocket::tls::Certificate::new(cert_der)],
+                );
+                match tls_cfg {
+                    Ok(tls) => {
+                        ws_transport.set_tls_config(tls);
+                        tracing::info!("WSS: self-signed TLS configured");
+                    }
+                    Err(e) => {
+                        tracing::warn!("WSS: TLS config failed: {e} — /wss listen addrs will error");
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!("WSS: cert provision failed: {e} — falling back to plain WS only");
+            }
+        }
+    }
+
+    let combined = OrTransport::new(ws_transport, tcp_transport);
+
+    let transport = combined
         .upgrade(libp2p::core::upgrade::Version::V1Lazy)
         .authenticate(noise::Config::new(keypair)?)
         .multiplex(yamux::Config::default())
@@ -773,4 +810,113 @@ fn dht_request_from_kind(kind: &PendingKind) -> DhtRequest {
             DhtRequest::Put { record: record.clone(), replicated: true }
         }
     }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// WSS — self-signed TLS cert provisioning (rcgen 0.13)
+// ═══════════════════════════════════════════════════════════════
+
+/// Generate (or load cached) a self-signed TLS certificate for WSS.
+///
+/// Files are stored in `<data_dir>/wss_cert.der` + `<data_dir>/wss_key.der`.
+/// SANs are collected from listen_addrs, external_addrs, loopback + OS-discovered local IPs.
+/// We intentionally cover external_addrs (user-declared public IPs/DNS) so that HTTPS
+/// clients (browsers) can connect without SAN-mismatch errors.
+fn provision_tls_cert(config: &Config) -> Result<(Vec<u8>, Vec<u8>), Box<dyn Error + Send + Sync>> {
+    use std::fs;
+
+    let data_dir = &config.data_dir;
+    if !data_dir.as_os_str().is_empty() {
+        fs::create_dir_all(data_dir)?;
+    }
+    let cert_path = data_dir.join("wss_cert.der");
+    let key_path = data_dir.join("wss_key.der");
+
+    // Return cached if both files exist on disk.
+    if cert_path.exists() && key_path.exists() {
+        tracing::info!("WSS: loading cached cert from {}", cert_path.display());
+        let cert = fs::read(&cert_path)?;
+        let key = fs::read(&key_path)?;
+        return Ok((key, cert));
+    }
+
+    // Collect SAN strings (rcgen auto-detects DNS vs IP from the string content).
+    let mut san_strings: Vec<String> = Vec::new();
+    san_strings.push("localhost".into());
+    san_strings.push("127.0.0.1".into());
+    san_strings.push("::1".into());
+
+    let mut extract_from_addr = |addr: &libp2p::multiaddr::Multiaddr| {
+        for proto in addr.iter() {
+            match proto {
+                libp2p::multiaddr::Protocol::Ip4(ip) if !ip.is_unspecified() => {
+                    san_strings.push(ip.to_string());
+                }
+                libp2p::multiaddr::Protocol::Ip6(ip) if !ip.is_unspecified() => {
+                    san_strings.push(ip.to_string());
+                }
+                libp2p::multiaddr::Protocol::Dns(h)
+                | libp2p::multiaddr::Protocol::Dns4(h)
+                | libp2p::multiaddr::Protocol::Dns6(h)
+                | libp2p::multiaddr::Protocol::Dnsaddr(h) => {
+                    san_strings.push(h.to_string());
+                }
+                _ => {}
+            }
+        }
+    };
+
+    // Primary source: listen_addrs (what we bind on).
+    for addr in &config.listen_addrs {
+        extract_from_addr(addr);
+    }
+
+    // CRITICAL for WSS: user-declared public addresses. Without these SANs,
+    // browsers connecting via the public IP will hit ERR_CERT_COMMON_NAME_INVALID.
+    for addr in &config.external_addrs {
+        extract_from_addr(addr);
+    }
+
+    // Best-effort: discover the local non-loopback IPv4 from routing table.
+    match local_ipv4_candidates() {
+        Ok(ips) => {
+            for ip in ips {
+                san_strings.push(ip.to_string());
+            }
+        }
+        Err(e) => tracing::debug!("WSS: local IP discovery: {e}"),
+    }
+
+    // Dedup.
+    san_strings.sort();
+    san_strings.dedup();
+
+    tracing::info!("WSS: generating self-signed cert with {} SANs", san_strings.len());
+
+    let certified = rcgen::generate_simple_self_signed(san_strings)?;
+    let cert_der = certified.cert.der().to_vec();
+    let key_der = certified.key_pair.serialize_der();
+
+    // Persist.
+    if !data_dir.as_os_str().is_empty() {
+        fs::write(&cert_path, &cert_der)?;
+        fs::write(&key_path, &key_der)?;
+        tracing::info!("WSS: cert cached → {}", cert_path.display());
+    }
+
+    Ok((key_der, cert_der))
+}
+
+/// Discover a non-loopback IPv4 address configured on this host (best-effort).
+fn local_ipv4_candidates() -> Result<Vec<std::net::Ipv4Addr>, String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+    let _ = sock.connect("8.8.8.8:80");
+    let local = sock.local_addr().map_err(|e| e.to_string())?;
+    if let std::net::SocketAddr::V4(v4) = local {
+        let ip = *v4.ip();
+        if !ip.is_loopback() && !ip.is_unspecified() {
+            return Ok(vec![ip]);
+        }
+    }
+    Ok(Vec::new())
 }
