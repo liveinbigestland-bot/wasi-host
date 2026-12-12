@@ -157,10 +157,8 @@ const Process = struct {
     fn spawn(self: *Process, env: *const std.process.EnvMap, cwd: ?[]const u8) !void {
         self.child.stdin_behavior = .Ignore;
         self.child.stdout_behavior = .Ignore;
-        // 全平台捕获 stderr — 用于诊断 sidecar crash 原因（即使 sidecar 正常时也只有很少的 INFO 级别日志）
         self.child.stderr_behavior = .Pipe;
         self.child.env_map = env;
-        // sidecar 需要在 config 文件同目录（key_file 是相对路径）
         self.child.cwd = cwd orelse std.fs.path.dirname(self.argv[0]);
 
         if (builtin.os.tag == .linux) {
@@ -567,7 +565,6 @@ const Core = struct {
         try env.put("WASI_HOST_P2P_IPC_ADDR", address_text);
         try env.put("WASI_HOST_P2P_IPC_TOKEN", &token);
         try env.put("WASI_HOST_P2P_CONFIG", self.config_path);
-
         const process = try self.allocator.create(Process);
         process.* = try Process.init(self.allocator, self.sidecar_path);
         self.process = process;
