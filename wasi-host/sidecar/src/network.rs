@@ -401,18 +401,61 @@ impl Node {
 
     pub fn store_count(&self) -> usize { self.store.count() }
 
+    /// 判断一个 listen addr 里的 IP 是否应该广播出去。
+    /// 过滤掉 Docker/bridge/临时容器网段（172.17-19.0.0/16 默认 Docker bridge），
+    /// 以及 127.0.0.1（loopback）和 0.0.0.0（通配符）。
+    /// 保留：公网 IP、物理 LAN（192.168.x.x、10.x.x.x）、
+    ///       用户在 config 里显式指定的 listen addr（/ip4/0.0.0.0/tcp/* 除外）。
+    fn should_broadcast_listen(addr: &str, is_config: bool) -> bool {
+        // loopback 永远不广播
+        if addr.contains("/ip4/127.0.0.1/") || addr.contains("/ip6/::1/") { return false; }
+        // 通配符 0.0.0.0 只用于 listen_on，不作为外部地址广播
+        if addr.contains("/ip4/0.0.0.0/") { return is_config; } // config 里保留给 swarm 内部使用
+        // 提取 IPv4 地址做网段过滤
+        if let Some(ip_start) = addr.find("/ip4/") {
+            let ip_part = &addr[ip_start + 5..]; // e.g. "172.17.0.1/tcp/20808"
+            if let Some(slash) = ip_part.find('/') {
+                let ip = &ip_part[..slash]; // e.g. "172.17.0.1"
+                // 先允许 config 里显式配置的（用户知道自己在做什么）
+                if is_config { return true; }
+                let octets: Vec<u8> = ip.split('.').filter_map(|s| s.parse().ok()).collect();
+                if octets.len() == 4 {
+                    // 172.17.x.x / 172.18.x.x / 172.19.x.x / 172.20-31.x.x — Docker bridge range
+                    if octets[0] == 172 && (17..=31).contains(&octets[1]) {
+                        return false;
+                    }
+                    // 10.x.x.x /8 — 保守放行（有些集群用这个）
+                    // 192.168.x.x — 放行
+                    // 其他公网 IPv4 — 放行
+                }
+            }
+        }
+        true
+    }
+
     /// 从 config.listen_addrs + swarm 已记录的 listeners 合并更新 listen 地址并 push Ready effect。
     /// libp2p 0.57 的 Swarm::listeners() 在 listen_on 后可能异步填充，所以直接用 config 的地址更可靠。
     pub fn update_listeners(&mut self) {
         if !self.state.listen_addrs.is_empty() { return; }
-        // 先用 config 声明的 listen_addrs（swarm 已经 listen_on 过）
-        let mut addrs: Vec<String> = self.config.listen_addrs.iter().map(|a| a.to_string()).collect();
-        // 再用 swarm.listeners() 补充（如果有的话）
+        let mut addrs: Vec<String> = Vec::new();
+        // 先用 config 声明的 listen_addrs（swarm 已经 listen_on 过）— 不过滤，用户自己配的
+        for a in &self.config.listen_addrs {
+            let s = a.to_string();
+            if Self::should_broadcast_listen(&s, true) && !addrs.contains(&s) { addrs.push(s); }
+        }
+        // 再用 swarm.listeners() 补充 — 过滤 Docker/bridge 网段
         for a in self.swarm.listeners() {
             let s = a.to_string();
-            if !addrs.contains(&s) { addrs.push(s); }
+            if Self::should_broadcast_listen(&s, false) && !addrs.contains(&s) { addrs.push(s); }
+        }
+        if addrs.is_empty() {
+            // 保底：至少用 config listen_on 的第一个（让 libp2p 自己处理 NAT）
+            if let Some(a) = self.config.listen_addrs.first() {
+                addrs.push(a.to_string());
+            }
         }
         if addrs.is_empty() { return; }
+        tracing::info!(listen_addrs = ?addrs, "swarm: ready listen addrs");
         self.state.listen_addrs = addrs.clone();
         let peer_id = self.peer_id.to_string();
         self.effects.push_back(Effect::Ready { peer_id, listen_addrs: addrs });
