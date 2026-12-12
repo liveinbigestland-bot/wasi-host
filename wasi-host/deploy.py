@@ -216,7 +216,7 @@ class RemoteNode:
         )
 
     def start(self):
-        """启动 wasi-host（先彻底清理旧进程 + 确认端口释放）"""
+        """启动 wasi-host + 等 sidecar UDP control 真的 Ready (最多 30s)"""
         self.kill_all()
 
         # Create log directory if it doesn't exist
@@ -226,9 +226,39 @@ class RemoteNode:
 
         cmd = f"nohup {self.m['remote_bin']} {self.m['remote_config']} > {self.m['remote_log']} 2>&1 &"
         self.exec(cmd, timeout=5)
-        time.sleep(5)  # 给 sidecar 足够时间启动 + 与主进程建立 IPC
-        pids = self.pgrep()
-        return pids[0] if pids else None
+
+        # 轮询等待: 进程存在 → sidecar PID 存在 → UDP control ok:true
+        pid = None
+        for _ in range(30):
+            time.sleep(1)
+            pids = self.pgrep()
+            if pids and not pid:
+                pid = pids[0]
+            if pid and self._sidecar_ready():
+                return pid
+
+        # 超时返回（虽然可能不稳定，让后续 deploy.py test 来验证）
+        return pid or (self.pgrep()[0] if self.pgrep() else None)
+
+    def _sidecar_ready(self):
+        """通过 UDP control port 检查 sidecar 是否真的 ready"""
+        try:
+            config_str = self.exec(
+                f"python3 -c \"import sys,json; d=json.load(open('{self.m['remote_config']}')); print(d.get('control_port', 20810))\"",
+                timeout=5,
+            )[1].read().decode().strip()
+            port = int(config_str) if config_str else 20810
+        except Exception:
+            port = 20810
+        try:
+            result = self.exec(
+                f"python3 -c \"import socket,json; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(2); s.sendto(json.dumps({{'control':{{'node_status':{{}}}}}}).encode(),('127.0.0.1',{port})); r=s.recvfrom(65536)[0].decode(); print(r[:200])\"",
+                timeout=5,
+            )
+            resp = result[1].read().decode()
+            return '"ok":true' in resp or '"ok": true' in resp
+        except Exception:
+            return False
 
     def upload_relay(self):
         """上传 relay-server 二进制（部署到 home 目录，兼容非 root 用户）"""

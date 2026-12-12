@@ -575,15 +575,21 @@ const Core = struct {
         // 用 config 文件所在目录作为 sidecar cwd（key_file、data_dir 都是相对路径）
         const cfg_dir = std.fs.path.dirname(self.config_path);
         try process.spawn(&env, cfg_dir);
+        std.log.warn("startSession: sidecar spawned", .{});
 
         const deadline = std.time.milliTimestamp() + @as(i64, @intCast(self.request_timeout_ms));
-        const connection = try self.acceptWithDeadline(deadline);
+        const connection = self.acceptWithDeadline(deadline) catch |err| {
+            std.log.warn("startSession: acceptWithDeadline failed {!}", .{err});
+            return err;
+        };
         server.deinit();
         self.listener = null;
         const stream = connection.stream;
         self.stream = stream;
         try setNonblocking(stream.handle);
+        std.log.warn("startSession: accept OK, doing handshake...", .{});
         try self.handshake(stream, epoch, &token, deadline);
+        std.log.warn("startSession: handshake OK! marking ready", .{});
 
         self.mutex.lock();
         self.ready = true;
@@ -963,8 +969,8 @@ fn emitStderrLine(core: *Core, raw_line: []const u8) void {
 }
 
 fn monitorMain(core: *Core) void {
-    var session_started = std.time.milliTimestamp();
-    var next_heartbeat = session_started + 15 * std.time.ms_per_s;
+    // 第一次 grace period 基于 ready 时间（handshake 时 last_recv_ms 被更新）
+    var consecutive_crashes: u32 = 0;
     while (true) {
         if (core.isStopping()) {
             const deadline = std.time.milliTimestamp() + 1000;
@@ -976,16 +982,25 @@ fn monitorMain(core: *Core) void {
             return;
         }
 
+        // grace period: 从 ready 时 (last_recv_ms) 开始算 30s
+        core.mutex.lock();
+        const ready = core.ready;
+        const last_recv = core.last_recv_ms;
+        core.mutex.unlock();
+
         var should_restart = core.disconnected;
         if (!should_restart and core.process != null and core.process.?.pollExit()) {
             std.log.warn("sidecar pollExit detected, restarting", .{});
             should_restart = true;
         }
         const now = std.time.milliTimestamp();
-        if (!should_restart and core.ready and now >= next_heartbeat) {
-            const ping_result = call(core, "ping", "{}", @min(core.request_timeout_ms, 3000), true) catch null;
+        if (!should_restart and ready and now >= last_recv + 30 * std.time.ms_per_s) {
+            // 超过 30s 没收到任何消息 → 发 heartbeat ping
+            const ping_timeout: u64 = if (consecutive_crashes == 0) 10000 else core.request_timeout_ms;
+            const ping_result = call(core, "ping", "{}", ping_timeout, true) catch null;
             if (ping_result) |payload| {
                 defer core.allocator.free(payload);
+                consecutive_crashes = 0;
                 var arena = std.heap.ArenaAllocator.init(core.allocator);
                 defer arena.deinit();
                 const parsed = std.json.parseFromSlice(OkResult, arena.allocator(), payload, .{}) catch null;
@@ -993,24 +1008,43 @@ fn monitorMain(core: *Core) void {
                     std.log.warn("sidecar heartbeat ping response invalid, restarting", .{});
                     core.markDisconnected(core.epoch);
                     should_restart = true;
+                } else {
+                    // ping OK → reset grace period
+                    core.mutex.lock();
+                    core.last_recv_ms = std.time.milliTimestamp();
+                    core.mutex.unlock();
                 }
             } else {
-                std.log.warn("sidecar heartbeat ping timeout, restarting", .{});
+                consecutive_crashes += 1;
+                std.log.warn("sidecar heartbeat ping timeout ({d}ms), restarting (crash_streak={d})", .{ ping_timeout, consecutive_crashes });
                 core.markDisconnected(core.epoch);
                 should_restart = true;
             }
-            next_heartbeat = std.time.milliTimestamp() + 15 * std.time.ms_per_s;
         }
         if (!should_restart) {
             std.time.sleep(50 * std.time.ns_per_ms);
             continue;
         }
 
-        std.log.warn("sidecar restarting (disconnected={}, ready={})", .{ core.disconnected, core.ready });
+        std.log.warn("sidecar restarting (disconnected={}, ready={}, crash_streak={})", .{ core.disconnected, ready, consecutive_crashes });
 
-        if (now - session_started >= 60 * std.time.ms_per_s) core.restart_delay_ms = 250;
+        // 连续 crash 退避: 1s → 2s → 4s → ... → 最多 15s
+        const shift_amount: u6 = @min(consecutive_crashes, 4);
+        const backoff: u64 = @min(@as(u64, 1) << shift_amount, @as(u64, 15));
+        if (consecutive_crashes >= 3) {
+            std.log.warn("sidecar restart backoff: {d}s (crash_streak={d})", .{ backoff, consecutive_crashes });
+        }
+
         core.cleanupSession(null);
         if (core.isStopping()) return;
+
+        // 退避等待
+        if (consecutive_crashes > 0) {
+            const wait_ns: u64 = backoff * std.time.ns_per_s;
+            const completed = core.waitInterruptible(wait_ns / std.time.ns_per_ms);
+            if (!completed) return; // stopping
+        }
+
         if (!core.waitInterruptible(core.restart_delay_ms)) return;
         const throttle = core.restartThrottleMs(std.time.milliTimestamp());
         if (throttle > 0 and !core.waitInterruptible(throttle)) return;
@@ -1018,18 +1052,12 @@ fn monitorMain(core: *Core) void {
 
         core.startSession() catch {
             core.cleanupSession(null);
-            session_started = std.time.milliTimestamp();
-            next_heartbeat = session_started + 15 * std.time.ms_per_s;
             continue;
         };
         core.startIoThreads() catch {
             core.cleanupSession(null);
-            session_started = std.time.milliTimestamp();
-            next_heartbeat = session_started + 15 * std.time.ms_per_s;
             continue;
         };
-        session_started = std.time.milliTimestamp();
-        next_heartbeat = session_started + 15 * std.time.ms_per_s;
     }
 }
 
