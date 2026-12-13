@@ -357,6 +357,19 @@ fn corePluginUnload(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]c
     return null;
 }
 
+fn corePluginRespawn(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]const h.c.wasmtime_val_t, _: usize, results: [*c]h.c.wasmtime_val_t, _: usize) callconv(.C) ?*h.Trap {
+    const handle: u32 = @intCast(args[0].of.i32);
+    const cfg_ptr: u32 = @intCast(args[1].of.i32);
+    const cfg_len: u32 = @intCast(args[2].of.i32);
+    const bridge = getBridgeCtx(caller) orelse {
+        results[0].of.i32 = -1;
+        return null;
+    };
+    const cfg = readWasmMem(caller, cfg_ptr, cfg_len);
+    results[0].of.i32 = if (bridge.plugin.respawn) |cb| cb(handle, cfg) else -1;
+    return null;
+}
+
 fn corePluginState(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]const h.c.wasmtime_val_t, _: usize, results: [*c]h.c.wasmtime_val_t, _: usize) callconv(.C) ?*h.Trap {
     _ = args;
     _ = caller;
@@ -700,6 +713,7 @@ pub fn registerCoreHostFuncs(linker: *h.Linker) void {
     register1R(linker, "env", "plugin_pause", @ptrCast(&corePluginPause), &.{h.c.WASMTIME_I32}, h.c.WASMTIME_I32);
     register1R(linker, "env", "plugin_resume", @ptrCast(&corePluginResume), &.{h.c.WASMTIME_I32}, h.c.WASMTIME_I32);
     register1R(linker, "env", "plugin_unload", @ptrCast(&corePluginUnload), &.{h.c.WASMTIME_I32}, h.c.WASMTIME_I32);
+    register1R(linker, "env", "plugin_respawn", @ptrCast(&corePluginRespawn), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "plugin_state", @ptrCast(&corePluginState), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "plugin_info", @ptrCast(&corePluginInfo), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "plugin_list_active", @ptrCast(&corePluginListActive), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);

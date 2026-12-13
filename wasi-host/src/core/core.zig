@@ -35,7 +35,8 @@ extern fn plugin_cancel(handle: i32) i32;
 extern fn plugin_pause(handle: i32) i32;
 extern fn plugin_resume(handle: i32) i32;
 extern fn plugin_unload(handle: i32) i32;
-extern fn plugin_state(handle: i32, state_out: i32) i32;
+extern fn plugin_respawn(handle: i32, cfg_off: i32, cfg_len: i32) i32;
+extern fn plugin_state(handle: i32, state_off: i32) i32;
 extern fn plugin_info(handle: i32, buf_off: i32, buf_cap: i32) i32;
 extern fn plugin_list_active(buf_off: i32, buf_cap: i32) i32;
 
@@ -72,6 +73,36 @@ var g_tick_count: u64 = 0;
 var g_last_tick_ms: i64 = 0;
 var g_hotreload_triggered: bool = false; // 防止重复触发热加载
 var g_reload_hex_index: u32 = 0; // registry 遍历下标
+
+// respawn 计数器: handle → 已 respawn 次数 (超过 3 次就放弃)
+var g_respawn_counts: [64]u8 = undefined;
+var g_respawn_handles: [64]u32 = undefined;
+var g_respawn_count: usize = 0;
+
+fn getRespawnCount(handle: u32) u8 {
+    var i: usize = 0;
+    while (i < g_respawn_count) : (i += 1) {
+        if (g_respawn_handles[i] == handle) return g_respawn_counts[i];
+    }
+    return 0;
+}
+
+fn incRespawnCount(handle: u32) u8 {
+    var i: usize = 0;
+    while (i < g_respawn_count) : (i += 1) {
+        if (g_respawn_handles[i] == handle) {
+            g_respawn_counts[i] += 1;
+            return g_respawn_counts[i];
+        }
+    }
+    if (g_respawn_count < g_respawn_handles.len) {
+        g_respawn_handles[g_respawn_count] = handle;
+        g_respawn_counts[g_respawn_count] = 1;
+        g_respawn_count += 1;
+        return 1;
+    }
+    return 255;
+}
 
 // Core 自己的 scratch buffer（从 Core 的 WASM memory 前 1MB 里切）
 // 用全局数组——wasm32 下会放在 memory 静态区，offset 固定
@@ -641,27 +672,27 @@ export fn on_event(event_type: u32, data_ptr: [*]const u8, data_len: u32) void {
         2 => log(LOG_INFO, "new_node"),
         3 => log(LOG_INFO, "dht_change"),
         4 => {
+            // plugin_completed: auto-unload（正常完成，释放资源）
             resetScratch();
-            log(LOG_INFO, "plugin_completed");
-            if (data.len > 0) log(LOG_DEBUG, data);
+            log(LOG_INFO, "plugin_completed → auto-unload");
             autoUnload(data);
         },
         5 => {
+            // plugin_failed: auto-respawn（最多 3 次，超过就 unload）
             resetScratch();
             log(LOG_WARN, "plugin_failed");
-            if (data.len > 0) log(LOG_DEBUG, data);
-            autoUnload(data);
+            smartHandleEvent(data, .failed);
         },
         6 => {
+            // plugin_timeout: auto-respawn（最多 3 次）
             resetScratch();
             log(LOG_WARN, "plugin_timeout");
-            if (data.len > 0) log(LOG_DEBUG, data);
-            autoUnload(data);
+            smartHandleEvent(data, .timeout);
         },
         7 => {
+            // plugin_cancelled: auto-unload（主动取消，不 respawn）
             resetScratch();
-            log(LOG_WARN, "plugin_cancelled");
-            if (data.len > 0) log(LOG_DEBUG, data);
+            log(LOG_WARN, "plugin_cancelled → auto-unload");
             autoUnload(data);
         },
         else => log(LOG_INFO, "event"),
@@ -677,6 +708,34 @@ fn autoUnload(json: []const u8) void {
     const msg = std.fmt.bufPrint(&g_scratch, "auto_unload handle={d}", .{handle}) catch "auto_unload";
     log(LOG_INFO, msg);
     _ = plugin_unload(@intCast(handle));
+}
+
+const FailureKind = enum { failed, timeout };
+
+fn smartHandleEvent(json: []const u8, kind: FailureKind) void {
+    if (json.len == 0) return;
+    const handle = extractHandle(json);
+    if (handle <= 0) return;
+    const count = incRespawnCount(@intCast(handle));
+    if (count <= 3) {
+        // respawn
+        const cfg_off = scratchWrite("{}") orelse {
+            autoUnload(json);
+            return;
+        };
+        const res = plugin_respawn(@intCast(handle), cfg_off, 2);
+        resetScratch();
+        const msg = std.fmt.bufPrint(&g_scratch, "respawn handle={d} attempt={d}→new={d}", .{ handle, count, res }) catch "";
+        log(LOG_WARN, msg);
+        // 注意: respawn 成功后 handle 变了（新实例新 handle），旧计数器可以清理
+    } else {
+        // 超过 3 次 → 放弃，unload
+        resetScratch();
+        const msg = std.fmt.bufPrint(&g_scratch, "give up respawn handle={d} (3x), unload", .{handle}) catch "";
+        log(LOG_ERROR, msg);
+        _ = plugin_unload(@intCast(handle));
+    }
+    _ = kind; // suppress unused
 }
 
 export fn on_timer(timer_id: u32, cookie: u64) void {

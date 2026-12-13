@@ -28,6 +28,8 @@ pub const PluginVTable = struct {
     plugin_pause: ?*const fn (handle: u32) i32 = null,
     plugin_resume: ?*const fn (handle: u32) i32 = null,
     plugin_unload: ?*const fn (handle: u32) i32 = null,
+    /// plugin_respawn: 重启已完成/失败的插件。先 unload 再 spawn（从原 name 重新加载）
+    respawn: ?*const fn (handle: u32, cfg: []const u8) i32 = null,
     /// plugin_state: 写入插件状态 JSON 到 resp_buf
     state: ?*const fn (handle: u32, resp_buf: []u8) i32 = null,
     /// plugin_info: 写入插件详情 JSON

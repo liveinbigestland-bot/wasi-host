@@ -996,6 +996,59 @@ pub fn main() !void {
                 return @intFromBool(pm.unload(handle));
             }
         }.unload,
+        .respawn = struct {
+            fn do_respawn(handle: u32, cfg_: []const u8) i32 {
+                const pm = g_plugin_manager orelse return -1;
+                // 1. snapshot 拿原插件名
+                const snap = pm.snapshot(g_alloc, handle) catch return -1;
+                const rec = snap orelse return -1;
+                defer plugin_mod.Manager.freeInfo(g_alloc, rec);
+                const name_copy = g_alloc.dupe(u8, rec.name) catch return -1;
+                defer g_alloc.free(name_copy);
+                // 2. 先 unload
+                const ok = pm.unload(handle);
+                if (!ok) return -1;
+                // 3. 重新 spawn（bytes_len=0 → 文件 fallback）
+                // 构造空 bytes slice
+                const no_bytes: []const u8 = "";
+                // 复用 spawn 的文件查找 + cfg 解析 + startFromBytes 逻辑
+                var owned_bytes: ?[]u8 = null;
+                var bytes: []const u8 = no_bytes;
+                const paths: [3][]const u8 = [3][]const u8{
+                    std.fmt.allocPrint(g_alloc, "zig-out/plugins/{s}.wasm", .{name_copy}) catch return -1,
+                    std.fmt.allocPrint(g_alloc, "plug/{s}.wasm", .{name_copy}) catch return -1,
+                    std.fmt.allocPrint(g_alloc, "plugins/{s}.wasm", .{name_copy}) catch return -1,
+                };
+                var target: []const u8 = "";
+                for (paths) |p| {
+                    const f = std.fs.cwd().openFile(p, .{}) catch continue;
+                    f.close();
+                    target = p;
+                    break;
+                }
+                for (paths) |p| g_alloc.free(p);
+                if (target.len == 0) return -1;
+                const file = std.fs.cwd().openFile(target, .{}) catch return -1;
+                defer file.close();
+                const b = file.readToEndAlloc(g_alloc, 1024 * 1024 * 10) catch return -1;
+                owned_bytes = b;
+                bytes = b;
+                defer if (owned_bytes) |bb| g_alloc.free(bb);
+                // cfg 解析
+                var cfg_snap = plugin_mod.ConfigSnapshot{};
+                if (cfg_.len > 0) {
+                    var p = std.json.parseFromSlice(std.json.Value, g_alloc, cfg_, .{}) catch return -1;
+                    defer p.deinit();
+                    const root = p.value.object;
+                    if (root.get("timeout_ms")) |v| cfg_snap.timeout_ms = @intCast(v.integer);
+                    if (root.get("mem_kb")) |v| cfg_snap.mem_kb = @intCast(v.integer);
+                    if (root.get("network")) |v| cfg_snap.network = v.bool;
+                    if (root.get("write")) |v| cfg_snap.write = v.bool;
+                }
+                const new_handle = pm.startFromBytes(name_copy, bytes, cfg_snap) catch return -1;
+                return @intCast(new_handle);
+            }
+        }.do_respawn,
         .state = struct {
             fn state(handle: u32, resp_buf: []u8) i32 {
                 const pm = g_plugin_manager orelse return -1;
