@@ -32,6 +32,18 @@ const EmbeddedPlug = struct {
     data: []const u8,
 };
 
+// 文件级小工具：buffer 拼接
+fn append(dst: []u8, off: usize, src: []const u8) usize {
+    const n = @min(src.len, dst.len - off);
+    @memcpy(dst[off..][0..n], src[0..n]);
+    return off + n;
+}
+fn appendInt(dst: []u8, off: usize, v: u32) usize {
+    if (off >= dst.len) return off;
+    const written = std.fmt.bufPrint(dst[off..], "{d}", .{v}) catch return off;
+    return off + written.len;
+}
+
 const embedded_list = [_]EmbeddedPlug{
     .{ .path = "plug/ai_plugin.wasm", .data = plug_ai },
     .{ .path = "plug/api_plugin.wasm", .data = plug_api },
@@ -851,12 +863,45 @@ pub fn main() !void {
             }
         }.put,
         .node_info = struct {
-            fn node_info(_a_: std.mem.Allocator, resp_buf: []u8) i32 {
-                _ = _a_;
-                const msg = if (g_disc != null) "{\"node_id\":\"local\",\"ring_size\":1}" else "{\"node_id\":null,\"ring_size\":0}";
-                const n = @min(msg.len, resp_buf.len);
-                @memcpy(resp_buf[0..n], msg[0..n]);
-                return @intCast(n);
+            fn node_info(a_: std.mem.Allocator, resp_buf: []u8) i32 {
+                const disc = if (g_disc) |*d| d else {
+                    const msg = "{\"sidecar\":false,\"node_id\":null}";
+                    const n = @min(msg.len, resp_buf.len);
+                    @memcpy(resp_buf[0..n], msg[0..n]);
+                    return @intCast(n);
+                };
+                const state = disc.state(a_) catch {
+                    const msg = "{\"sidecar\":\"timeout\"}";
+                    const n = @min(msg.len, resp_buf.len);
+                    @memcpy(resp_buf[0..n], msg[0..n]);
+                    return @intCast(n);
+                };
+                defer {
+                    a_.free(state.management_id);
+                    a_.free(state.peer_id);
+                    a_.free(state.public_key_hex);
+                    for (state.listen_addrs) |addr| a_.free(addr);
+                    a_.free(state.listen_addrs);
+                    for (state.external_addrs) |addr| a_.free(addr);
+                    a_.free(state.external_addrs);
+                    a_.free(state.autonat_status);
+                }
+                var buf: [512]u8 = undefined;
+                var off: usize = 0;
+                off = append(buf[0..], off, "{\"sidecar\":true,\"peer_id\":\"");
+                off = append(buf[0..], off, state.peer_id);
+                off = append(buf[0..], off, "\",\"store_count\":");
+                off = appendInt(buf[0..], off, @intCast(state.store_count));
+                off = append(buf[0..], off, ",\"connected_peers\":");
+                off = appendInt(buf[0..], off, @intCast(state.connected_peers));
+                off = append(buf[0..], off, ",\"routing_peers\":");
+                off = appendInt(buf[0..], off, @intCast(state.routing_peers));
+                off = append(buf[0..], off, ",\"relay_enabled\":");
+                off = append(buf[0..], off, if (state.relay_enabled) "true" else "false");
+                off = append(buf[0..], off, "}");
+                const m = @min(off, resp_buf.len);
+                @memcpy(resp_buf[0..m], buf[0..m]);
+                return @intCast(m);
             }
         }.node_info,
         .sidecar_ready = struct {
@@ -1001,10 +1046,34 @@ pub fn main() !void {
         }.state,
         .info = struct {
             fn info(h_: u32, resp_buf: []u8) i32 {
-                _ = h_;
-                const empty = "{\"state\":\"stub\"}";
-                const m = @min(empty.len, resp_buf.len);
-                @memcpy(resp_buf[0..m], empty[0..m]);
+                const pm = g_plugin_manager orelse return -1;
+                const snap = pm.snapshot(g_alloc, h_) catch return -1;
+                const rec = snap orelse return -1;
+                defer plugin_mod.Manager.freeInfo(g_alloc, rec);
+                const state_str = switch (rec.state) {
+                    .running => "running",
+                    .paused => "paused",
+                    .completed => "completed",
+                    .failed => "failed",
+                    .cancelled => "cancelled",
+                    .timeout => "timeout",
+                    .starting => "starting",
+                };
+                var buf: [384]u8 = undefined;
+                var off: usize = 0;
+                off = append(buf[0..], off, "{\"handle\":");
+                off = appendInt(buf[0..], off, h_);
+                off = append(buf[0..], off, ",\"name\":\"");
+                off = append(buf[0..], off, rec.name);
+                off = append(buf[0..], off, "\",\"state\":\"");
+                off = append(buf[0..], off, state_str);
+                off = append(buf[0..], off, "\",\"duration_ms\":");
+                off = appendInt(buf[0..], off, @intCast(rec.duration_ms));
+                off = append(buf[0..], off, ",\"exit_code\":");
+                off = appendInt(buf[0..], off, @intCast(rec.exit_code));
+                off = append(buf[0..], off, "}");
+                const m = @min(off, resp_buf.len);
+                @memcpy(resp_buf[0..m], buf[0..m]);
                 return @intCast(m);
             }
         }.info,
@@ -1159,6 +1228,28 @@ pub fn main() !void {
             const cache_ret = core.coreControl("content_cache_check", "0000000000000000000000000000000000000000000000000000000000000000", &resp_buf);
             if (cache_ret > 0) {
                 std.debug.print("[core] core_control('content_cache_check') = {d}, resp='{s}'\n", .{ cache_ret, resp_buf[0..@intCast(cache_ret)] });
+            }
+
+            // dht_node_info — 无 sidecar → graceful fallback JSON
+            const ni_ret = core.coreControl("dht_node_info", "", &resp_buf);
+            if (ni_ret > 0) {
+                std.debug.print("[core] core_control('dht_node_info') = {d}, resp='{s}'\n", .{ ni_ret, resp_buf[0..@intCast(ni_ret)] });
+            }
+
+            // content_publish dry-run — 无 sidecar → graceful -1
+            const pub_ret = core.coreControl("content_publish", "test/phase7:hello", &resp_buf);
+            if (pub_ret > 0) {
+                std.debug.print("[core] core_control('content_publish','test/phase7:hello') = {d}, resp='{s}'\n", .{ pub_ret, resp_buf[0..@intCast(pub_ret)] });
+            } else {
+                std.debug.print("[core] core_control('content_publish','test/phase7:hello') = {d} (no sidecar, expected)\n", .{pub_ret});
+            }
+
+            // content_fetch dry-run — 无 sidecar → graceful -1
+            const fet_ret = core.coreControl("content_fetch", "test/phase7", &resp_buf);
+            if (fet_ret > 0) {
+                std.debug.print("[core] core_control('content_fetch','test/phase7') = {d}, resp='{s}'\n", .{ fet_ret, resp_buf[0..@intCast(fet_ret)] });
+            } else {
+                std.debug.print("[core] core_control('content_fetch','test/phase7') = {d} (no sidecar, expected)\n", .{fet_ret});
             }
 
             // tick 测试
