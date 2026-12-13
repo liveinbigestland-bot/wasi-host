@@ -77,6 +77,8 @@ var g_event_count: u64 = 0; // 收到的事件总数
 var g_respawn_total: u32 = 0; // 累计 respawn 次数
 var g_unload_total: u32 = 0; // 累计 unload 次数
 var g_last_heartbeat_ms: i64 = 0; // Core 更新的心跳时间戳（原生壳可以读）
+var g_last_discover_ms: i64 = 0; // 上次 discoverPeerRegistry 触发时间（毫秒）
+var g_discover_running: bool = false; // discover 正在执行，防止重入
 
 // respawn 计数器: handle → 已 respawn 次数 (超过 3 次就放弃)
 var g_respawn_counts: [64]u8 = undefined;
@@ -298,6 +300,15 @@ fn extractHandle(json: []const u8) i32 {
         } else break;
     }
     return if (is_neg) -val else val;
+}
+
+/// 从 {"name":"phase6_test",...} 格式里提取插件名字。找不到返回空字符串
+fn extractName(json: []const u8) []const u8 {
+    const key = "\"name\":\"";
+    const pos = std.mem.indexOf(u8, json, key) orelse return "";
+    const rest = json[pos + key.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, '"') orelse return "";
+    return rest[0..end];
 }
 
 // Core 内部 env_log 便捷封装
@@ -760,6 +771,31 @@ export fn core_tick() void {
         }
     }
 
+    // ── 自动 discover 远端 peer 插件 + 版本冲突热更新 (每 30s) ──
+    // 需要: sidecar ready + 配置了 peer_ids + 不在运行中
+    if (g_hotreload_triggered and !g_discover_running and g_peer_id_count > 0) {
+        const discover_interval_ms: i64 = 30 * 1000;
+        if (g_last_discover_ms == 0 or (now_ms - g_last_discover_ms >= discover_interval_ms)) {
+            const ready = dht_sidecar_ready();
+            if (ready == 1) {
+                g_discover_running = true;
+                g_last_discover_ms = now_ms;
+                resetScratch();
+                log(LOG_INFO, "auto discover: scanning remote peers...");
+                // 用 scratch 的 4KB 做 discover 响应缓冲
+                var disc_buf: [4096]u8 = undefined;
+                const disc_ret = discoverPeerRegistry(&disc_buf);
+                if (disc_ret > 0) {
+                    // discoverPeerRegistry 已经 emitCmd(discover_done) 了
+                    var msg: [64]u8 = undefined;
+                    const m = std.fmt.bufPrint(&msg, "auto discover done ({d}B)", .{disc_ret}) catch "";
+                    log(LOG_INFO, m);
+                }
+                g_discover_running = false;
+            }
+        }
+    }
+
     g_last_tick_ms = now_ms;
 }
 
@@ -1117,7 +1153,10 @@ fn autoUnload(json: []const u8) void {
     if (handle <= 0) return;
     resetScratch();
     g_unload_total += 1;
-    const msg = std.fmt.bufPrint(&g_scratch, "auto_unload handle={d}", .{handle}) catch "auto_unload";
+    // 同步移除本地 registry 缓存（保持版本对比基线一致）
+    const name = extractName(json);
+    if (name.len > 0) removeLocalPlugin(name);
+    const msg = std.fmt.bufPrint(&g_scratch, "auto_unload handle={d} ({s})", .{ handle, name }) catch "auto_unload";
     log(LOG_INFO, msg);
     _ = plugin_unload(@intCast(handle));
     // 通知 Native: Core 主动 unload 了一个插件
@@ -1132,6 +1171,7 @@ fn smartHandleEvent(json: []const u8, kind: FailureKind) void {
     if (json.len == 0) return;
     const handle = extractHandle(json);
     if (handle <= 0) return;
+    const name = extractName(json);
     const count = incRespawnCount(@intCast(handle));
     if (count <= 3) {
         // respawn
@@ -1142,6 +1182,15 @@ fn smartHandleEvent(json: []const u8, kind: FailureKind) void {
         const res = plugin_respawn(@intCast(handle), cfg_off, 2);
         resetScratch();
         g_respawn_total += 1;
+        // respawn 成功且 handle 变了 → 同步更新本地 registry 缓存
+        if (res > 0 and res != handle and name.len > 0) {
+            if (getLocalPluginHash(name)) |hash| {
+                updateLocalPlugin(name, hash, @intCast(res));
+                var msg: [80]u8 = undefined;
+                const m = std.fmt.bufPrint(&msg, "respawn: {s} handle {d}→{d}", .{ name, handle, res }) catch "";
+                log(LOG_INFO, m);
+            }
+        }
         const msg = std.fmt.bufPrint(&g_scratch, "respawn handle={d} attempt={d}→new={d}", .{ handle, count, res }) catch "";
         log(LOG_WARN, msg);
         // 通知 Native: Core 完成了 respawn
@@ -1152,6 +1201,8 @@ fn smartHandleEvent(json: []const u8, kind: FailureKind) void {
         // 超过 3 次 → 放弃，unload
         resetScratch();
         g_unload_total += 1;
+        // 同步移除本地 registry 缓存
+        if (name.len > 0) removeLocalPlugin(name);
         const msg = std.fmt.bufPrint(&g_scratch, "give up respawn handle={d} (3x), unload", .{handle}) catch "";
         log(LOG_ERROR, msg);
         _ = plugin_unload(@intCast(handle));
