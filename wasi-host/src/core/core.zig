@@ -618,38 +618,60 @@ export fn core_control(
         const name_off = scratchWrite(name) orelse return -1;
         const cfg_off = scratchWrite(cfg) orelse return -1;
 
-        var bytes_off: i32 = 0;
-        var bytes_len: i32 = 0;
+        var use_hash_path = false;
+        var hash_for_spawn: []const u8 = "";
 
         if (wasm_key.len > 0) {
-            // 模式 1: "name|cfg|wasm_key" — 用 content_fetch 拿 bytes
-            const key_off = scratchWrite(wasm_key) orelse return -1;
-            const cap: i32 = 4 * 1024 * 1024; // 4MB (match scratch)
-            bytes_off = scratchAlloc(@intCast(cap)) orelse return -1;
-            const fetched = content_fetch(
-                @intCast(key_off),
-                @intCast(wasm_key.len),
-                bytes_off,
-                cap,
-            );
-            if (fetched > 0) {
-                bytes_len = fetched;
-                log(LOG_INFO, "plugin_spawn: loaded wasm from DHT");
-            } else {
-                log(LOG_WARN, "plugin_spawn: content_fetch failed, fallback to file");
-                bytes_off = 0;
-                bytes_len = 0;
+            // 模式 1: "name|cfg|wasm_key" — wasm_key 形如 "wasm/v1/<64hex>"
+            // Phase 28: 零字节路径 — 提取 hash → fetch_save + spawn_from_hash
+            const idx = std.mem.lastIndexOfScalar(u8, wasm_key, '/') orelse 0;
+            const hex_hash = wasm_key[idx + 1 ..];
+            if (hex_hash.len == 64) {
+                resetScratch();
+                const key_off = scratchWrite(wasm_key) orelse return -1;
+                const hex_off = scratchWrite(hex_hash) orelse return -1;
+                const cached = content_cache_check(hex_off, 64);
+                if (cached == 0) {
+                    const saved = content_fetch_save(key_off, @intCast(wasm_key.len), hex_off, 64);
+                    if (saved == 0) {
+                        log(LOG_WARN, "plugin_spawn: fetch_save failed, fallback");
+                    } else {
+                        use_hash_path = true;
+                        hash_for_spawn = hex_hash;
+                    }
+                } else {
+                    use_hash_path = true;
+                    hash_for_spawn = hex_hash;
+                }
             }
         }
 
-        const handle = plugin_spawn(
-            @intCast(name_off),
-            @intCast(name.len),
-            @intCast(cfg_off),
-            @intCast(cfg.len),
-            bytes_off,
-            bytes_len,
-        );
+        var handle: i32 = -1;
+        if (use_hash_path and hash_for_spawn.len == 64) {
+            resetScratch();
+            const cfg_off2 = scratchWrite(cfg) orelse return -1;
+            const name_off2 = scratchWrite(name) orelse return -1;
+            const hex_off2 = scratchWrite(hash_for_spawn) orelse return -1;
+            handle = plugin_spawn_from_hash(
+                @intCast(name_off2),
+                @intCast(name.len),
+                @intCast(cfg_off2),
+                @intCast(cfg.len),
+                @intCast(hex_off2),
+                64,
+            );
+            log(LOG_INFO, "plugin_spawn: spawn_from_hash (zero-copy path)");
+        } else {
+            // 模式 2: 无 wasm_key → plugin_spawn(bytes=0) 让 host 从文件按 name 加载
+            handle = plugin_spawn(
+                @intCast(name_off),
+                @intCast(name.len),
+                @intCast(cfg_off),
+                @intCast(cfg.len),
+                0,
+                0,
+            );
+        }
         var tmp: [64]u8 = undefined;
         const n = std.fmt.bufPrint(&tmp, "{{\"handle\":{d}}}", .{handle}) catch return -1;
         return writeResp(resp, n);
@@ -1253,7 +1275,8 @@ fn publishMyRegistry() u32 {
     return 1;
 }
 
-/// 完整热加载演示链: dht_get registry → 解析 hash → content_fetch wasm → plugin_spawn(bytes路径)
+/// 完整热加载演示链 (Phase 28: 零字节搬运版本)
+/// dht_get registry → cache_check → fetch_save(没命中) → spawn_from_hash
 fn runHotreloadDemo() void {
     log(LOG_INFO, "=== hotreload demo start ===");
 
@@ -1275,71 +1298,52 @@ fn runHotreloadDemo() void {
     const registry = reg_ptr[0..@intCast(registry_len)];
     log(LOG_INFO, "hotreload: got registry");
 
-    // 2. 遍历 registry plugins，逐个 fetch + spawn + cache
+    // 2. 遍历 registry plugins — Core 零字节搬运，只传 hash
     var idx: usize = 0;
     while (idx < 3) {
         const name = extractNameAt(registry, idx) orelse break;
         const hash = extractHashAt(registry, idx) orelse break;
 
-        // 缓存优先: content_cache_check(hash)
-        const hash_off = scratchWrite(&hash) orelse break;
-        const cached = content_cache_check(@intCast(hash_off), @intCast(hash.len));
-        var wasm_len: i32 = 0;
-        const wasm_cap: i32 = 4 * 1024 * 1024; // 4MB (match scratch)
-        const wasm_off = scratchAlloc(@intCast(wasm_cap)) orelse break;
+        // 每次循环 resetScratch — 保持小 scratch 整洁
+        resetScratch();
 
-        if (cached == 1) {
-            // 缓存命中 → fs_read("wasm-cache/<hash>.wasm")
-            log(LOG_INFO, "hotreload: cache hit, loading from disk");
-            const path = std.fmt.bufPrint(&g_scratch, "wasm-cache/{s}.wasm", .{&hash}) catch break;
-            const path_off = scratchWrite(path) orelse break;
-            wasm_len = fs_read(@intCast(path_off), @intCast(path.len), wasm_off, wasm_cap);
-            if (wasm_len <= 0) {
-                log(LOG_WARN, "hotreload: cache read failed, try DHT");
-                const key = std.fmt.bufPrint(&g_scratch, "wasm/v1/{s}", .{&hash}) catch break;
-                const key_off = scratchWrite(key) orelse break;
-                wasm_len = content_fetch(@intCast(key_off), @intCast(key.len), wasm_off, wasm_cap);
-            } else {
-                log(LOG_INFO, "hotreload: loaded from cache");
-            }
-        } else {
-            // 缓存 miss → content_fetch DHT
+        const hash_slice: []const u8 = &hash;
+        const hash_off = scratchWrite(hash_slice) orelse break;
+
+        // 缓存优先: content_cache_check(hash)
+        const cached = content_cache_check(hash_off, @intCast(hash.len));
+        if (cached == 0) {
+            // 缓存 miss → host 内部从 DHT 拉 + 写 cache，Core 全程零 buffer
             const key = std.fmt.bufPrint(&g_scratch, "wasm/v1/{s}", .{&hash}) catch break;
             const key_off = scratchWrite(key) orelse break;
-            wasm_len = content_fetch(@intCast(key_off), @intCast(key.len), wasm_off, wasm_cap);
-            if (wasm_len <= 0) {
-                log(LOG_WARN, "hotreload: content_fetch failed");
+            const saved = content_fetch_save(key_off, @intCast(key.len), hash_off, @intCast(hash.len));
+            if (saved == 0) {
+                log(LOG_WARN, "hotreload: fetch_save failed");
                 idx += 1;
                 continue;
             }
-            log(LOG_INFO, "hotreload: fetched from DHT");
-            // 持久化到缓存
-            const saved = content_cache_save(@intCast(hash_off), @intCast(hash.len), wasm_off, wasm_len);
-            if (saved == 1) log(LOG_INFO, "hotreload: saved to cache");
+            log(LOG_INFO, "hotreload: fetched from DHT + saved to cache");
+        } else {
+            log(LOG_INFO, "hotreload: cache hit");
         }
 
-        if (wasm_len <= 0) {
-            idx += 1;
-            continue;
-        }
-
-        // spawn: 直传 wasm bytes
-        const cfg_json = "{}";
+        // spawn_from_hash — host 从 cache 文件读 wasm，Core 只传 64B hash
+        resetScratch();
+        const cfg_off = scratchWrite("{}") orelse break;
         const name_off = scratchWrite(name) orelse break;
-        const cfg_off = scratchWrite(cfg_json) orelse break;
-        const handle = plugin_spawn(
+        const h_off = scratchWrite(hash_slice) orelse break;
+        const handle = plugin_spawn_from_hash(
             @intCast(name_off),
             @intCast(name.len),
             @intCast(cfg_off),
-            @intCast(cfg_json.len),
-            wasm_off,
-            wasm_len,
+            2,
+            @intCast(h_off),
+            @intCast(hash.len),
         );
-        // 把 spawn 的插件记入本地 registry 缓存 — 版本对比的基础
-        const hash_slice_hd: []const u8 = &hash;
-        updateLocalPlugin(name, hash_slice_hd, @intCast(handle));
-        // 同时加入 publish 缓存 — Core spawn 的插件也能被其他 peer discover
-        addToPublishCache(name, hash_slice_hd, @intCast(@abs(wasm_len)));
+
+        updateLocalPlugin(name, hash_slice, @intCast(handle));
+        addToPublishCache(name, hash_slice, 0);
+
         var tmp: [64]u8 = undefined;
         const n = std.fmt.bufPrint(&tmp, "hotreload: spawn handle={d}", .{handle}) catch break;
         log(LOG_INFO, n);
@@ -1348,7 +1352,6 @@ fn runHotreloadDemo() void {
     }
 
     log(LOG_INFO, "=== hotreload demo done ===");
-    // 通知 Native: hotreload 演示完成
     emitCmd("{\"cmd\":\"hotreload_done\",\"spawn\":true}");
 }
 
