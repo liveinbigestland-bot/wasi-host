@@ -1660,8 +1660,7 @@ pub fn main() !void {
                             std.debug.print("[core] register_local_plugins: {s}\n", .{rr_buf[0..@intCast(rr_ret)]});
                         }
                     }
-                    // 触发 Core sidecar_ready — Core 自动 publish registry + 自动 discover
-                    core.onEvent(1, "sidecar_ready");
+                    // sidecar_ready 事件由 Core pollPM 自检测替代 — 不再需要原生壳推 onEvent
                 }
                 last_disc_state = disc_now;
 

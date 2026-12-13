@@ -87,6 +87,8 @@ var g_last_publish_ms: i64 = 0; // 上次 registry publish 时间（毫秒）
 const MAX_PM_TRACKED = 128;
 var g_seen_states: [MAX_PM_TRACKED]u8 = undefined; // handle→state_code 映射
 var g_pm_poll_last_ms: i64 = 0; // 上次 pollPM 时间
+var g_sidecar_ready_seen: bool = false; // sidecar_ready 上一次看到的状态
+var g_sidecar_ready_triggered: bool = false; // sidecar_ready 已触发过 publish/discover（只触发一次）
 
 // respawn 计数器: handle → 已 respawn 次数 (超过 3 次就放弃)
 var g_respawn_counts: [64]u8 = undefined;
@@ -1525,6 +1527,27 @@ fn smartHandleEvent(json: []const u8, kind: FailureKind) void {
 /// Core 自主 PM 轮询 — 每 300ms 从 host 拿活动插件列表，对比状态变化
 /// 原生壳不再需要 snapshotAll + 状态对比 + 调 core.onEvent
 fn pollPM() void {
+    // ── 顺便检测 sidecar_ready 状态变化 (替代原生壳推 onEvent type=1) ──
+    // 原生壳现在只需要 publish embedded plugins，Core 自己检测 sidecar 是否就绪
+    if (!g_sidecar_ready_triggered) {
+        const ready = dht_sidecar_ready() == 1;
+        if (ready and !g_sidecar_ready_seen) {
+            // false→true: sidecar 刚就绪 → publish registry + 触发首次 discover
+            g_sidecar_ready_triggered = true;
+            g_sidecar_ready_seen = true;
+            log(LOG_INFO, "sidecar_ready (self-detected) → auto publish + start discover timer");
+            if (g_publish_count > 0) {
+                _ = publishMyRegistry();
+                g_last_publish_ms = env_now_ms();
+            }
+            // 解锁 discover 定时器（即使 runHotreloadDemo 没跑也能 discover）
+            g_hotreload_triggered = true;
+            g_last_discover_ms = 0; // 让 core_tick 下一次立即跑 discover
+        } else if (ready) {
+            g_sidecar_ready_seen = true;
+        }
+    }
+
     resetScratch();
     const buf_cap: i32 = 4096;
     const buf_off = scratchAlloc(@intCast(buf_cap)) orelse return;
