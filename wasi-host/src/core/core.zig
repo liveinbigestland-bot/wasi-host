@@ -287,7 +287,7 @@ fn incRespawnCount(handle: u32) u8 {
 
 // Core 自己的 scratch buffer（从 Core 的 WASM memory 前 1MB 里切）
 // 用全局数组——wasm32 下会放在 memory 静态区，offset 固定
-var g_scratch: [1024 * 1024]u8 = undefined;
+var g_scratch: [4 * 1024 * 1024]u8 = undefined;
 var g_scratch_offset: u32 = 0;
 
 fn resetScratch() void {
@@ -622,7 +622,7 @@ export fn core_control(
         if (wasm_key.len > 0) {
             // 模式 1: "name|cfg|wasm_key" — 用 content_fetch 拿 bytes
             const key_off = scratchWrite(wasm_key) orelse return -1;
-            const cap: i32 = 8 * 1024 * 1024; // 8MB
+            const cap: i32 = 4 * 1024 * 1024; // 4MB (match scratch)
             bytes_off = scratchAlloc(@intCast(cap)) orelse return -1;
             const fetched = content_fetch(
                 @intCast(key_off),
@@ -981,6 +981,7 @@ fn discoverPeerRegistry(resp: []u8) i32 {
     var pi: u8 = 0;
     while (pi < g_peer_id_count) : (pi += 1) {
         const peer_id = g_peer_ids[pi][0..g_peer_id_lens[pi]];
+        resetScratch();
 
         // 构造 registry key: registry/<peer_id>/plugins
         var key_buf: [64]u8 = undefined;
@@ -999,10 +1000,10 @@ fn discoverPeerRegistry(resp: []u8) i32 {
         }
         const key_off = scratchWrite(key_s) orelse continue;
 
-        // dht_get
-        var get_resp: [512]u8 = undefined;
-        const get_resp_off = scratchWrite(&get_resp) orelse continue;
-        const get_len = dht_get(key_off, @intCast(key_s.len), get_resp_off, @intCast(get_resp.len));
+        // dht_get — 用 scratchAlloc 拿 2KB buffer (不再用 scratchWrite(&get_resp) 占满 scratch)
+        const get_cap: i32 = 2048;
+        const get_resp_off = scratchAlloc(@intCast(get_cap)) orelse continue;
+        const get_len = dht_get(key_off, @intCast(key_s.len), get_resp_off, get_cap);
         if (get_len < 0) continue;
         const get_len_us: usize = @intCast(get_len);
         const off_us: usize = @intCast(get_resp_off);
@@ -1011,34 +1012,58 @@ fn discoverPeerRegistry(resp: []u8) i32 {
 
         found_peers += 1;
 
-        // 数 plugins 数量
-        var plugin_count: u8 = 0;
-        var scan: usize = 0;
-        while (findSubstr(get_resp_bytes[scan..], "\"name\"")) |off| {
-            plugin_count += 1;
-            scan += off + 6;
-            if (scan >= get_resp_bytes.len) break;
+        // ═══════════════════════════════════════════════════════════
+        // 阶段 1: 先把所有 (name, hash) 提取到本地 stack 数组
+        // resetScratch 后 get_resp_bytes 会失效，必须先保存
+        // ═══════════════════════════════════════════════════════════
+        const MaxLocalEntries = 16;
+        var local_names: [MaxLocalEntries][MAX_PLUGIN_NAME_LEN]u8 = undefined;
+        var local_name_lens: [MaxLocalEntries]u8 = undefined;
+        var local_hashes: [MaxLocalEntries][64]u8 = undefined;
+        var local_count: u8 = 0;
+        {
+            var plugin_count: u8 = 0;
+            var scan: usize = 0;
+            while (findSubstr(get_resp_bytes[scan..], "\"name\"")) |off| {
+                plugin_count += 1;
+                scan += off + 6;
+                if (scan >= get_resp_bytes.len) break;
+            }
+            var ei: u8 = 0;
+            while (ei < plugin_count and ei < MaxLocalEntries) : (ei += 1) {
+                const n = extractNameAt(get_resp_bytes, ei) orelse continue;
+                const h = extractHashAt(get_resp_bytes, ei) orelse continue;
+                if (n.len == 0 or h.len == 0) continue;
+                if (n.len <= MAX_PLUGIN_NAME_LEN) {
+                    @memcpy(local_names[ei][0..n.len], n);
+                    local_name_lens[ei] = @intCast(n.len);
+                }
+                const h_slice: []const u8 = &h;
+                @memcpy(local_hashes[ei][0..64], h_slice);
+                local_count += 1;
+            }
         }
 
-        // 遍历远端 peer 的所有 plugins，检查版本冲突
+        // resetScratch: 释放 get_resp 空间 — 给 fetch buffer 腾位置
+        resetScratch();
+
+        // ═══════════════════════════════════════════════════════════
+        // 阶段 2: 遍历本地数组 — 版本检测 + fetch + spawn
+        // ═══════════════════════════════════════════════════════════
         var new_versions: u8 = 0;
         var version_switches: u8 = 0;
-        var pi2: u8 = 0;
-        while (pi2 < plugin_count and pi2 < MAX_LOCAL_PLUGINS) : (pi2 += 1) {
-            const name = extractNameAt(get_resp_bytes, pi2) orelse continue;
-            const hash = extractHashAt(get_resp_bytes, pi2) orelse continue;
-            if (name.len == 0 or hash.len == 0) continue;
+        var di: u8 = 0;
+        while (di < local_count) : (di += 1) {
+            const name = local_names[di][0..local_name_lens[di]];
+            const hash_slice: []const u8 = &local_hashes[di];
 
             // 版本冲突检测
             var is_switch = false;
-            const hash_slice: []const u8 = &hash;
             if (getLocalPluginHash(name)) |local_hash| {
                 if (!std.mem.eql(u8, local_hash, hash_slice)) {
-                    // 同名不同 hash → 版本冲突！
                     is_switch = true;
                 } else {
-                    // 同名同 hash → 已安装，跳过
-                    continue;
+                    continue; // 同名同 hash → 已安装，跳过
                 }
             }
 
@@ -1058,78 +1083,50 @@ fn discoverPeerRegistry(resp: []u8) i32 {
                 new_versions += 1;
             }
 
-            // 走完整热加载: content_fetch → plugin_spawn(bytes)
-            var wasm_key: [64]u8 = undefined;
-            var wk_pos: usize = 0;
-            const wk_pre = "wasm/v1/";
-            if (wk_pre.len + hash.len <= wasm_key.len) {
-                @memcpy(wasm_key[wk_pos..][0..wk_pre.len], wk_pre);
-                wk_pos += wk_pre.len;
-                @memcpy(wasm_key[wk_pos..][0..hash.len], hash);
-                wk_pos += hash.len;
-            }
-            const wk_s = wasm_key[0..wk_pos];
-            const wk_off = scratchWrite(wk_s) orelse continue;
+            // resetScratch: 每次 fetch 前清空 — 保证 4MB fetch buffer 能放下
+            resetScratch();
 
-            var fetch_resp: [1024 * 1024]u8 = undefined;
-            const fetch_off = scratchWrite(&fetch_resp) orelse continue;
-            const fetch_len = content_fetch(wk_off, @intCast(wk_s.len), fetch_off, @intCast(fetch_resp.len));
-            if (fetch_len > 0) {
-                const bytes_off = fetch_off;
-                const bytes_len: i32 = fetch_len;
-                var cfg_buf: [32]u8 = undefined;
-                @memcpy(cfg_buf[0..2], "{}");
-                const cfg_off = scratchWrite(cfg_buf[0..2]) orelse continue;
-                const h = plugin_spawn(scratchWrite(name) orelse continue, @intCast(name.len), cfg_off, 2, bytes_off, @intCast(bytes_len));
-                if (h > 0) {
-                    spawned_count += 1;
-                    updateLocalPlugin(name, hash_slice, @intCast(h));
-                    // 加入 publish 缓存 — 让 version switch/new spawn 的插件也被 publish
-                    addToPublishCache(name, hash_slice, @intCast(@abs(bytes_len)));
-                    // 持久化 wasm 字节码到本地缓存 — 下次重启不用再从 DHT 拉
-                    const hex_off_cs = scratchWrite(hash_slice) orelse continue;
-                    const saved = content_cache_save(hex_off_cs, @intCast(hash_slice.len), bytes_off, bytes_len);
-                    if (saved == 1) log(LOG_DEBUG, "discover: saved wasm to cache");
-                    var cmd: [MAX_CMD_LEN]u8 = undefined;
-                    var cp: usize = 0;
-                    if (is_switch) {
-                        const p1 = "{\"cmd\":\"version_switched\",\"peer\":\"";
-                        @memcpy(cmd[cp..][0..p1.len], p1);
-                        cp += p1.len;
-                        @memcpy(cmd[cp..][0..peer_id.len], peer_id);
-                        cp += peer_id.len;
-                        const p2 = "\",\"plugin\":\"";
-                        @memcpy(cmd[cp..][0..p2.len], p2);
-                        cp += p2.len;
-                        @memcpy(cmd[cp..][0..name.len], name);
-                        cp += name.len;
-                        const p3 = "\"}";
-                        @memcpy(cmd[cp..][0..p3.len], p3);
-                        cp += p3.len;
-                    } else {
-                        const p1 = "{\"cmd\":\"discover_spawned\",\"peer\":\"";
-                        @memcpy(cmd[cp..][0..p1.len], p1);
-                        cp += p1.len;
-                        @memcpy(cmd[cp..][0..peer_id.len], peer_id);
-                        cp += peer_id.len;
-                        const p2 = "\",\"plugin\":\"";
-                        @memcpy(cmd[cp..][0..p2.len], p2);
-                        cp += p2.len;
-                        @memcpy(cmd[cp..][0..name.len], name);
-                        cp += name.len;
-                        const p3 = "\",\"handle\":";
-                        @memcpy(cmd[cp..][0..p3.len], p3);
-                        cp += p3.len;
-                        const hp = std.fmt.bufPrint(cmd[cp..], "{d}}}", .{h}) catch "";
-                        cp += hp.len;
-                    }
-                    emitCmd(cmd[0..cp]);
-                }
+            // 构建 wasm key + content_fetch
+            const wk_pre = "wasm/v1/";
+            var wasm_key: [72]u8 = undefined;
+            @memcpy(wasm_key[0..wk_pre.len], wk_pre);
+            const local_h_slice: []const u8 = &local_hashes[di];
+            @memcpy(wasm_key[wk_pre.len..][0..64], local_h_slice);
+            const wk_s = wasm_key[0..72];
+            const wk_off = scratchWrite(wk_s) orelse break;
+
+            // 用 scratchAlloc 拿 4MB fetch buffer (匹配 scratch 总大小)
+            const fetch_cap: i32 = 4 * 1024 * 1024;
+            const fetch_off = scratchAlloc(@intCast(fetch_cap)) orelse break;
+            const fetch_len = content_fetch(wk_off, @intCast(wk_s.len), fetch_off, fetch_cap);
+            if (fetch_len <= 0) continue;
+
+            // spawn + cache_save
+            const cfg_off = scratchWrite("{}") orelse break;
+            const name_off = scratchWrite(name) orelse break;
+            const h = plugin_spawn(name_off, @intCast(name.len), cfg_off, 2, fetch_off, fetch_len);
+            if (h > 0) {
+                spawned_count += 1;
+                updateLocalPlugin(name, hash_slice, @intCast(h));
+                addToPublishCache(name, hash_slice, @intCast(@abs(fetch_len)));
+                // hash 在 scratch wk_off+8 处 (wasm_key = "wasm/v1/" + 64hex)
+                const saved = content_cache_save(wk_off + 8, 64, fetch_off, fetch_len);
+                if (saved == 1) log(LOG_DEBUG, "discover: saved wasm to cache");
+                var cmd: [MAX_CMD_LEN]u8 = undefined;
+                var cp: usize = 0;
+                cp += (std.fmt.bufPrint(cmd[cp..], "{{\"cmd\":\"{s}\",\"peer\":\"{s}\",\"plugin\":\"{s}\",\"handle\":{d}}}", .{ if (is_switch) "version_switched" else "discover_spawned", peer_id, name, h }) catch "").len;
+                emitCmd(cmd[0..cp]);
             }
         }
 
+        if (new_versions > 0 or version_switches > 0) {
+            var ps_msg: [96]u8 = undefined;
+            const pmsg = std.fmt.bufPrint(&ps_msg, "discover {s}: new={d} switch={d}", .{ peer_id, new_versions, version_switches }) catch "";
+            log(LOG_INFO, pmsg);
+        }
+
         // peer info: {"peer_id":"xxx","found":true,"plugin_count":N},
-        const peer_entry_fmt = std.fmt.bufPrint(peers_json[peers_pos..], "{{\"peer_id\":\"{s}\",\"found\":true,\"plugin_count\":{d}}},", .{ peer_id, plugin_count }) catch "";
+        const peer_entry_fmt = std.fmt.bufPrint(peers_json[peers_pos..], "{{\"peer_id\":\"{s}\",\"found\":true,\"plugin_count\":{d}}},", .{ peer_id, local_count }) catch "";
         if (peers_pos + peer_entry_fmt.len < peers_json.len) {
             @memcpy(peers_json[peers_pos..][0..peer_entry_fmt.len], peer_entry_fmt);
             peers_pos += peer_entry_fmt.len;
@@ -1288,7 +1285,7 @@ fn runHotreloadDemo() void {
         const hash_off = scratchWrite(&hash) orelse break;
         const cached = content_cache_check(@intCast(hash_off), @intCast(hash.len));
         var wasm_len: i32 = 0;
-        const wasm_cap: i32 = 8 * 1024 * 1024;
+        const wasm_cap: i32 = 4 * 1024 * 1024; // 4MB (match scratch)
         const wasm_off = scratchAlloc(@intCast(wasm_cap)) orelse break;
 
         if (cached == 1) {
