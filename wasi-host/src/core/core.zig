@@ -438,12 +438,31 @@ export fn core_deinit() void {
 
 export fn on_event(event_type: u32, data_ptr: [*]const u8, data_len: u32) void {
     if (!g_initialized) return;
-    _ = data_ptr;
-    _ = data_len;
+    const data = if (data_len > 0) data_ptr[0..data_len] else "";
     switch (event_type) {
         1 => log(LOG_INFO, "sidecar_ready"),
         2 => log(LOG_INFO, "new_node"),
         3 => log(LOG_INFO, "dht_change"),
+        4 => {
+            resetScratch();
+            log(LOG_INFO, "plugin_completed");
+            if (data.len > 0) log(LOG_DEBUG, data);
+        },
+        5 => {
+            resetScratch();
+            log(LOG_WARN, "plugin_failed");
+            if (data.len > 0) log(LOG_DEBUG, data);
+        },
+        6 => {
+            resetScratch();
+            log(LOG_WARN, "plugin_timeout");
+            if (data.len > 0) log(LOG_DEBUG, data);
+        },
+        7 => {
+            resetScratch();
+            log(LOG_WARN, "plugin_cancelled");
+            if (data.len > 0) log(LOG_DEBUG, data);
+        },
         else => log(LOG_INFO, "event"),
     }
 }
