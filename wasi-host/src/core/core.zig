@@ -509,6 +509,10 @@ export fn core_init(config_ptr: [*]const u8, config_len: u32) i32 {
     }
 
     log(LOG_INFO, "core initialized");
+
+    // Phase 31: 冷启动缓存恢复 — 启动即扫描 wasm-cache/ 自动 spawn
+    restoreFromCache();
+
     return 0;
 }
 
@@ -1290,6 +1294,68 @@ fn publishMyRegistry() u32 {
     emitCmd(cmd[0..cp]);
 
     return 1;
+}
+
+/// Core 冷启动缓存恢复 — 扫描 wasm-cache/ 里已有的 .wasm，自动 spawn
+/// Phase 31: 重启后自动恢复之前 discover 过的插件，不用等 fetch
+fn restoreFromCache() void {
+    log(LOG_INFO, "=== restore from cache start ===");
+    resetScratch();
+
+    // 1. 枚举缓存列表 → JSON 数组 ["hash1","hash2",...]
+    const list_cap: i32 = 4096;
+    const list_off = scratchAlloc(@intCast(list_cap)) orelse return;
+    const n = content_cache_list(list_off, list_cap);
+    if (n <= 0 or n == 2) {
+        // "[]" = 2 字节，空数组
+        log(LOG_INFO, "cache empty — nothing to restore");
+        return;
+    }
+    const list_ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(list_off)));
+    const json = list_ptr[0..@intCast(n)];
+    log(LOG_INFO, "cache list retrieved");
+
+    // 2. 遍历 JSON 数组 — 提取每个 hash，自动 spawn_from_hash
+    var restored_count: u32 = 0;
+    var scan: usize = 0;
+    while (scan < json.len) {
+        const q_off = std.mem.indexOfScalarPos(u8, json, scan, '"') orelse break;
+        const q2 = std.mem.indexOfScalarPos(u8, json, q_off + 1, '"') orelse break;
+        const hash = json[q_off + 1 .. q2];
+        scan = q2 + 1;
+
+        if (hash.len != 64) continue;
+
+        // 用 hash 作为临时 name (core-restored-<前8位>)
+        // 实际应用中可以保存 hash→name 映射，但 Phase 31 先自动 spawn
+        resetScratch();
+        const hex_off = scratchWrite(hash) orelse continue;
+        const cfg_off = scratchWrite("{}") orelse continue;
+        const name_buf = "core-restored";
+        const name_off = scratchWrite(name_buf) orelse continue;
+
+        const h = plugin_spawn_from_hash(
+            @intCast(name_off),
+            @intCast(name_buf.len),
+            @intCast(cfg_off),
+            2,
+            @intCast(hex_off),
+            64,
+        );
+        if (h > 0) {
+            restored_count += 1;
+            const short_hash = hash[0..8];
+            updateLocalPlugin(short_hash, hash, @intCast(h));
+            addToPublishCache(short_hash, hash, 0);
+            var tmp: [80]u8 = undefined;
+            const m = std.fmt.bufPrint(&tmp, "restored: handle={d} hash={s}...", .{ h, hash[0..8] }) catch "";
+            log(LOG_INFO, m);
+        }
+    }
+
+    var msg: [64]u8 = undefined;
+    const final = std.fmt.bufPrint(&msg, "=== restore done ({d} plugins) ===", .{restored_count}) catch "";
+    log(LOG_INFO, final);
 }
 
 /// 完整热加载演示链 (Phase 28: 零字节搬运版本)
