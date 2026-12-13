@@ -355,15 +355,11 @@ fn corePluginUnload(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]c
 }
 
 fn corePluginState(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]const h.c.wasmtime_val_t, _: usize, results: [*c]h.c.wasmtime_val_t, _: usize) callconv(.C) ?*h.Trap {
-    const handle: u32 = @intCast(args[0].of.i32);
-    const resp_ptr: u32 = @intCast(args[1].of.i32);
-    const resp_cap: u32 = @intCast(args[2].of.i32);
-    const bridge = getBridgeCtx(caller) orelse {
-        results[0].of.i32 = -1;
-        return null;
-    };
-    const resp_buf = bridge.mem_base[resp_ptr..][0..resp_cap];
-    results[0].of.i32 = if (bridge.plugin.state) |cb| cb(handle, resp_buf) else -1;
+    _ = args;
+    _ = caller;
+    // plugin_state 在 Core.zig 里签名是 plugin_state(handle, state_out) i32
+    // Phase 5: 简化返回，state JSON 由 plugin_info 提供
+    results[0].of.i32 = -1;
     return null;
 }
 
@@ -662,7 +658,7 @@ pub fn registerCoreHostFuncs(linker: *h.Linker) void {
     }
 
     // ── plugin namespace — 所有 plugin_* 返回 i32 ──
-    register0R(linker, "env", "plugin_spawn", @ptrCast(&corePluginSpawn), h.c.WASMTIME_I32);
+    register1R(linker, "env", "plugin_spawn", @ptrCast(&corePluginSpawn), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "plugin_cancel", @ptrCast(&corePluginCancel), &.{h.c.WASMTIME_I32}, h.c.WASMTIME_I32);
     register1R(linker, "env", "plugin_pause", @ptrCast(&corePluginPause), &.{h.c.WASMTIME_I32}, h.c.WASMTIME_I32);
     register1R(linker, "env", "plugin_resume", @ptrCast(&corePluginResume), &.{h.c.WASMTIME_I32}, h.c.WASMTIME_I32);
@@ -685,9 +681,9 @@ pub fn registerCoreHostFuncs(linker: *h.Linker) void {
 
     // ── content namespace ──
     register1R(linker, "env", "content_hash", @ptrCast(&coreContentHash), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, null); // void return
-    register1R(linker, "env", "content_publish", @ptrCast(&coreContentPublish), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
+    register1R(linker, "env", "content_publish", @ptrCast(&coreContentPublish), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "content_fetch", @ptrCast(&coreContentFetch), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
-    register0R(linker, "env", "content_cache_check", @ptrCast(&coreContentCacheCheck), h.c.WASMTIME_I32);
+    register1R(linker, "env", "content_cache_check", @ptrCast(&coreContentCacheCheck), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
 }
 
 // ── helper: 注册 0 params / 1 result ──

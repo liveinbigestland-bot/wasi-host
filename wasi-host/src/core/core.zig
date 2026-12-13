@@ -30,7 +30,7 @@ extern fn env_now_ms() i64;
 extern fn env_sleep_ms(ms: i32) void;
 extern fn env_log(level: i32, msg_off: i32, msg_len: i32) void;
 
-extern fn plugin_spawn(wasm_off: i32, wasm_len: i32, name_off: i32, name_len: i32, cfg_off: i32, cfg_len: i32) i32;
+extern fn plugin_spawn(name_off: i32, name_len: i32, cfg_off: i32, cfg_len: i32) i32;
 extern fn plugin_cancel(handle: i32) i32;
 extern fn plugin_pause(handle: i32) i32;
 extern fn plugin_resume(handle: i32) i32;
@@ -241,6 +241,138 @@ export fn core_control(
         const handle = parseInt(params);
         const ok = plugin_unload(@intCast(handle));
         return if (ok == 1) writeResp(resp, "{\"status\":\"ok\"}") else writeResp(resp, "{\"error\":\"not found\"}");
+    }
+
+    // ── plugin_spawn ──
+    if (std.mem.eql(u8, action, "plugin_spawn")) {
+        // params = "name" 或 "name|cfg"
+        if (params_len == 0) return -1;
+        const sep = std.mem.indexOf(u8, params, "|");
+        const name = if (sep) |s| params[0..s] else params;
+        const cfg = if (sep) |s| params[s + 1 ..] else "";
+        const name_off = scratchWrite(name) orelse return -1;
+        const cfg_off = scratchWrite(cfg) orelse return -1;
+        const handle = plugin_spawn(
+            @intCast(name_off),
+            @intCast(name.len),
+            @intCast(cfg_off),
+            @intCast(cfg.len),
+        );
+        var tmp: [64]u8 = undefined;
+        const n = std.fmt.bufPrint(&tmp, "{{\"handle\":{d}}}", .{handle}) catch return -1;
+        return writeResp(resp, n);
+    }
+
+    // ── plugin_state ──
+    if (std.mem.eql(u8, action, "plugin_state")) {
+        const handle = parseInt(params);
+        const n = plugin_state(
+            @intCast(handle),
+            @intCast(@intFromPtr(resp.ptr)),
+        );
+        return n;
+    }
+
+    // ── plugin_info ──
+    if (std.mem.eql(u8, action, "plugin_info")) {
+        const handle = parseInt(params);
+        const n = plugin_info(
+            @intCast(handle),
+            @intCast(@intFromPtr(resp.ptr)),
+            @intCast(resp.len),
+        );
+        return n;
+    }
+
+    // ── fs_exists ──
+    if (std.mem.eql(u8, action, "fs_exists")) {
+        if (params_len == 0) return -1;
+        const n = fs_exists(
+            @intCast(@intFromPtr(params.ptr)),
+            @intCast(params.len),
+        );
+        const ok = n == 1;
+        return if (ok) writeResp(resp, "{\"exists\":true}") else writeResp(resp, "{\"exists\":false}");
+    }
+
+    // ── fs_read ──
+    if (std.mem.eql(u8, action, "fs_read")) {
+        // params = path（resp 作为 read buf）
+        if (params_len == 0) return -1;
+        const n = fs_read(
+            @intCast(@intFromPtr(params.ptr)),
+            @intCast(params.len),
+            @intCast(@intFromPtr(resp.ptr)),
+            @intCast(resp.len),
+        );
+        return n;
+    }
+
+    // ── fs_write ──
+    if (std.mem.eql(u8, action, "fs_write")) {
+        // params = "path|data"
+        if (params_len == 0) return -1;
+        const sep = std.mem.indexOf(u8, params, "|") orelse return -1;
+        const path = params[0..sep];
+        const data = params[sep + 1 ..];
+        const n = fs_write(
+            @intCast(@intFromPtr(path.ptr)),
+            @intCast(path.len),
+            @intCast(@intFromPtr(data.ptr)),
+            @intCast(data.len),
+        );
+        return n;
+    }
+
+    // ── fs_list_dir ──
+    if (std.mem.eql(u8, action, "fs_list_dir")) {
+        if (params_len == 0) return -1;
+        const n = fs_list_dir(
+            @intCast(@intFromPtr(params.ptr)),
+            @intCast(params.len),
+            @intCast(@intFromPtr(resp.ptr)),
+            @intCast(resp.len),
+        );
+        return n;
+    }
+
+    // ── content_publish ──
+    if (std.mem.eql(u8, action, "content_publish")) {
+        // params = "key|value"
+        if (params_len == 0) return -1;
+        const sep = std.mem.indexOf(u8, params, "|") orelse return -1;
+        const key = params[0..sep];
+        const val = params[sep + 1 ..];
+        const ok = content_publish(
+            @intCast(@intFromPtr(key.ptr)),
+            @intCast(key.len),
+            @intCast(@intFromPtr(val.ptr)),
+            @intCast(val.len),
+        );
+        return if (ok == 1) writeResp(resp, "{\"status\":\"ok\"}") else writeResp(resp, "{\"error\":\"publish failed\"}");
+    }
+
+    // ── content_fetch ──
+    if (std.mem.eql(u8, action, "content_fetch")) {
+        if (params_len == 0) return -1;
+        const n = content_fetch(
+            @intCast(@intFromPtr(params.ptr)),
+            @intCast(params.len),
+            @intCast(@intFromPtr(resp.ptr)),
+            @intCast(resp.len),
+        );
+        return n;
+    }
+
+    // ── content_cache_check ──
+    if (std.mem.eql(u8, action, "content_cache_check")) {
+        if (params_len == 0) return -1;
+        const n = content_cache_check(
+            @intCast(@intFromPtr(params.ptr)),
+            @intCast(params.len),
+        );
+        const found = n == 1;
+        return if (found) writeResp(resp, "{\"cached\":true}") else writeResp(resp, "{\"cached\":false}");
     }
 
     // 未知 action

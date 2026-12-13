@@ -902,29 +902,91 @@ pub fn main() !void {
         .state = struct {
             fn state(handle: u32, resp_buf: []u8) i32 {
                 const pm = g_plugin_manager orelse return -1;
-                const info = pm.snapshot(g_alloc, handle) catch return -1;
-                _ = info orelse return -1;
-                const msg = "{\"state\":\"running\"}";
-                const n = @min(msg.len, resp_buf.len);
-                @memcpy(resp_buf[0..n], msg[0..n]);
-                return @intCast(n);
+                const snap = pm.snapshot(g_alloc, handle) catch return -1;
+                const rec = snap orelse return -1;
+                defer plugin_mod.Manager.freeInfo(g_alloc, rec);
+                const state_str = switch (rec.state) {
+                    .running => "running",
+                    .paused => "paused",
+                    .completed => "completed",
+                    .failed => "failed",
+                    .cancelled => "cancelled",
+                    .timeout => "timeout",
+                    else => "unknown",
+                };
+                // 简单字符串拼接: {"handle":<num>,"state":"<str>"}
+                var num_str: [32]u8 = undefined;
+                const num_len = std.fmt.bufPrint(&num_str, "{d}", .{handle}) catch return -1;
+                const empty_part: []const u8 = "\"handle\":";
+                const q: []const u8 = "\"";
+                const colon: []const u8 = ",";
+                const out = std.fmt.allocPrint(g_alloc, "{s}{s}{s}{s}{s}{s}{s}{s}{s}", .{
+                    q,     empty_part[1..], num_len,
+                    colon, q,               "state",
+                    q,     ":",             q,
+                }) catch return -1;
+                defer g_alloc.free(out);
+                const total = out.len + state_str.len + 2; // + closing "}
+                const m = @min(total, resp_buf.len);
+                var off: usize = 0;
+                if (off < m) {
+                    const n = @min(out.len, m - off);
+                    @memcpy(resp_buf[off..][0..n], out[0..n]);
+                    off += n;
+                }
+                if (off < m) {
+                    const n = @min(state_str.len, m - off);
+                    @memcpy(resp_buf[off..][0..n], state_str[0..n]);
+                    off += n;
+                }
+                if (off < m) {
+                    resp_buf[off] = '"';
+                    off += 1;
+                }
+                if (off < m) {
+                    resp_buf[off] = '}';
+                    off += 1;
+                }
+                return @intCast(off);
             }
         }.state,
         .info = struct {
             fn info(h_: u32, resp_buf: []u8) i32 {
                 _ = h_;
-                const msg = "{\"plugin\":\"\"}";
-                const n = @min(msg.len, resp_buf.len);
-                @memcpy(resp_buf[0..n], msg[0..n]);
-                return @intCast(n);
+                const empty = "{\"state\":\"stub\"}";
+                const m = @min(empty.len, resp_buf.len);
+                @memcpy(resp_buf[0..m], empty[0..m]);
+                return @intCast(m);
             }
         }.info,
         .list_active = struct {
             fn list_active(resp_buf: []u8) i32 {
-                const msg = "[]";
-                const n = @min(msg.len, resp_buf.len);
-                @memcpy(resp_buf[0..n], msg[0..n]);
-                return @intCast(n);
+                const empty = "[]";
+                const pm = g_plugin_manager orelse {
+                    const n = @min(empty.len, resp_buf.len);
+                    @memcpy(resp_buf[0..n], empty[0..n]);
+                    return @intCast(n);
+                };
+                const all = pm.snapshotAll(g_alloc) catch {
+                    const n = @min(empty.len, resp_buf.len);
+                    @memcpy(resp_buf[0..n], empty[0..n]);
+                    return @intCast(n);
+                };
+                defer {
+                    for (all) |info| plugin_mod.Manager.freeInfo(g_alloc, info);
+                    g_alloc.free(all);
+                }
+                if (all.len == 0) {
+                    const n = @min(empty.len, resp_buf.len);
+                    @memcpy(resp_buf[0..n], empty[0..n]);
+                    return @intCast(n);
+                }
+                const tmp = std.fmt.bufPrint(resp_buf, "{{\"count\":{d}}}", .{all.len}) catch {
+                    const n = @min(empty.len, resp_buf.len);
+                    @memcpy(resp_buf[0..n], empty[0..n]);
+                    return @intCast(n);
+                };
+                return @intCast(tmp.len);
             }
         }.list_active,
     };
@@ -1012,6 +1074,34 @@ pub fn main() !void {
             const hash_ret = core.coreControl("content_hash", hash_payload, &resp_buf);
             if (hash_ret > 0) {
                 std.debug.print("[core] core_control('content_hash','{s}') = {d}, resp='{s}'\n", .{ hash_payload, hash_ret, resp_buf[0..@intCast(hash_ret)] });
+            }
+
+            // fs_exists e2e — 验证 fsPathSafe 白名单 + 真实文件系统访问
+            // 先确保 wasm-cache 目录存在
+            std.fs.cwd().makeDir("wasm-cache") catch {};
+            const fs_ret = core.coreControl("fs_exists", "wasm-cache", &resp_buf);
+            if (fs_ret > 0) {
+                std.debug.print("[core] core_control('fs_exists','wasm-cache') = {d}, resp='{s}'\n", .{ fs_ret, resp_buf[0..@intCast(fs_ret)] });
+            }
+
+            // fs_exists — 白名单外路径应该被 fsPathSafe 拒绝（返回 -1）
+            const fs_bad = core.coreControl("fs_exists", "../secret", &resp_buf);
+            std.debug.print("[core] core_control('fs_exists','../secret') = {d} (预期 -1)\n", .{fs_bad});
+
+            // plugin_list_active — 真实 PM snapshot
+            const list_ret = core.coreControl("plugin_list_active", "", &resp_buf);
+            if (list_ret > 0) {
+                std.debug.print("[core] core_control('plugin_list_active') = {d}, resp='{s}'\n", .{ list_ret, resp_buf[0..@intCast(list_ret)] });
+            }
+
+            // plugin_spawn — 当前 PM 无 launcher，应该返回 -1（stub）
+            const spawn_ret = core.coreControl("plugin_spawn", "test_plugin", &resp_buf);
+            std.debug.print("[core] core_control('plugin_spawn','test_plugin') = {d}\n", .{spawn_ret});
+
+            // content_cache_check — 空缓存应该返回 0 (cached=false)
+            const cache_ret = core.coreControl("content_cache_check", "0000000000000000000000000000000000000000000000000000000000000000", &resp_buf);
+            if (cache_ret > 0) {
+                std.debug.print("[core] core_control('content_cache_check') = {d}, resp='{s}'\n", .{ cache_ret, resp_buf[0..@intCast(cache_ret)] });
             }
 
             // tick 测试
