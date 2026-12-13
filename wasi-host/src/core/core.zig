@@ -100,6 +100,94 @@ var g_peer_ids: [MAX_PEERS][MAX_PEER_ID_LEN]u8 = undefined;
 var g_peer_id_lens: [MAX_PEERS]u8 = undefined;
 var g_peer_id_count: u8 = 0;
 
+// 本地插件 registry 缓存: Core 已知的插件 name → hash 映射
+// 每次热加载成功后更新，用于版本冲突检测
+const MAX_LOCAL_PLUGINS = 16;
+const MAX_PLUGIN_NAME_LEN = 64;
+const MAX_PLUGIN_HASH_LEN = 64;
+var g_local_plugin_names: [MAX_LOCAL_PLUGINS][MAX_PLUGIN_NAME_LEN]u8 = undefined;
+var g_local_plugin_name_lens: [MAX_LOCAL_PLUGINS]u8 = undefined;
+var g_local_plugin_hashes: [MAX_LOCAL_PLUGINS][MAX_PLUGIN_HASH_LEN]u8 = undefined;
+var g_local_plugin_hash_lens: [MAX_LOCAL_PLUGINS]u8 = undefined;
+var g_local_plugin_handles: [MAX_LOCAL_PLUGINS]u32 = undefined;
+var g_local_plugin_count: u8 = 0;
+
+/// 记录一个本地插件: name + hash + handle
+fn updateLocalPlugin(name: []const u8, hash: []const u8, handle: u32) void {
+    // 先查是否已存在同名 → 更新
+    var i: usize = 0;
+    while (i < g_local_plugin_count) : (i += 1) {
+        const existing_name = g_local_plugin_names[i][0..g_local_plugin_name_lens[i]];
+        if (std.mem.eql(u8, existing_name, name)) {
+            // 同名 → 更新 hash + handle
+            if (hash.len <= MAX_PLUGIN_HASH_LEN) {
+                @memcpy(g_local_plugin_hashes[i][0..hash.len], hash);
+                g_local_plugin_hash_lens[i] = @intCast(hash.len);
+            }
+            g_local_plugin_handles[i] = handle;
+            return;
+        }
+    }
+    // 新插件 → 追加
+    if (g_local_plugin_count < MAX_LOCAL_PLUGINS) {
+        const idx = g_local_plugin_count;
+        if (name.len <= MAX_PLUGIN_NAME_LEN) {
+            @memcpy(g_local_plugin_names[idx][0..name.len], name);
+            g_local_plugin_name_lens[idx] = @intCast(name.len);
+        }
+        if (hash.len <= MAX_PLUGIN_HASH_LEN) {
+            @memcpy(g_local_plugin_hashes[idx][0..hash.len], hash);
+            g_local_plugin_hash_lens[idx] = @intCast(hash.len);
+        }
+        g_local_plugin_handles[idx] = handle;
+        g_local_plugin_count += 1;
+    }
+}
+
+/// 查本地插件 hash — 用于版本对比
+fn getLocalPluginHash(name: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i < g_local_plugin_count) : (i += 1) {
+        const n = g_local_plugin_names[i][0..g_local_plugin_name_lens[i]];
+        if (std.mem.eql(u8, n, name)) {
+            return g_local_plugin_hashes[i][0..g_local_plugin_hash_lens[i]];
+        }
+    }
+    return null;
+}
+
+/// 查本地插件 handle — 版本切换时 unload 旧实例
+fn getLocalPluginHandle(name: []const u8) ?u32 {
+    var i: usize = 0;
+    while (i < g_local_plugin_count) : (i += 1) {
+        const n = g_local_plugin_names[i][0..g_local_plugin_name_lens[i]];
+        if (std.mem.eql(u8, n, name)) {
+            return g_local_plugin_handles[i];
+        }
+    }
+    return null;
+}
+
+/// 删除本地插件缓存条目
+fn removeLocalPlugin(name: []const u8) void {
+    var i: usize = 0;
+    while (i < g_local_plugin_count) : (i += 1) {
+        const n = g_local_plugin_names[i][0..g_local_plugin_name_lens[i]];
+        if (std.mem.eql(u8, n, name)) {
+            // 移到末尾，减少数组
+            if (i < g_local_plugin_count - 1) {
+                g_local_plugin_names[i] = g_local_plugin_names[g_local_plugin_count - 1];
+                g_local_plugin_name_lens[i] = g_local_plugin_name_lens[g_local_plugin_count - 1];
+                g_local_plugin_hashes[i] = g_local_plugin_hashes[g_local_plugin_count - 1];
+                g_local_plugin_hash_lens[i] = g_local_plugin_hash_lens[g_local_plugin_count - 1];
+                g_local_plugin_handles[i] = g_local_plugin_handles[g_local_plugin_count - 1];
+            }
+            g_local_plugin_count -= 1;
+            return;
+        }
+    }
+}
+
 fn emitCmd(cmd_json: []const u8) void {
     if (cmd_json.len == 0 or cmd_json.len > MAX_CMD_LEN) return;
     g_cmd_buf[g_cmd_head] = [_]u8{0} ** MAX_CMD_LEN;
@@ -739,45 +827,103 @@ fn discoverPeerRegistry(resp: []u8) i32 {
             if (scan >= get_resp_bytes.len) break;
         }
 
-        // 尝试 spawn 第一个 plugin（演示用）
-        if (plugin_count > 0) {
-            const name = extractNameAt(get_resp_bytes, 0) orelse continue;
-            const hash = extractHashAt(get_resp_bytes, 0) orelse continue;
-            if (name.len > 0 and hash.len > 0) {
-                var msg: [80]u8 = undefined;
-                const m = std.fmt.bufPrint(&msg, "discover_peer spawn {s} from {s}", .{ name, peer_id }) catch "";
-                log(LOG_INFO, m);
+        // 遍历远端 peer 的所有 plugins，检查版本冲突
+        var new_versions: u8 = 0;
+        var version_switches: u8 = 0;
+        var pi2: u8 = 0;
+        while (pi2 < plugin_count and pi2 < MAX_LOCAL_PLUGINS) : (pi2 += 1) {
+            const name = extractNameAt(get_resp_bytes, pi2) orelse continue;
+            const hash = extractHashAt(get_resp_bytes, pi2) orelse continue;
+            if (name.len == 0 or hash.len == 0) continue;
 
-                var wasm_key: [64]u8 = undefined;
-                var wk_pos: usize = 0;
-                const wk_pre = "wasm/v1/";
-                if (wk_pre.len + hash.len <= wasm_key.len) {
-                    @memcpy(wasm_key[wk_pos..][0..wk_pre.len], wk_pre);
-                    wk_pos += wk_pre.len;
-                    @memcpy(wasm_key[wk_pos..][0..hash.len], hash);
-                    wk_pos += hash.len;
+            // 版本冲突检测
+            var is_switch = false;
+            const hash_slice: []const u8 = &hash;
+            if (getLocalPluginHash(name)) |local_hash| {
+                if (!std.mem.eql(u8, local_hash, hash_slice)) {
+                    // 同名不同 hash → 版本冲突！
+                    is_switch = true;
+                } else {
+                    // 同名同 hash → 已安装，跳过
+                    continue;
                 }
-                const wk_s = wasm_key[0..wk_pos];
-                const wk_off = scratchWrite(wk_s) orelse continue;
+            }
 
-                var fetch_resp: [1024 * 1024]u8 = undefined;
-                const fetch_off = scratchWrite(&fetch_resp) orelse continue;
-                const fetch_len = content_fetch(wk_off, @intCast(wk_s.len), fetch_off, @intCast(fetch_resp.len));
-                if (fetch_len > 0) {
-                    const bytes_off = fetch_off;
-                    const bytes_len: i32 = fetch_len;
-                    var cfg_buf: [32]u8 = undefined;
-                    @memcpy(cfg_buf[0..2], "{}");
-                    const cfg_off = scratchWrite(cfg_buf[0..2]) orelse continue;
-                    const h = plugin_spawn(scratchWrite(name) orelse continue, @intCast(name.len), cfg_off, 2, bytes_off, @intCast(bytes_len));
-                    if (h > 0) {
-                        spawned_count += 1;
-                        // emitCmd: {"cmd":"discover_spawned","peer":"xxx","plugin":"xxx","handle":N}
-                        var cmd: [MAX_CMD_LEN]u8 = undefined;
-                        var cp: usize = 0;
-                        cp += (std.fmt.bufPrint(cmd[cp..], "{{\"cmd\":\"discover_spawned\",\"peer\":\"{s}\",\"plugin\":\"{s}\",\"handle\":{d}}}", .{ peer_id, name, h }) catch "").len;
-                        emitCmd(cmd[0..cp]);
+            // 版本切换: 先 unload 旧实例
+            if (is_switch) {
+                const old_handle = getLocalPluginHandle(name) orelse 0;
+                if (old_handle > 0) {
+                    var msg: [80]u8 = undefined;
+                    const m = std.fmt.bufPrint(&msg, "version switch {s} handle={d}→new", .{ name, old_handle }) catch "";
+                    log(LOG_WARN, m);
+                    _ = plugin_unload(@intCast(old_handle));
+                    removeLocalPlugin(name);
+                }
+                version_switches += 1;
+            } else {
+                new_versions += 1;
+            }
+
+            // 走完整热加载: content_fetch → plugin_spawn(bytes)
+            var wasm_key: [64]u8 = undefined;
+            var wk_pos: usize = 0;
+            const wk_pre = "wasm/v1/";
+            if (wk_pre.len + hash.len <= wasm_key.len) {
+                @memcpy(wasm_key[wk_pos..][0..wk_pre.len], wk_pre);
+                wk_pos += wk_pre.len;
+                @memcpy(wasm_key[wk_pos..][0..hash.len], hash);
+                wk_pos += hash.len;
+            }
+            const wk_s = wasm_key[0..wk_pos];
+            const wk_off = scratchWrite(wk_s) orelse continue;
+
+            var fetch_resp: [1024 * 1024]u8 = undefined;
+            const fetch_off = scratchWrite(&fetch_resp) orelse continue;
+            const fetch_len = content_fetch(wk_off, @intCast(wk_s.len), fetch_off, @intCast(fetch_resp.len));
+            if (fetch_len > 0) {
+                const bytes_off = fetch_off;
+                const bytes_len: i32 = fetch_len;
+                var cfg_buf: [32]u8 = undefined;
+                @memcpy(cfg_buf[0..2], "{}");
+                const cfg_off = scratchWrite(cfg_buf[0..2]) orelse continue;
+                const h = plugin_spawn(scratchWrite(name) orelse continue, @intCast(name.len), cfg_off, 2, bytes_off, @intCast(bytes_len));
+                if (h > 0) {
+                    spawned_count += 1;
+                    updateLocalPlugin(name, hash_slice, @intCast(h));
+                    var cmd: [MAX_CMD_LEN]u8 = undefined;
+                    var cp: usize = 0;
+                    if (is_switch) {
+                        const p1 = "{\"cmd\":\"version_switched\",\"peer\":\"";
+                        @memcpy(cmd[cp..][0..p1.len], p1);
+                        cp += p1.len;
+                        @memcpy(cmd[cp..][0..peer_id.len], peer_id);
+                        cp += peer_id.len;
+                        const p2 = "\",\"plugin\":\"";
+                        @memcpy(cmd[cp..][0..p2.len], p2);
+                        cp += p2.len;
+                        @memcpy(cmd[cp..][0..name.len], name);
+                        cp += name.len;
+                        const p3 = "\"}";
+                        @memcpy(cmd[cp..][0..p3.len], p3);
+                        cp += p3.len;
+                    } else {
+                        const p1 = "{\"cmd\":\"discover_spawned\",\"peer\":\"";
+                        @memcpy(cmd[cp..][0..p1.len], p1);
+                        cp += p1.len;
+                        @memcpy(cmd[cp..][0..peer_id.len], peer_id);
+                        cp += peer_id.len;
+                        const p2 = "\",\"plugin\":\"";
+                        @memcpy(cmd[cp..][0..p2.len], p2);
+                        cp += p2.len;
+                        @memcpy(cmd[cp..][0..name.len], name);
+                        cp += name.len;
+                        const p3 = "\",\"handle\":";
+                        @memcpy(cmd[cp..][0..p3.len], p3);
+                        cp += p3.len;
+                        const hp = std.fmt.bufPrint(cmd[cp..], "{d}}}", .{h}) catch "";
+                        cp += hp.len;
                     }
+                    emitCmd(cmd[0..cp]);
                 }
             }
         }
@@ -890,6 +1036,9 @@ fn runHotreloadDemo() void {
             wasm_off,
             wasm_len,
         );
+        // 把 spawn 的插件记入本地 registry 缓存 — 版本对比的基础
+        const hash_slice_hd: []const u8 = &hash;
+        updateLocalPlugin(name, hash_slice_hd, @intCast(handle));
         var tmp: [64]u8 = undefined;
         const n = std.fmt.bufPrint(&tmp, "hotreload: spawn handle={d}", .{handle}) catch break;
         log(LOG_INFO, n);
