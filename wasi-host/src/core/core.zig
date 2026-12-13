@@ -73,6 +73,10 @@ var g_tick_count: u64 = 0;
 var g_last_tick_ms: i64 = 0;
 var g_hotreload_triggered: bool = false; // 防止重复触发热加载
 var g_reload_hex_index: u32 = 0; // registry 遍历下标
+var g_event_count: u64 = 0; // 收到的事件总数
+var g_respawn_total: u32 = 0; // 累计 respawn 次数
+var g_unload_total: u32 = 0; // 累计 unload 次数
+var g_last_heartbeat_ms: i64 = 0; // Core 更新的心跳时间戳（原生壳可以读）
 
 // respawn 计数器: handle → 已 respawn 次数 (超过 3 次就放弃)
 var g_respawn_counts: [64]u8 = undefined;
@@ -500,6 +504,17 @@ export fn core_control(
         return writeResp(resp, n);
     }
 
+    // ── core_metrics: Core 自监控状态 ──
+    if (std.mem.eql(u8, action, "core_metrics")) {
+        const now_ms = env_now_ms();
+        var tmp: [128]u8 = undefined;
+        const n = std.fmt.bufPrint(&tmp, "{{\"tick_count\":{d},\"events\":{d},\"respawns\":{d},\"unloads\":{d},\"last_heartbeat\":{d},\"now\":{d}}}", .{
+            g_tick_count,        g_event_count, g_respawn_total, g_unload_total,
+            g_last_heartbeat_ms, now_ms,
+        }) catch return -1;
+        return writeResp(resp, n);
+    }
+
     // 未知 action
     return writeResp(resp, "{\"error\":\"unknown action\"}");
 }
@@ -549,6 +564,7 @@ export fn core_tick() void {
     g_tick_count += 1;
 
     const now_ms = env_now_ms();
+    g_last_heartbeat_ms = now_ms; // 更新心跳！让原生壳知道 Core 活着
 
     // 每秒打一条 alive log
     if (g_tick_count % 50 == 0) {
@@ -666,6 +682,8 @@ export fn core_deinit() void {
 
 export fn on_event(event_type: u32, data_ptr: [*]const u8, data_len: u32) void {
     if (!g_initialized) return;
+    g_event_count += 1;
+    g_last_heartbeat_ms = env_now_ms();
     const data = if (data_len > 0) data_ptr[0..data_len] else "";
     switch (event_type) {
         1 => log(LOG_INFO, "sidecar_ready"),
@@ -705,6 +723,7 @@ fn autoUnload(json: []const u8) void {
     const handle = extractHandle(json);
     if (handle <= 0) return;
     resetScratch();
+    g_unload_total += 1;
     const msg = std.fmt.bufPrint(&g_scratch, "auto_unload handle={d}", .{handle}) catch "auto_unload";
     log(LOG_INFO, msg);
     _ = plugin_unload(@intCast(handle));
@@ -725,17 +744,18 @@ fn smartHandleEvent(json: []const u8, kind: FailureKind) void {
         };
         const res = plugin_respawn(@intCast(handle), cfg_off, 2);
         resetScratch();
+        g_respawn_total += 1;
         const msg = std.fmt.bufPrint(&g_scratch, "respawn handle={d} attempt={d}→new={d}", .{ handle, count, res }) catch "";
         log(LOG_WARN, msg);
-        // 注意: respawn 成功后 handle 变了（新实例新 handle），旧计数器可以清理
     } else {
         // 超过 3 次 → 放弃，unload
         resetScratch();
+        g_unload_total += 1;
         const msg = std.fmt.bufPrint(&g_scratch, "give up respawn handle={d} (3x), unload", .{handle}) catch "";
         log(LOG_ERROR, msg);
         _ = plugin_unload(@intCast(handle));
     }
-    _ = kind; // suppress unused
+    _ = kind;
 }
 
 export fn on_timer(timer_id: u32, cookie: u64) void {

@@ -1364,6 +1364,12 @@ pub fn main() !void {
                 std.debug.print("[core] core_control('content_cache_list') = {d}, resp='{s}'\n", .{ cache_list_ret, resp_buf[0..@intCast(cache_list_ret)] });
             }
 
+            // core_metrics — Core 自监控状态
+            const metrics_ret = core.coreControl("core_metrics", "", &resp_buf);
+            if (metrics_ret > 0) {
+                std.debug.print("[core] core_control('core_metrics') = {d}, resp='{s}'\n", .{ metrics_ret, resp_buf[0..@intCast(metrics_ret)] });
+            }
+
             // dht_node_info — 无 sidecar → graceful fallback JSON
             const ni_ret = core.coreControl("dht_node_info", "", &resp_buf);
             if (ni_ret > 0) {
@@ -1522,6 +1528,7 @@ pub fn main() !void {
         const start_ns = std.time.nanoTimestamp();
         var last_timer_ns: i128 = start_ns;
         var last_pm_poll_ns: i128 = start_ns;
+        var last_metrics_ns: i128 = start_ns;
         var last_disc_state = g_disc != null;
         // 跟踪 PM 实例上次看到的状态
         var seen_states = std.AutoHashMap(u64, plugin_mod.State).init(g_alloc);
@@ -1644,6 +1651,16 @@ pub fn main() !void {
                                 }
                             }
                         }
+                    }
+                }
+
+                // ── Core 自监控 metrics (每 15s) ──
+                if (now - last_metrics_ns >= 15 * std.time.ns_per_s) {
+                    last_metrics_ns = now;
+                    var mbuf: [256]u8 = undefined;
+                    const mret = core.coreControl("core_metrics", "", &mbuf);
+                    if (mret > 0) {
+                        std.debug.print("[core:metrics] {s}\n", .{mbuf[0..@intCast(mret)]});
                     }
                 }
             }
