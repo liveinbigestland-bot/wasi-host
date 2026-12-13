@@ -914,39 +914,42 @@ pub fn main() !void {
     // ── Plugin vtable 填充 ──
     bridge_ctx.plugin = .{
         .spawn = struct {
-            fn spawn(name_: []const u8, cfg_: []const u8) i32 {
+            fn spawn(name_: []const u8, cfg_: []const u8, wasm_bytes: []const u8) i32 {
                 const pm = g_plugin_manager orelse return -1;
-                // 1. 尝试多个路径找 wasm
-                const paths: [3][]const u8 = [3][]const u8{
-                    std.fmt.allocPrint(g_alloc, "zig-out/plugins/{s}.wasm", .{name_}) catch return -1,
-                    std.fmt.allocPrint(g_alloc, "plug/{s}.wasm", .{name_}) catch return -1,
-                    std.fmt.allocPrint(g_alloc, "plugins/{s}.wasm", .{name_}) catch return -1,
-                };
-                // 简化 for：找到第一个存在的就用它
-                var target: []const u8 = "";
-                for (paths) |p| {
-                    const f = std.fs.cwd().openFile(p, .{}) catch continue;
-                    f.close();
-                    target = p;
-                    break;
-                }
-                // 用完释放前两个没用到的 + 最后释放 target
-                var bytes_owned = false;
-                var bytes: []u8 = "";
-                if (target.len > 0) {
+
+                // 1. 拿 wasm bytes：有传 → 直接用；没传 → 从文件路径 fallback
+                var owned_bytes: ?[]u8 = null;
+                var bytes: []const u8 = wasm_bytes;
+
+                if (wasm_bytes.len == 0) {
+                    // 文件 fallback（Phase 6 遗留路径）
+                    const paths: [3][]const u8 = [3][]const u8{
+                        std.fmt.allocPrint(g_alloc, "zig-out/plugins/{s}.wasm", .{name_}) catch return -1,
+                        std.fmt.allocPrint(g_alloc, "plug/{s}.wasm", .{name_}) catch return -1,
+                        std.fmt.allocPrint(g_alloc, "plugins/{s}.wasm", .{name_}) catch return -1,
+                    };
+                    var target: []const u8 = "";
+                    for (paths) |p| {
+                        const f = std.fs.cwd().openFile(p, .{}) catch continue;
+                        f.close();
+                        target = p;
+                        break;
+                    }
+                    for (paths) |p| g_alloc.free(p);
+                    if (target.len == 0) return -1;
                     const file = std.fs.cwd().openFile(target, .{}) catch return -1;
                     defer file.close();
-                    bytes = file.readToEndAlloc(g_alloc, 1024 * 1024 * 10) catch return -1;
-                    bytes_owned = true;
+                    const b = file.readToEndAlloc(g_alloc, 1024 * 1024 * 10) catch return -1;
+                    owned_bytes = b;
+                    bytes = b;
                 }
-                for (paths) |p| g_alloc.free(p);
-                if (!bytes_owned) return -1;
+                defer if (owned_bytes) |b| g_alloc.free(b);
 
                 // 2. 解析 cfg JSON（可选）
                 var cfg_snap = plugin_mod.ConfigSnapshot{};
                 if (cfg_.len > 0) {
                     var p = std.json.parseFromSlice(std.json.Value, g_alloc, cfg_, .{}) catch {
-                        return -1; // JSON parse 失败直接放弃，不用默认值尝试
+                        return -1;
                     };
                     defer p.deinit();
                     const root = p.value.object;

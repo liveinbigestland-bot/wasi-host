@@ -30,7 +30,7 @@ extern fn env_now_ms() i64;
 extern fn env_sleep_ms(ms: i32) void;
 extern fn env_log(level: i32, msg_off: i32, msg_len: i32) void;
 
-extern fn plugin_spawn(name_off: i32, name_len: i32, cfg_off: i32, cfg_len: i32) i32;
+extern fn plugin_spawn(name_off: i32, name_len: i32, cfg_off: i32, cfg_len: i32, bytes_off: i32, bytes_len: i32) i32;
 extern fn plugin_cancel(handle: i32) i32;
 extern fn plugin_pause(handle: i32) i32;
 extern fn plugin_resume(handle: i32) i32;
@@ -245,18 +245,48 @@ export fn core_control(
 
     // ── plugin_spawn ──
     if (std.mem.eql(u8, action, "plugin_spawn")) {
-        // params = "name" 或 "name|cfg"
+        // params = "name" 或 "name|cfg" 或 "name|cfg|wasm_key"（用 content_fetch 从 DHT 拉 bytes）
         if (params_len == 0) return -1;
-        const sep = std.mem.indexOf(u8, params, "|");
-        const name = if (sep) |s| params[0..s] else params;
-        const cfg = if (sep) |s| params[s + 1 ..] else "";
+        const sep1 = std.mem.indexOf(u8, params, "|");
+        const name = if (sep1) |s| params[0..s] else params;
+        const after1 = if (sep1) |s| params[s + 1 ..] else "";
+        const sep2 = std.mem.indexOf(u8, after1, "|");
+        const cfg = if (sep2) |s| after1[0..s] else after1;
+        const wasm_key = if (sep2) |s| after1[s + 1 ..] else "";
         const name_off = scratchWrite(name) orelse return -1;
         const cfg_off = scratchWrite(cfg) orelse return -1;
+
+        var bytes_off: i32 = 0;
+        var bytes_len: i32 = 0;
+
+        if (wasm_key.len > 0) {
+            // 模式 1: "name|cfg|wasm_key" — 用 content_fetch 拿 bytes
+            const key_off = scratchWrite(wasm_key) orelse return -1;
+            const cap: i32 = 8 * 1024 * 1024; // 8MB
+            bytes_off = scratchAlloc(@intCast(cap)) orelse return -1;
+            const fetched = content_fetch(
+                @intCast(key_off),
+                @intCast(wasm_key.len),
+                bytes_off,
+                cap,
+            );
+            if (fetched > 0) {
+                bytes_len = fetched;
+                log(LOG_INFO, "plugin_spawn: loaded wasm from DHT");
+            } else {
+                log(LOG_WARN, "plugin_spawn: content_fetch failed, fallback to file");
+                bytes_off = 0;
+                bytes_len = 0;
+            }
+        }
+
         const handle = plugin_spawn(
             @intCast(name_off),
             @intCast(name.len),
             @intCast(cfg_off),
             @intCast(cfg.len),
+            bytes_off,
+            bytes_len,
         );
         var tmp: [64]u8 = undefined;
         const n = std.fmt.bufPrint(&tmp, "{{\"handle\":{d}}}", .{handle}) catch return -1;

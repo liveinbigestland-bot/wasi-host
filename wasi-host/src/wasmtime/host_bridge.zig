@@ -304,13 +304,16 @@ fn corePluginSpawn(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]co
     const name_len: u32 = @intCast(args[1].of.i32);
     const cfg_ptr: u32 = @intCast(args[2].of.i32);
     const cfg_len: u32 = @intCast(args[3].of.i32);
+    const bytes_ptr: u32 = @intCast(args[4].of.i32);
+    const bytes_len: u32 = @intCast(args[5].of.i32);
     const bridge = getBridgeCtx(caller) orelse {
         results[0].of.i32 = -1;
         return null;
     };
     const name = readWasmMem(caller, name_ptr, name_len);
     const cfg = readWasmMem(caller, cfg_ptr, cfg_len);
-    results[0].of.i32 = if (bridge.plugin.spawn) |cb| cb(name, cfg) else -1;
+    const bytes = if (bytes_len > 0) readWasmMem(caller, bytes_ptr, bytes_len) else "";
+    results[0].of.i32 = if (bridge.plugin.spawn) |cb| cb(name, cfg, bytes) else -1;
     return null;
 }
 
@@ -658,7 +661,7 @@ pub fn registerCoreHostFuncs(linker: *h.Linker) void {
     }
 
     // ── plugin namespace — 所有 plugin_* 返回 i32 ──
-    register1R(linker, "env", "plugin_spawn", @ptrCast(&corePluginSpawn), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
+    register1R(linker, "env", "plugin_spawn", @ptrCast(&corePluginSpawn), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "plugin_cancel", @ptrCast(&corePluginCancel), &.{h.c.WASMTIME_I32}, h.c.WASMTIME_I32);
     register1R(linker, "env", "plugin_pause", @ptrCast(&corePluginPause), &.{h.c.WASMTIME_I32}, h.c.WASMTIME_I32);
     register1R(linker, "env", "plugin_resume", @ptrCast(&corePluginResume), &.{h.c.WASMTIME_I32}, h.c.WASMTIME_I32);

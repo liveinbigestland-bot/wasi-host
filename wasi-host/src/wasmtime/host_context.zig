@@ -22,8 +22,8 @@ pub const DhtVTable = struct {
 };
 
 pub const PluginVTable = struct {
-    /// plugin_spawn: 启动插件实例。返回 handle (>0)，-1 表示失败
-    spawn: ?*const fn (name: []const u8, cfg: []const u8) i32 = null,
+    /// plugin_spawn: 启动插件实例。bytes_len>0 → PM.startFromBytes；bytes_len=0 → 从文件按 name 加载。返回 handle (>0)，-1 表示失败
+    spawn: ?*const fn (name: []const u8, cfg: []const u8, bytes: []const u8) i32 = null,
     plugin_cancel: ?*const fn (handle: u32) i32 = null,
     plugin_pause: ?*const fn (handle: u32) i32 = null,
     plugin_resume: ?*const fn (handle: u32) i32 = null,
