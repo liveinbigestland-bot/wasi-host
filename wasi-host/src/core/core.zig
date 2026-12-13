@@ -93,6 +93,13 @@ var g_cmd_len: [MAX_CMD_COUNT]u8 = undefined; // 每条命令实际长度
 var g_cmd_head: u8 = 0; // 下一个写入位置
 var g_cmd_tail: u8 = 0; // 下一个读取位置
 
+// 远端 peer_ids 列表（最多 8 个）
+const MAX_PEERS = 8;
+const MAX_PEER_ID_LEN = 64;
+var g_peer_ids: [MAX_PEERS][MAX_PEER_ID_LEN]u8 = undefined;
+var g_peer_id_lens: [MAX_PEERS]u8 = undefined;
+var g_peer_id_count: u8 = 0;
+
 fn emitCmd(cmd_json: []const u8) void {
     if (cmd_json.len == 0 or cmd_json.len > MAX_CMD_LEN) return;
     g_cmd_buf[g_cmd_head] = [_]u8{0} ** MAX_CMD_LEN;
@@ -133,6 +140,15 @@ var g_scratch_offset: u32 = 0;
 
 fn resetScratch() void {
     g_scratch_offset = 0;
+}
+
+fn findSubstr(hay: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0) return null;
+    var i: usize = 0;
+    while (i + needle.len <= hay.len) : (i += 1) {
+        if (std.mem.eql(u8, hay[i..][0..needle.len], needle)) return i;
+    }
+    return null;
 }
 
 /// g_scratch 在 WASM memory 里的绝对起始地址
@@ -221,13 +237,45 @@ export fn test_add() i32 {
 // ============================================================================
 
 export fn core_init(config_ptr: [*]const u8, config_len: u32) i32 {
-    _ = config_ptr;
-    _ = config_len;
-
     g_scratch_offset = 0;
     g_initialized = true;
     g_tick_count = 0;
     g_last_tick_ms = env_now_ms();
+
+    // 解析 config JSON（简单字符串搜索，Core WASM 没 JSON 库）
+    const config = config_ptr[0..config_len];
+    // 找 peer_ids 数组
+    if (findSubstr(config, "\"peer_ids\":[")) |start| {
+        const arr_start = start + 11; // 跳过 "peer_ids":[
+        if (findSubstr(config[arr_start..], "]")) |end_off| {
+            const arr = config[arr_start..][0..end_off];
+            g_peer_id_count = 0;
+            // 提取每个 "xxx"
+            var pos: usize = 0;
+            while (pos < arr.len and g_peer_id_count < MAX_PEERS) {
+                if (findSubstr(arr[pos..], "\"")) |q_off| {
+                    const q1 = pos + q_off + 1;
+                    if (findSubstr(arr[q1..], "\"")) |q2_off| {
+                        const q2 = q1 + q2_off;
+                        const id = arr[q1..q2];
+                        if (id.len > 0 and id.len <= MAX_PEER_ID_LEN) {
+                            @memcpy(g_peer_ids[g_peer_id_count][0..id.len], id);
+                            g_peer_id_lens[g_peer_id_count] = @intCast(id.len);
+                            g_peer_id_count += 1;
+                        }
+                        pos = q2 + 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if (g_peer_id_count > 0) {
+                var msg_buf: [80]u8 = undefined;
+                const msg = std.fmt.bufPrint(&msg_buf, "core init: {d} peer_ids configured", .{g_peer_id_count}) catch "";
+                log(LOG_INFO, msg);
+            }
+        }
+    }
 
     log(LOG_INFO, "core initialized");
     return 0;
@@ -533,6 +581,32 @@ export fn core_control(
         return writeResp(resp, n);
     }
 
+    // ── discover_peer_registry: 遍历 g_peer_ids，拉远端 peer 的插件索引 ──
+    if (std.mem.eql(u8, action, "discover_peer_registry")) {
+        return discoverPeerRegistry(resp);
+    }
+
+    // ── core_get_peer_ids: 返回当前配置的 peer_ids ──
+    if (std.mem.eql(u8, action, "core_get_peer_ids")) {
+        var tmp: [128]u8 = undefined;
+        var pos: usize = 0;
+        const header = std.fmt.bufPrint(tmp[pos..], "{{\"count\":{d},\"ids\":[", .{g_peer_id_count}) catch "";
+        @memcpy(tmp[pos..][0..header.len], header);
+        pos += header.len;
+        var i: usize = 0;
+        while (i < g_peer_id_count) : (i += 1) {
+            const id = g_peer_ids[i][0..g_peer_id_lens[i]];
+            const entry = std.fmt.bufPrint(tmp[pos..], "\"{s}\",", .{id}) catch continue;
+            @memcpy(tmp[pos..][0..entry.len], entry);
+            pos += entry.len;
+        }
+        if (pos > 0 and tmp[pos - 1] == ',') pos -= 1;
+        const footer = std.fmt.bufPrint(tmp[pos..], "]}}", .{}) catch "";
+        @memcpy(tmp[pos..][0..footer.len], footer);
+        pos += footer.len;
+        return writeResp(resp, tmp[0..pos]);
+    }
+
     // 未知 action
     return writeResp(resp, "{\"error\":\"unknown action\"}");
 }
@@ -599,6 +673,139 @@ export fn core_tick() void {
     }
 
     g_last_tick_ms = now_ms;
+}
+
+/// 远端 peer 插件发现: 遍历 g_peer_ids，拉每个 peer 的 registry JSON
+/// 对比本地已加载的插件，发现新的自动 spawn
+/// 返回 JSON: {"peers":[...]} 每个 peer 包含 peer_id, found(bool), plugin_count, plugins
+fn discoverPeerRegistry(resp: []u8) i32 {
+    if (g_peer_id_count == 0) {
+        return writeResp(resp, "{\"peers\":[],\"error\":\"no peer_ids configured\"}");
+    }
+    if (dht_sidecar_ready() != 1) {
+        return writeResp(resp, "{\"peers\":[],\"error\":\"sidecar not ready\"}");
+    }
+
+    // 版本冲突检测暂留 Phase 21
+
+    var peers_json: [256]u8 = undefined;
+    var peers_pos: usize = 0;
+    const header = "{\"peers\":[";
+    @memcpy(peers_json[0..header.len], header);
+    peers_pos = header.len;
+
+    var found_peers: u8 = 0;
+    var spawned_count: u8 = 0;
+
+    var pi: u8 = 0;
+    while (pi < g_peer_id_count) : (pi += 1) {
+        const peer_id = g_peer_ids[pi][0..g_peer_id_lens[pi]];
+
+        // 构造 registry key: registry/<peer_id>/plugins
+        var key_buf: [64]u8 = undefined;
+        var key_s: []const u8 = "";
+        var ks_pos: usize = 0;
+        const pre = "registry/";
+        const mid = "/plugins";
+        if (pre.len + peer_id.len + mid.len <= key_buf.len) {
+            @memcpy(key_buf[ks_pos..][0..pre.len], pre);
+            ks_pos += pre.len;
+            @memcpy(key_buf[ks_pos..][0..peer_id.len], peer_id);
+            ks_pos += peer_id.len;
+            @memcpy(key_buf[ks_pos..][0..mid.len], mid);
+            ks_pos += mid.len;
+            key_s = key_buf[0..ks_pos];
+        }
+        const key_off = scratchWrite(key_s) orelse continue;
+
+        // dht_get
+        var get_resp: [512]u8 = undefined;
+        const get_resp_off = scratchWrite(&get_resp) orelse continue;
+        const get_len = dht_get(key_off, @intCast(key_s.len), get_resp_off, @intCast(get_resp.len));
+        if (get_len < 0) continue;
+        const get_len_us: usize = @intCast(get_len);
+        const off_us: usize = @intCast(get_resp_off);
+        const get_resp_bytes = g_scratch[off_us..][0..get_len_us];
+        if (get_resp_bytes.len == 0 or std.mem.eql(u8, get_resp_bytes, "null")) continue;
+
+        found_peers += 1;
+
+        // 数 plugins 数量
+        var plugin_count: u8 = 0;
+        var scan: usize = 0;
+        while (findSubstr(get_resp_bytes[scan..], "\"name\"")) |off| {
+            plugin_count += 1;
+            scan += off + 6;
+            if (scan >= get_resp_bytes.len) break;
+        }
+
+        // 尝试 spawn 第一个 plugin（演示用）
+        if (plugin_count > 0) {
+            const name = extractNameAt(get_resp_bytes, 0) orelse continue;
+            const hash = extractHashAt(get_resp_bytes, 0) orelse continue;
+            if (name.len > 0 and hash.len > 0) {
+                var msg: [80]u8 = undefined;
+                const m = std.fmt.bufPrint(&msg, "discover_peer spawn {s} from {s}", .{ name, peer_id }) catch "";
+                log(LOG_INFO, m);
+
+                var wasm_key: [64]u8 = undefined;
+                var wk_pos: usize = 0;
+                const wk_pre = "wasm/v1/";
+                if (wk_pre.len + hash.len <= wasm_key.len) {
+                    @memcpy(wasm_key[wk_pos..][0..wk_pre.len], wk_pre);
+                    wk_pos += wk_pre.len;
+                    @memcpy(wasm_key[wk_pos..][0..hash.len], hash);
+                    wk_pos += hash.len;
+                }
+                const wk_s = wasm_key[0..wk_pos];
+                const wk_off = scratchWrite(wk_s) orelse continue;
+
+                var fetch_resp: [1024 * 1024]u8 = undefined;
+                const fetch_off = scratchWrite(&fetch_resp) orelse continue;
+                const fetch_len = content_fetch(wk_off, @intCast(wk_s.len), fetch_off, @intCast(fetch_resp.len));
+                if (fetch_len > 0) {
+                    const bytes_off = fetch_off;
+                    const bytes_len: i32 = fetch_len;
+                    var cfg_buf: [32]u8 = undefined;
+                    @memcpy(cfg_buf[0..2], "{}");
+                    const cfg_off = scratchWrite(cfg_buf[0..2]) orelse continue;
+                    const h = plugin_spawn(scratchWrite(name) orelse continue, @intCast(name.len), cfg_off, 2, bytes_off, @intCast(bytes_len));
+                    if (h > 0) {
+                        spawned_count += 1;
+                        // emitCmd: {"cmd":"discover_spawned","peer":"xxx","plugin":"xxx","handle":N}
+                        var cmd: [MAX_CMD_LEN]u8 = undefined;
+                        var cp: usize = 0;
+                        cp += (std.fmt.bufPrint(cmd[cp..], "{{\"cmd\":\"discover_spawned\",\"peer\":\"{s}\",\"plugin\":\"{s}\",\"handle\":{d}}}", .{ peer_id, name, h }) catch "").len;
+                        emitCmd(cmd[0..cp]);
+                    }
+                }
+            }
+        }
+
+        // peer info: {"peer_id":"xxx","found":true,"plugin_count":N},
+        const peer_entry_fmt = std.fmt.bufPrint(peers_json[peers_pos..], "{{\"peer_id\":\"{s}\",\"found\":true,\"plugin_count\":{d}}},", .{ peer_id, plugin_count }) catch "";
+        if (peers_pos + peer_entry_fmt.len < peers_json.len) {
+            @memcpy(peers_json[peers_pos..][0..peer_entry_fmt.len], peer_entry_fmt);
+            peers_pos += peer_entry_fmt.len;
+        }
+    }
+
+    if (peers_pos > 0 and peers_json[peers_pos - 1] == ',') peers_pos -= 1;
+    // footer: ],"found_peers":N,"spawned":N}
+    const footer_fmt = std.fmt.bufPrint(peers_json[peers_pos..], "],\"found_peers\":{d},\"spawned\":{d}}}", .{ found_peers, spawned_count }) catch "";
+    if (peers_pos + footer_fmt.len < peers_json.len) {
+        @memcpy(peers_json[peers_pos..][0..footer_fmt.len], footer_fmt);
+        peers_pos += footer_fmt.len;
+    }
+
+    // emitCmd: discover_done
+    var dc: [MAX_CMD_LEN]u8 = undefined;
+    var dcp: usize = 0;
+    dcp += (std.fmt.bufPrint(dc[dcp..], "{{\"cmd\":\"discover_done\",\"found_peers\":{d},\"spawned\":{d}}}", .{ found_peers, spawned_count }) catch "").len;
+    emitCmd(dc[0..dcp]);
+
+    resetScratch();
+    return writeResp(resp, peers_json[0..peers_pos]);
 }
 
 /// 完整热加载演示链: dht_get registry → 解析 hash → content_fetch wasm → plugin_spawn(bytes路径)
