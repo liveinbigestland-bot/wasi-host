@@ -870,9 +870,58 @@ pub fn main() !void {
     bridge_ctx.plugin = .{
         .spawn = struct {
             fn spawn(name_: []const u8, cfg_: []const u8) i32 {
-                _ = name_;
-                _ = cfg_;
-                return -1;
+                const pm = g_plugin_manager orelse return -1;
+                // 1. 尝试多个路径找 wasm
+                const paths: [3][]const u8 = [3][]const u8{
+                    std.fmt.allocPrint(g_alloc, "zig-out/plugins/{s}.wasm", .{name_}) catch return -1,
+                    std.fmt.allocPrint(g_alloc, "plug/{s}.wasm", .{name_}) catch return -1,
+                    std.fmt.allocPrint(g_alloc, "plugins/{s}.wasm", .{name_}) catch return -1,
+                };
+                // 简化 for：找到第一个存在的就用它
+                var target: []const u8 = "";
+                for (paths) |p| {
+                    const f = std.fs.cwd().openFile(p, .{}) catch continue;
+                    f.close();
+                    target = p;
+                    break;
+                }
+                // 用完释放前两个没用到的 + 最后释放 target
+                var bytes_owned = false;
+                var bytes: []u8 = "";
+                if (target.len > 0) {
+                    const file = std.fs.cwd().openFile(target, .{}) catch return -1;
+                    defer file.close();
+                    bytes = file.readToEndAlloc(g_alloc, 1024 * 1024 * 10) catch return -1;
+                    bytes_owned = true;
+                }
+                for (paths) |p| g_alloc.free(p);
+                if (!bytes_owned) return -1;
+
+                // 2. 解析 cfg JSON（可选）
+                var cfg_snap = plugin_mod.ConfigSnapshot{};
+                if (cfg_.len > 0) {
+                    var p = std.json.parseFromSlice(std.json.Value, g_alloc, cfg_, .{}) catch {
+                        return -1; // JSON parse 失败直接放弃，不用默认值尝试
+                    };
+                    defer p.deinit();
+                    const root = p.value.object;
+                    if (root.get("timeout_ms")) |v| {
+                        cfg_snap.timeout_ms = @intCast(v.integer);
+                    }
+                    if (root.get("mem_kb")) |v| {
+                        cfg_snap.mem_kb = @intCast(v.integer);
+                    }
+                    if (root.get("network")) |v| {
+                        cfg_snap.network = v.bool;
+                    }
+                    if (root.get("write")) |v| {
+                        cfg_snap.write = v.bool;
+                    }
+                }
+
+                // 3. startFromBytes
+                const handle = pm.startFromBytes(name_, bytes, cfg_snap) catch return -1;
+                return @intCast(handle);
             }
         }.spawn,
         .plugin_cancel = struct {
@@ -1094,9 +1143,17 @@ pub fn main() !void {
                 std.debug.print("[core] core_control('plugin_list_active') = {d}, resp='{s}'\n", .{ list_ret, resp_buf[0..@intCast(list_ret)] });
             }
 
-            // plugin_spawn — 当前 PM 无 launcher，应该返回 -1（stub）
-            const spawn_ret = core.coreControl("plugin_spawn", "test_plugin", &resp_buf);
-            std.debug.print("[core] core_control('plugin_spawn','test_plugin') = {d}\n", .{spawn_ret});
+            // plugin_spawn — 真实 PM.startFromBytes 流程
+            const spawn_ret = core.coreControl("plugin_spawn", "phase6_test", &resp_buf);
+            if (spawn_ret > 0) {
+                std.debug.print("[core] core_control('plugin_spawn','phase6_test') = {d}, resp='{s}'\n", .{ spawn_ret, resp_buf[0..@intCast(spawn_ret)] });
+                // spawn 成功 → PM 里有 handle 了，cancel 一下清理
+                const cancel_ret = core.coreControl("plugin_cancel", "0", &resp_buf);
+                std.debug.print("[core] core_control('plugin_cancel',handle) = {d}\n", .{cancel_ret});
+            } else {
+                // spawn 失败（没有 phase6_test.wasm 或 PM 无 launcher）— 属预期
+                std.debug.print("[core] core_control('plugin_spawn','phase6_test') = {d} (无 wasm 或 launcher)\n", .{spawn_ret});
+            }
 
             // content_cache_check — 空缓存应该返回 0 (cached=false)
             const cache_ret = core.coreControl("content_cache_check", "0000000000000000000000000000000000000000000000000000000000000000", &resp_buf);
