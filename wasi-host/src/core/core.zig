@@ -108,6 +108,28 @@ fn parseInt(s: []const u8) u32 {
     return r;
 }
 
+/// 从 {"handle":42,...} 格式里提取 handle 值。找不到返回 0
+fn extractHandle(json: []const u8) i32 {
+    const key = "\"handle\":";
+    const pos = std.mem.indexOf(u8, json, key) orelse return 0;
+    const rest = json[pos + key.len ..];
+    // 跳过空格
+    var start: usize = 0;
+    while (start < rest.len and rest[start] == ' ') start += 1;
+    var val: i32 = 0;
+    var is_neg = false;
+    if (start < rest.len and rest[start] == '-') {
+        is_neg = true;
+        start += 1;
+    }
+    for (rest[start..]) |c| {
+        if (c >= '0' and c <= '9') {
+            val = val * 10 + @as(i32, @intCast(c - '0'));
+        } else break;
+    }
+    return if (is_neg) -val else val;
+}
+
 // Core 内部 env_log 便捷封装
 fn log(level: i32, msg: []const u8) void {
     resetScratch();
@@ -447,24 +469,39 @@ export fn on_event(event_type: u32, data_ptr: [*]const u8, data_len: u32) void {
             resetScratch();
             log(LOG_INFO, "plugin_completed");
             if (data.len > 0) log(LOG_DEBUG, data);
+            autoUnload(data);
         },
         5 => {
             resetScratch();
             log(LOG_WARN, "plugin_failed");
             if (data.len > 0) log(LOG_DEBUG, data);
+            autoUnload(data);
         },
         6 => {
             resetScratch();
             log(LOG_WARN, "plugin_timeout");
             if (data.len > 0) log(LOG_DEBUG, data);
+            autoUnload(data);
         },
         7 => {
             resetScratch();
             log(LOG_WARN, "plugin_cancelled");
             if (data.len > 0) log(LOG_DEBUG, data);
+            autoUnload(data);
         },
         else => log(LOG_INFO, "event"),
     }
+}
+
+/// 非 running 状态后自动 unload 插件（释放 PM 资源）
+fn autoUnload(json: []const u8) void {
+    if (json.len == 0) return;
+    const handle = extractHandle(json);
+    if (handle <= 0) return;
+    resetScratch();
+    const msg = std.fmt.bufPrint(&g_scratch, "auto_unload handle={d}", .{handle}) catch "auto_unload";
+    log(LOG_INFO, msg);
+    _ = plugin_unload(@intCast(handle));
 }
 
 export fn on_timer(timer_id: u32, cookie: u64) void {

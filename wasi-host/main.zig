@@ -1433,12 +1433,35 @@ pub fn main() !void {
                 if (disc_now and !last_disc_state) {
                     core.onEvent(1, "sidecar_ready");
                     // 自动 publish embedded plugins 到 DHT
-                    for (embedded_list) |plug| {
+                    var hexes: [embedded_list.len][content_mod.HASH_HEX_LEN]u8 = undefined;
+                    for (embedded_list, 0..) |plug, i| {
                         const hex = content_mod.publish(g_alloc, plug.data) catch |err| {
                             std.debug.print("[sidecar] publish {s} failed: {}\n", .{ plug.path, err });
+                            hexes[i] = "0000000000000000000000000000000000000000000000000000000000000000".*;
                             continue;
                         };
+                        hexes[i] = hex;
                         std.debug.print("[sidecar] published {s} → wasm/v1/{s} ({d}B)\n", .{ plug.path, hex, plug.data.len });
+                    }
+                    // publish 插件索引 registry: {"plugins":[{"name":"ai_plugin","hash":"...","size":N},...]}
+                    {
+                        var buf: [1024]u8 = undefined;
+                        var off: usize = 0;
+                        off = append(buf[0..], off, "{\"plugins\":[");
+                        for (embedded_list, 0..) |plug, i| {
+                            if (i > 0) off = append(buf[0..], off, ",");
+                            const name = std.fs.path.basename(plug.path);
+                            off = append(buf[0..], off, "{\"name\":\"");
+                            off = append(buf[0..], off, name);
+                            off = append(buf[0..], off, "\",\"hash\":\"");
+                            off = append(buf[0..], off, &hexes[i]);
+                            off = append(buf[0..], off, "\",\"size\":");
+                            off = appendInt(buf[0..], off, @intCast(plug.data.len));
+                            off = append(buf[0..], off, "}");
+                        }
+                        off = append(buf[0..], off, "]}");
+                        const ok = if (g_disc) |*d| d.dhtPut("registry/plugins", buf[0..off], "registry", 3) catch false else false;
+                        if (ok) std.debug.print("[sidecar] published registry → registry/plugins ({d}B)\n", .{off});
                     }
                 }
                 last_disc_state = disc_now;
