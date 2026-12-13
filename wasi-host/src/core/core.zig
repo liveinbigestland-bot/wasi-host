@@ -83,6 +83,24 @@ var g_respawn_counts: [64]u8 = undefined;
 var g_respawn_handles: [64]u32 = undefined;
 var g_respawn_count: usize = 0;
 
+// Core → Native 命令 outbox: 环形缓冲区
+// Core 侧 emitCmd() 写入 JSON，Native 侧 core_poll_cmd() 读走
+// 每条命令格式: {"cmd":"xxx","payload":{...}}
+const MAX_CMD_LEN = 256;
+const MAX_CMD_COUNT = 8;
+var g_cmd_buf: [MAX_CMD_COUNT][MAX_CMD_LEN]u8 = undefined;
+var g_cmd_len: [MAX_CMD_COUNT]u8 = undefined; // 每条命令实际长度
+var g_cmd_head: u8 = 0; // 下一个写入位置
+var g_cmd_tail: u8 = 0; // 下一个读取位置
+
+fn emitCmd(cmd_json: []const u8) void {
+    if (cmd_json.len == 0 or cmd_json.len > MAX_CMD_LEN) return;
+    g_cmd_buf[g_cmd_head] = [_]u8{0} ** MAX_CMD_LEN;
+    @memcpy(g_cmd_buf[g_cmd_head][0..cmd_json.len], cmd_json);
+    g_cmd_len[g_cmd_head] = @intCast(cmd_json.len);
+    g_cmd_head = @intCast((g_cmd_head + 1) % MAX_CMD_COUNT);
+}
+
 fn getRespawnCount(handle: u32) u8 {
     var i: usize = 0;
     while (i < g_respawn_count) : (i += 1) {
@@ -673,11 +691,30 @@ fn runHotreloadDemo() void {
     }
 
     log(LOG_INFO, "=== hotreload demo done ===");
+    // 通知 Native: hotreload 演示完成
+    emitCmd("{\"cmd\":\"hotreload_done\",\"spawn\":true}");
 }
 
 export fn core_deinit() void {
     log(LOG_INFO, "core_deinit");
     g_initialized = false;
+    // 清空 outbox
+    g_cmd_head = 0;
+    g_cmd_tail = 0;
+}
+
+/// core_poll_cmd: Native 壳每帧调用，读走 Core 发出的命令
+/// 返回值: 命令 JSON 的 WASM memory 绝对偏移；-1 表示队列为空
+/// 命令存在 g_scratch 绝对偏移位置（供 Native 直接读）
+export fn core_poll_cmd() i32 {
+    if (g_cmd_tail == g_cmd_head) return -1;
+    const idx = g_cmd_tail;
+    g_cmd_tail = @intCast((g_cmd_tail + 1) % MAX_CMD_COUNT);
+    const len = g_cmd_len[idx];
+    // 拷贝到 g_scratch 里让 Native 能读（用绝对偏移）
+    const base: u32 = @intCast(@intFromPtr(&g_scratch[0]));
+    @memcpy(g_scratch[0..len], g_cmd_buf[idx][0..len]);
+    return @intCast(base);
 }
 
 export fn on_event(event_type: u32, data_ptr: [*]const u8, data_len: u32) void {
@@ -727,6 +764,10 @@ fn autoUnload(json: []const u8) void {
     const msg = std.fmt.bufPrint(&g_scratch, "auto_unload handle={d}", .{handle}) catch "auto_unload";
     log(LOG_INFO, msg);
     _ = plugin_unload(@intCast(handle));
+    // 通知 Native: Core 主动 unload 了一个插件
+    var cmd: [MAX_CMD_LEN]u8 = undefined;
+    const c = std.fmt.bufPrint(&cmd, "{{\"cmd\":\"plugin_unloaded\",\"handle\":{d}}}", .{handle}) catch return;
+    emitCmd(c);
 }
 
 const FailureKind = enum { failed, timeout };
@@ -747,6 +788,10 @@ fn smartHandleEvent(json: []const u8, kind: FailureKind) void {
         g_respawn_total += 1;
         const msg = std.fmt.bufPrint(&g_scratch, "respawn handle={d} attempt={d}→new={d}", .{ handle, count, res }) catch "";
         log(LOG_WARN, msg);
+        // 通知 Native: Core 完成了 respawn
+        var cmd: [MAX_CMD_LEN]u8 = undefined;
+        const c = std.fmt.bufPrint(&cmd, "{{\"cmd\":\"plugin_respawned\",\"old_handle\":{d},\"new_handle\":{d},\"attempt\":{d}}}", .{ handle, res, count }) catch return;
+        emitCmd(c);
     } else {
         // 超过 3 次 → 放弃，unload
         resetScratch();
@@ -754,6 +799,10 @@ fn smartHandleEvent(json: []const u8, kind: FailureKind) void {
         const msg = std.fmt.bufPrint(&g_scratch, "give up respawn handle={d} (3x), unload", .{handle}) catch "";
         log(LOG_ERROR, msg);
         _ = plugin_unload(@intCast(handle));
+        // 通知 Native: Core 放弃 respawn 并 unload
+        var cmd: [MAX_CMD_LEN]u8 = undefined;
+        const c = std.fmt.bufPrint(&cmd, "{{\"cmd\":\"plugin_gave_up\",\"handle\":{d}}}", .{handle}) catch return;
+        emitCmd(c);
     }
     _ = kind;
 }

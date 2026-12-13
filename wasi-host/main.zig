@@ -1283,6 +1283,33 @@ pub fn main() !void {
 
     var g_core_instance: ?wasmtime_rt.CoreInstance = null;
     defer if (g_core_instance) |*c| c.deinit();
+
+    // ── Cache TTL: 清理 wasm-cache 里超过 7 天的文件 ──
+    {
+        const cache_dir = content_mod.cache_dir;
+        std.fs.cwd().makeDir(cache_dir) catch {};
+        const maybe_dir = std.fs.cwd().openDir(cache_dir, .{ .iterate = true }) catch null;
+        if (maybe_dir) |d| {
+            var dd = d;
+            defer dd.close();
+            const now_ns = std.time.nanoTimestamp();
+            const max_age_ns: i128 = 7 * 24 * 3600 * 1_000_000_000; // 7 天 in ns
+            var it = dd.iterate();
+            var cleaned: i32 = 0;
+            while (it.next() catch null) |entry| {
+                if (entry.kind != .file) continue;
+                if (!std.mem.endsWith(u8, entry.name, ".wasm")) continue;
+                const stat = dd.statFile(entry.name) catch continue;
+                const age = now_ns - stat.mtime;
+                if (age > max_age_ns) {
+                    dd.deleteFile(entry.name) catch continue;
+                    cleaned += 1;
+                }
+            }
+            if (cleaned > 0) std.debug.print("[cache] cleaned {d} expired files (>7d)\n", .{cleaned});
+        }
+    }
+
     if (core_bytes) |bytes| {
         std.debug.print("[core] loading core.wasm ({}B)...\n", .{bytes.len});
         g_core_instance = wasmtime_rt.CoreInstance.init(g_engine.get(), bytes, &bridge_ctx) catch |err| blk: {
@@ -1529,6 +1556,7 @@ pub fn main() !void {
         var last_timer_ns: i128 = start_ns;
         var last_pm_poll_ns: i128 = start_ns;
         var last_metrics_ns: i128 = start_ns;
+        var last_cmd_poll_ns: i128 = start_ns;
         var last_disc_state = g_disc != null;
         // 跟踪 PM 实例上次看到的状态
         var seen_states = std.AutoHashMap(u64, plugin_mod.State).init(g_alloc);
@@ -1538,8 +1566,17 @@ pub fn main() !void {
         while (std.time.nanoTimestamp() - start_ns < @as(i128, run_duration) * 1_000_000_000) {
             if (g_core_instance) |*core| {
                 core.coreTick();
-                // Timer 事件：每 5s 触发
+
+                // Core 命令 outbox poll（每 100ms）
                 const now = std.time.nanoTimestamp();
+                if (now - last_cmd_poll_ns >= 100 * std.time.ns_per_ms) {
+                    last_cmd_poll_ns = now;
+                    while (core.pollCmd()) |cmd| {
+                        std.debug.print("[core→host] {s}\n", .{cmd});
+                    }
+                }
+
+                // Timer 事件：每 5s 触发
                 if (now - last_timer_ns >= 5 * std.time.ns_per_s) {
                     core.onTimer(1, @intCast(@as(u64, @intCast(now))));
                     last_timer_ns = now;

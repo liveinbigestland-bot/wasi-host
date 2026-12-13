@@ -51,6 +51,7 @@ pub const CoreInstance = struct {
     f_deinit: ?h.Func,
     f_on_event: ?h.Func,
     f_on_timer: ?h.Func,
+    f_poll_cmd: ?h.Func,
 
     // 约定的 scratch region：1MB，从 offset 0 开始
     // Core 的 heap 通常在 WASM memory 后半段，前 1MB 安全
@@ -141,6 +142,7 @@ pub const CoreInstance = struct {
         var f_deinit: ?h.Func = null;
         var f_on_event: ?h.Func = null;
         var f_on_timer: ?h.Func = null;
+        var f_poll_cmd: ?h.Func = null;
 
         inline for (.{
             .{ "core_init", 9, &f_init },
@@ -149,6 +151,7 @@ pub const CoreInstance = struct {
             .{ "core_deinit", 11, &f_deinit },
             .{ "on_event", 8, &f_on_event },
             .{ "on_timer", 8, &f_on_timer },
+            .{ "core_poll_cmd", 13, &f_poll_cmd },
         }) |exp| {
             var ex: h.Extern = undefined;
             if (h.c.wasmtime_instance_export_get(ctx, &instance, exp[0], exp[1], &ex)) {
@@ -179,6 +182,7 @@ pub const CoreInstance = struct {
             .f_deinit = f_deinit,
             .f_on_event = f_on_event,
             .f_on_timer = f_on_timer,
+            .f_poll_cmd = f_poll_cmd,
         };
     }
 
@@ -313,6 +317,24 @@ pub const CoreInstance = struct {
             args[1].of.i64 = @intCast(cookie);
             _ = h.c.wasmtime_func_call(self.ctx, &func, &args[0], 2, null, 0, null);
         }
+    }
+
+    /// pollCmd: 读走 Core 发出的命令。返回命令 JSON（从 WASM memory 读），或 null（队列为空）
+    pub fn pollCmd(self: *CoreInstance) ?[]const u8 {
+        const func = self.f_poll_cmd orelse return null;
+        var results: [1]h.Val = undefined;
+        var trap: ?*h.Trap = null;
+        const err = h.c.wasmtime_func_call(self.ctx, &func, null, 0, &results[0], 1, &trap);
+        if (err != null or trap != null) return null;
+        const offset: u32 = @intCast(results[0].of.i32);
+        if (offset == 0xFFFFFFFF or results[0].of.i32 < 0) return null; // -1 表示空
+        // 读 g_scratch 里的命令字符串（最多 256 字节）
+        const slice = self.readMemory(offset, 256) orelse return null;
+        // 找实际长度（命令以 0 结尾或到达最大）
+        var actual_len: usize = 0;
+        while (actual_len < slice.len and slice[actual_len] != 0) : (actual_len += 1) {}
+        if (actual_len == 0) return null;
+        return slice[0..actual_len];
     }
 
     fn callVoid(self: *CoreInstance, func: h.Func) void {
