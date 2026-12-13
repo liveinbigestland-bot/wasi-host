@@ -1602,15 +1602,9 @@ pub fn main() !void {
         // 事件循环：每 20ms tick Core WASM，直到 run_duration_s 到期
         const start_ns = std.time.nanoTimestamp();
         var last_timer_ns: i128 = start_ns;
-        var last_pm_poll_ns: i128 = start_ns;
         var last_metrics_ns: i128 = start_ns;
         var last_cmd_poll_ns: i128 = start_ns;
         var last_disc_state = g_disc != null;
-        // 跟踪 PM 实例上次看到的状态
-        var seen_states = std.AutoHashMap(u64, plugin_mod.State).init(g_alloc);
-        defer {
-            seen_states.deinit();
-        }
         while (std.time.nanoTimestamp() - start_ns < @as(i128, run_duration) * 1_000_000_000) {
             if (g_core_instance) |*core| {
                 core.coreTick();
@@ -1670,51 +1664,6 @@ pub fn main() !void {
                     core.onEvent(1, "sidecar_ready");
                 }
                 last_disc_state = disc_now;
-
-                // PM 状态轮询：每 200ms snapshotAll，发现新的非 running 状态推 onEvent
-                if (now - last_pm_poll_ns >= 200 * std.time.ns_per_ms) {
-                    last_pm_poll_ns = now;
-                    if (g_plugin_manager) |pm| {
-                        const all = pm.snapshotAll(g_alloc) catch continue;
-                        defer {
-                            for (all) |info| plugin_mod.Manager.freeInfo(g_alloc, info);
-                            g_alloc.free(all);
-                        }
-                        for (all) |info| {
-                            const last_seen = seen_states.get(info.handle);
-                            const is_new = last_seen == null;
-                            const state_changed = last_seen != null and last_seen.? != info.state;
-                            // 新实例 或 状态变化 → 记录
-                            if (is_new or state_changed) {
-                                seen_states.put(info.handle, info.state) catch continue;
-                                // 状态变为非 running → 推 onEvent
-                                if (info.state != .running and info.state != .starting and info.state != .paused) {
-                                    const event_type: u32 = switch (info.state) {
-                                        .completed => 4,
-                                        .failed => 5,
-                                        .timeout => 6,
-                                        .cancelled => 7,
-                                        else => 0,
-                                    };
-                                    if (event_type > 0) {
-                                        // 拼 JSON payload: {"handle":N,"name":"...","exit_code":N}
-                                        var payload: [256]u8 = undefined;
-                                        var off: usize = 0;
-                                        off = append(payload[0..], off, "{\"handle\":");
-                                        off = appendInt(payload[0..], off, @intCast(info.handle));
-                                        off = append(payload[0..], off, ",\"name\":\"");
-                                        off = append(payload[0..], off, info.name);
-                                        off = append(payload[0..], off, "\",\"exit_code\":");
-                                        off = appendInt(payload[0..], off, @intCast(@abs(info.exit_code)));
-                                        off = append(payload[0..], off, "}");
-                                        std.debug.print("[pm→core] event={d} handle={d} name={s} state={}\n", .{ event_type, info.handle, info.name, info.state });
-                                        core.onEvent(event_type, payload[0..off]);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
 
                 // ── Core 自监控 metrics (每 15s) ──
                 if (now - last_metrics_ns >= 15 * std.time.ns_per_s) {

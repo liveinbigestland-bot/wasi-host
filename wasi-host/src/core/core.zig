@@ -83,6 +83,11 @@ var g_last_discover_ms: i64 = 0; // 上次 discoverPeerRegistry 触发时间（�
 var g_discover_running: bool = false; // discover 正在执行，防止重入
 var g_last_publish_ms: i64 = 0; // 上次 registry publish 时间（毫秒）
 
+// Core 自主 PM 轮询状态
+const MAX_PM_TRACKED = 128;
+var g_seen_states: [MAX_PM_TRACKED]u8 = undefined; // handle→state_code 映射
+var g_pm_poll_last_ms: i64 = 0; // 上次 pollPM 时间
+
 // respawn 计数器: handle → 已 respawn 次数 (超过 3 次就放弃)
 var g_respawn_counts: [64]u8 = undefined;
 var g_respawn_handles: [64]u32 = undefined;
@@ -938,6 +943,16 @@ export fn core_tick() void {
         }
     }
 
+    // ── Core 自主 PM 轮询 (每 300ms) ──
+    // 替代原生壳 snapshotAll → 对比 → onEvent 的 ~40 行代码
+    {
+        const pm_interval_ms: i64 = 300;
+        if (g_last_tick_ms == 0 or (now_ms - g_pm_poll_last_ms >= pm_interval_ms)) {
+            g_pm_poll_last_ms = now_ms;
+            pollPM();
+        }
+    }
+
     // ── 自动 discover 远端 peer 插件 + 版本冲突热更新 (每 30s) ──
     // 需要: sidecar ready + 配置了 peer_ids + 不在运行中
     if (g_hotreload_triggered and !g_discover_running and g_peer_id_count > 0) {
@@ -1505,6 +1520,86 @@ fn smartHandleEvent(json: []const u8, kind: FailureKind) void {
         emitCmd(c);
     }
     _ = kind;
+}
+
+/// Core 自主 PM 轮询 — 每 300ms 从 host 拿活动插件列表，对比状态变化
+/// 原生壳不再需要 snapshotAll + 状态对比 + 调 core.onEvent
+fn pollPM() void {
+    resetScratch();
+    const buf_cap: i32 = 4096;
+    const buf_off = scratchAlloc(@intCast(buf_cap)) orelse return;
+    const n = plugin_list_active(buf_off, buf_cap);
+    if (n <= 0 or n == 2) return; // 空数组 "[]" = 2 字节
+
+    const buf_ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(buf_off)));
+    const json = buf_ptr[0..@intCast(n)];
+
+    // 遍历 JSON 数组 — 逐个找 "handle": 位置解析每个 entry
+    var scan: usize = 0;
+    while (scan < json.len) {
+        const hk_pos = std.mem.indexOfPos(u8, json, scan, "\"handle\":") orelse break;
+        const num_start = hk_pos + "\"handle\":".len;
+        var handle: u32 = 0;
+        var np = num_start;
+        while (np < json.len and json[np] >= '0' and json[np] <= '9') {
+            handle = handle * 10 + @as(u32, @intCast(json[np] - '0'));
+            np += 1;
+        }
+        scan = np;
+        if (handle == 0 or handle >= MAX_PM_TRACKED) continue;
+
+        // 找同一 entry 里的 state 字符串
+        const state_key = "\"state\":\"";
+        const state_str = blk: {
+            if (std.mem.indexOfPos(u8, json, hk_pos, state_key)) |sk_pos| {
+                const s_start = hk_pos + sk_pos + state_key.len;
+                const s_end = std.mem.indexOfScalar(u8, json[s_start..], '"') orelse break :blk "";
+                break :blk json[s_start..][0..s_end];
+            }
+            break :blk "";
+        };
+        if (state_str.len == 0) continue;
+
+        // 找同一 entry 里的 name 字符串
+        const name_str = blk: {
+            if (std.mem.indexOfPos(u8, json, hk_pos, "\"name\":\"")) |nk_pos| {
+                const n_start = nk_pos + "\"name\":\"".len;
+                const n_end = std.mem.indexOfScalar(u8, json[n_start..], '"') orelse break :blk "";
+                break :blk json[n_start..][0..n_end];
+            }
+            break :blk "";
+        };
+
+        // 状态映射 → code (4=completed, 5=failed, 6=timeout, 7=cancelled, 1=running等)
+        const state_code: u8 = if (std.mem.eql(u8, state_str, "completed")) 4 else if (std.mem.eql(u8, state_str, "failed")) 5 else if (std.mem.eql(u8, state_str, "timeout")) 6 else if (std.mem.eql(u8, state_str, "cancelled")) 7 else 1;
+
+        const last = g_seen_states[handle];
+        const is_new = last == 0;
+        const changed = !is_new and last != state_code;
+
+        if (is_new or changed) {
+            g_seen_states[handle] = state_code;
+            if (state_code >= 4) {
+                // 构造简化 payload — autoUnload/smartHandleEvent 接受
+                var payload: [128]u8 = undefined;
+                var off: usize = 0;
+                off += (std.fmt.bufPrint(payload[off..], "{{\"handle\":{d},\"name\":\"", .{handle}) catch "").len;
+                if (name_str.len > 0 and name_str.len + off + 4 <= payload.len) {
+                    @memcpy(payload[off..][0..name_str.len], name_str);
+                    off += name_str.len;
+                }
+                off += (std.fmt.bufPrint(payload[off..], "\"}}", .{}) catch "").len;
+
+                if (state_code == 4 or state_code == 7) {
+                    autoUnload(payload[0..off]);
+                } else if (state_code == 5) {
+                    smartHandleEvent(payload[0..off], .failed);
+                } else if (state_code == 6) {
+                    smartHandleEvent(payload[0..off], .timeout);
+                }
+            }
+        }
+    }
 }
 
 export fn on_timer(timer_id: u32, cookie: u64) void {
