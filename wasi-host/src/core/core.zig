@@ -1623,6 +1623,9 @@ fn pollPM() void {
     const buf_ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(buf_off)));
     const json = buf_ptr[0..@intCast(n)];
 
+    // 正向遍历: 记录活跃 handles 位图，同时检测状态变化
+    var active: [MAX_PM_TRACKED]bool = [_]bool{false} ** MAX_PM_TRACKED;
+
     // 遍历 JSON 数组 — 逐个找 "handle": 位置解析每个 entry
     var scan: usize = 0;
     while (scan < json.len) {
@@ -1636,6 +1639,7 @@ fn pollPM() void {
         }
         scan = np;
         if (handle == 0 or handle >= MAX_PM_TRACKED) continue;
+        active[handle] = true; // 标记活跃
 
         // 找同一 entry 里的 state 字符串
         const state_key = "\"state\":\"";
@@ -1686,6 +1690,19 @@ fn pollPM() void {
                 } else if (state_code == 6) {
                     smartHandleEvent(payload[0..off], .timeout);
                 }
+            }
+        }
+    }
+
+    // ── 反向清理: 已消失的 handle → 清除残留 g_seen_states ──
+    // PM 可能重用 handle 号（unload 后分给新插件），如果旧状态残留 → pollPM 误判变化
+    {
+        var h: usize = 1; // handle 从 1 开始（0 无效）
+        while (h < MAX_PM_TRACKED) : (h += 1) {
+            if (g_seen_states[h] != 0 and !active[h]) {
+                g_seen_states[h] = 0; // 清除残留
+                // 残留 local_plugin / publish_cache 已在 autoUnload / smartHandleEvent 放弃路径清除
+                // 这里只需要清 g_seen_states 防 handle 重用误判
             }
         }
     }
