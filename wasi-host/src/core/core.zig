@@ -114,6 +114,16 @@ var g_local_plugin_hash_lens: [MAX_LOCAL_PLUGINS]u8 = undefined;
 var g_local_plugin_handles: [MAX_LOCAL_PLUGINS]u32 = undefined;
 var g_local_plugin_count: u8 = 0;
 
+// 本地发布插件缓存: 原生壳内嵌/注册的插件，需要 publish 到 DHT registry
+// 这些不是 Core 运行时 spawn 的，而是"我有什么插件"的清单
+const MAX_PUBLISH_PLUGINS = 8;
+var g_publish_names: [MAX_PUBLISH_PLUGINS][MAX_PLUGIN_NAME_LEN]u8 = undefined;
+var g_publish_name_lens: [MAX_PUBLISH_PLUGINS]u8 = undefined;
+var g_publish_hashes: [MAX_PUBLISH_PLUGINS][MAX_PLUGIN_HASH_LEN]u8 = undefined;
+var g_publish_hash_lens: [MAX_PUBLISH_PLUGINS]u8 = undefined;
+var g_publish_sizes: [MAX_PUBLISH_PLUGINS]u32 = undefined;
+var g_publish_count: u8 = 0;
+
 /// 记录一个本地插件: name + hash + handle
 fn updateLocalPlugin(name: []const u8, hash: []const u8, handle: u32) void {
     // 先查是否已存在同名 → 更新
@@ -309,6 +319,67 @@ fn extractName(json: []const u8) []const u8 {
     const rest = json[pos + key.len ..];
     const end = std.mem.indexOfScalar(u8, rest, '"') orelse return "";
     return rest[0..end];
+}
+
+/// 从 dht_node_info 返回的 JSON 里提取 peer_id。找不到返回空字符串
+/// 格式: {"sidecar":true,"peer_id":"2cf24d...",...}
+fn extractPeerId(json: []const u8) []const u8 {
+    const key = "\"peer_id\":\"";
+    const pos = std.mem.indexOf(u8, json, key) orelse return "";
+    const rest = json[pos + key.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, '"') orelse return "";
+    return rest[0..end];
+}
+
+/// 从原生壳传的 JSON 数组里解析 publish plugins
+/// 格式: [{"name":"a.wasm","hash":"abc","size":123},{"name":"b",...}]
+/// 解析到 g_publish_* 全局数组。成功返回 1，失败返回 0
+fn parsePublishPlugins(json: []const u8) u32 {
+    if (json.len == 0) return 0;
+    g_publish_count = 0;
+
+    // 逐个找 "name":"..." 位置
+    var scan: usize = 0;
+    while (g_publish_count < MAX_PUBLISH_PLUGINS) {
+        const key = "\"name\":\"";
+        const pos = std.mem.indexOfPos(u8, json, scan, key) orelse break;
+        const val_start = pos + key.len;
+        const name_end = std.mem.indexOfScalar(u8, json[val_start..], '"') orelse break;
+        const name = json[val_start..][0..name_end];
+        if (name.len == 0 or name.len > MAX_PLUGIN_NAME_LEN) {
+            scan = val_start + name_end + 1;
+            continue;
+        }
+        // 后面必须有同一个 plugin 对象里的 hash
+        const scan_after_name = val_start + name_end + 1;
+        if (std.mem.indexOfPos(u8, json, scan_after_name, "\"hash\":\"")) |hash_pos| {
+            const hash_start = hash_pos + "\"hash\":\"".len;
+            // hash 是 64 位 hex，直接读
+            if (hash_start + 64 <= json.len) {
+                const hash = json[hash_start..][0..64];
+                // 找 size
+                var size_val: u32 = 0;
+                if (std.mem.indexOfPos(u8, json, hash_start + 64, "\"size\":")) |size_pos| {
+                    const size_rest = json[size_pos + "\"size\":".len ..];
+                    for (size_rest) |c| {
+                        if (c >= '0' and c <= '9') {
+                            size_val = size_val * 10 + @as(u32, @intCast(c - '0'));
+                        } else break;
+                    }
+                }
+                // 存
+                const idx = g_publish_count;
+                @memcpy(g_publish_names[idx][0..name.len], name);
+                g_publish_name_lens[idx] = @intCast(name.len);
+                @memcpy(g_publish_hashes[idx][0..64], hash);
+                g_publish_hash_lens[idx] = 64;
+                g_publish_sizes[idx] = size_val;
+                g_publish_count += 1;
+            }
+        }
+        scan = val_start + name_end + 1;
+    }
+    return 1;
 }
 
 // Core 内部 env_log 便捷封装
@@ -669,6 +740,25 @@ export fn core_control(
         return writeResp(resp, n);
     }
 
+    // ── register_local_plugins: 原生壳告诉 Core 内嵌的插件清单 ──
+    // params = JSON 数组: [{"name":"a.wasm","hash":"abc...","size":123}, ...]
+    if (std.mem.eql(u8, action, "register_local_plugins")) {
+        resetScratch();
+        const got = parsePublishPlugins(params);
+        var tmp: [48]u8 = undefined;
+        const n = std.fmt.bufPrint(&tmp, "{{\"registered\":{d},\"ok\":{d}}}", .{ g_publish_count, got }) catch return -1;
+        return writeResp(resp, n);
+    }
+
+    // ── publish_my_registry: Core 构建 registry JSON 并 publish 到 DHT ──
+    if (std.mem.eql(u8, action, "publish_my_registry")) {
+        resetScratch();
+        const ok = publishMyRegistry();
+        var tmp: [48]u8 = undefined;
+        const n = std.fmt.bufPrint(&tmp, "{{\"published\":{d}}}", .{ok}) catch return -1;
+        return writeResp(resp, n);
+    }
+
     // ── core_metrics: Core 自监控状态 ──
     if (std.mem.eql(u8, action, "core_metrics")) {
         const now_ms = env_now_ms();
@@ -990,6 +1080,108 @@ fn discoverPeerRegistry(resp: []u8) i32 {
     return writeResp(resp, peers_json[0..peers_pos]);
 }
 
+/// 构建并 publish 本节点的插件 registry 到 DHT
+/// 自动获取 peer_id，同时写 per-peer key 和 global fallback
+/// 返回 1 成功，0 失败
+fn publishMyRegistry() u32 {
+    if (g_publish_count == 0) {
+        log(LOG_WARN, "publish_registry: no local plugins registered");
+        return 0;
+    }
+    if (dht_sidecar_ready() != 1) {
+        log(LOG_WARN, "publish_registry: sidecar not ready");
+        return 0;
+    }
+    resetScratch();
+
+    // 1. 调 dht_node_info 拿 peer_id
+    const ni_cap: i32 = 512;
+    const ni_buf_off = scratchAlloc(@intCast(ni_cap)) orelse return 0;
+    const ni_len = dht_node_info(ni_buf_off, ni_cap);
+    if (ni_len <= 0) return 0;
+    const ni_ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(ni_buf_off)));
+    const ni_json = ni_ptr[0..@intCast(ni_len)];
+    const peer_id = extractPeerId(ni_json);
+
+    // 2. 构建 registry JSON
+    const reg_cap: i32 = 1024;
+    const reg_buf_off = scratchAlloc(@intCast(reg_cap)) orelse return 0;
+    const reg_ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(reg_buf_off)));
+    const reg_slice: []u8 = reg_ptr[0..@intCast(reg_cap)];
+    var reg_pos: usize = 0;
+
+    // {"peer_id":"<peer_id>","plugins":[
+    const header_fmt = std.fmt.bufPrint(reg_slice[reg_pos..], "{{\"peer_id\":\"{s}\",\"plugins\":[", .{peer_id}) catch "";
+    @memcpy(reg_slice[reg_pos..][0..header_fmt.len], header_fmt);
+    reg_pos += header_fmt.len;
+
+    // 逐个 plugin
+    var pi: u8 = 0;
+    while (pi < g_publish_count) : (pi += 1) {
+        if (pi > 0) {
+            reg_slice[reg_pos] = ',';
+            reg_pos += 1;
+        }
+        const name = g_publish_names[pi][0..g_publish_name_lens[pi]];
+        const hash = g_publish_hashes[pi][0..g_publish_hash_lens[pi]];
+        const entry_fmt = std.fmt.bufPrint(reg_slice[reg_pos..], "{{\"name\":\"{s}\",\"hash\":\"{s}\",\"size\":{d}}}", .{ name, hash, g_publish_sizes[pi] }) catch "";
+        @memcpy(reg_slice[reg_pos..][0..entry_fmt.len], entry_fmt);
+        reg_pos += entry_fmt.len;
+    }
+    // ]}
+    reg_slice[reg_pos] = ']';
+    reg_pos += 1;
+    reg_slice[reg_pos] = '}';
+    reg_pos += 1;
+    const reg_json = reg_slice[0..reg_pos];
+
+    // 3. 构建 registry key: registry/<peer_id>/plugins 或 fallback registry/plugins
+    var key_buf: [64]u8 = undefined;
+    var key_pos: usize = 0;
+    if (peer_id.len > 0 and "registry/".len + peer_id.len + "/plugins".len <= key_buf.len) {
+        @memcpy(key_buf[key_pos..][0.."registry/".len], "registry/");
+        key_pos += "registry/".len;
+        @memcpy(key_buf[key_pos..][0..peer_id.len], peer_id);
+        key_pos += peer_id.len;
+        @memcpy(key_buf[key_pos..][0.."/plugins".len], "/plugins");
+        key_pos += "/plugins".len;
+    } else {
+        @memcpy(key_buf[0.."registry/plugins".len], "registry/plugins");
+        key_pos = "registry/plugins".len;
+    }
+    const key_s = key_buf[0..key_pos];
+
+    // 4. publish per-peer key
+    const key_off = scratchWrite(key_s) orelse return 0;
+    const reg_off = scratchWrite(reg_json) orelse return 0;
+    const ok_per = dht_put(key_off, @intCast(key_s.len), reg_off, @intCast(reg_json.len), 3);
+    var msg: [80]u8 = undefined;
+    if (ok_per == 1) {
+        const m = std.fmt.bufPrint(&msg, "publish registry → {s} ({d}B, {d} plugins)", .{ key_s, reg_json.len, g_publish_count }) catch "";
+        log(LOG_INFO, m);
+    } else {
+        const m = std.fmt.bufPrint(&msg, "publish registry per-peer FAILED: {s}", .{key_s}) catch "";
+        log(LOG_WARN, m);
+    }
+
+    // 5. 兼容 fallback: 同时 publish 全局 registry/plugins
+    if (key_pos != "registry/plugins".len or !std.mem.eql(u8, key_s, "registry/plugins")) {
+        const key_fb_off = scratchWrite("registry/plugins") orelse return 0;
+        const ok_fb = dht_put(key_fb_off, @intCast("registry/plugins".len), reg_off, @intCast(reg_json.len), 3);
+        if (ok_fb == 1) {
+            log(LOG_INFO, "publish registry → registry/plugins (global fallback)");
+        }
+    }
+
+    // 6. 通知 Native
+    var cmd: [MAX_CMD_LEN]u8 = undefined;
+    var cp: usize = 0;
+    cp += (std.fmt.bufPrint(cmd[cp..], "{{\"cmd\":\"registry_published\",\"plugins\":{d}}}", .{g_publish_count}) catch "").len;
+    emitCmd(cmd[0..cp]);
+
+    return 1;
+}
+
 /// 完整热加载演示链: dht_get registry → 解析 hash → content_fetch wasm → plugin_spawn(bytes路径)
 fn runHotreloadDemo() void {
     log(LOG_INFO, "=== hotreload demo start ===");
@@ -1115,7 +1307,16 @@ export fn on_event(event_type: u32, data_ptr: [*]const u8, data_len: u32) void {
     g_last_heartbeat_ms = env_now_ms();
     const data = if (data_len > 0) data_ptr[0..data_len] else "";
     switch (event_type) {
-        1 => log(LOG_INFO, "sidecar_ready"),
+        1 => {
+            // sidecar ready → 自动 publish 本地 registry + 自动 discover
+            log(LOG_INFO, "sidecar_ready → auto publish registry + discover");
+            resetScratch();
+            if (g_publish_count > 0) {
+                _ = publishMyRegistry();
+            }
+            // 触发首次 discoverPeerRegistry
+            g_last_discover_ms = 0; // 让下一个 tick 立即跑
+        },
         2 => log(LOG_INFO, "new_node"),
         3 => log(LOG_INFO, "dht_change"),
         4 => {

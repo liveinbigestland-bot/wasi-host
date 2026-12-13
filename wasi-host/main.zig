@@ -1584,8 +1584,7 @@ pub fn main() !void {
                 // sidecar ready 事件：首次检测到 Discovery 就绪时触发
                 const disc_now = g_disc != null;
                 if (disc_now and !last_disc_state) {
-                    core.onEvent(1, "sidecar_ready");
-                    // 自动 publish embedded plugins 到 DHT
+                    // 自动 publish embedded plugins 字节码到 DHT（原生壳做 SHA256 + publish，Core 无此能力）
                     var hexes: [embedded_list.len][content_mod.HASH_HEX_LEN]u8 = undefined;
                     for (embedded_list, 0..) |plug, i| {
                         const hex = content_mod.publish(g_alloc, plug.data) catch |err| {
@@ -1596,53 +1595,31 @@ pub fn main() !void {
                         hexes[i] = hex;
                         std.debug.print("[sidecar] published {s} → wasm/v1/{s} ({d}B)\n", .{ plug.path, hex, plug.data.len });
                     }
-                    // publish 插件索引 registry: {"peer_id":"...","plugins":[...]}
+                    // 告诉 Core 有哪些 embedded plugins — Core 负责构建 + publish registry
                     {
-                        var buf: [1024]u8 = undefined;
-                        var off: usize = 0;
-                        // 拿本节点 peer_id 做 key 后缀
-                        var my_peer_id: []const u8 = "";
-                        if (g_disc) |*disc| {
-                            if (disc.state(g_alloc)) |st| {
-                                my_peer_id = st.peer_id;
-                                defer g_alloc.free(st.management_id);
-                                defer g_alloc.free(st.peer_id);
-                                defer g_alloc.free(st.public_key_hex);
-                                for (st.listen_addrs) |a| g_alloc.free(a);
-                                g_alloc.free(st.listen_addrs);
-                                for (st.external_addrs) |a| g_alloc.free(a);
-                                g_alloc.free(st.external_addrs);
-                                g_alloc.free(st.autonat_status);
-                            } else |_| {}
-                        }
-                        const registry_key = if (my_peer_id.len > 0)
-                            std.fmt.allocPrint(g_alloc, "registry/{s}/plugins", .{my_peer_id}) catch "registry/plugins"
-                        else
-                            "registry/plugins";
-                        defer if (my_peer_id.len > 0) g_alloc.free(registry_key);
-                        off = append(buf[0..], off, "{\"peer_id\":\"");
-                        off = append(buf[0..], off, my_peer_id);
-                        off = append(buf[0..], off, "\",\"plugins\":[");
+                        var reg_json: [1024]u8 = undefined;
+                        var roff: usize = 0;
+                        roff = append(reg_json[0..], roff, "[");
                         for (embedded_list, 0..) |plug, i| {
-                            if (i > 0) off = append(buf[0..], off, ",");
+                            if (i > 0) roff = append(reg_json[0..], roff, ",");
                             const name = std.fs.path.basename(plug.path);
-                            off = append(buf[0..], off, "{\"name\":\"");
-                            off = append(buf[0..], off, name);
-                            off = append(buf[0..], off, "\",\"hash\":\"");
-                            off = append(buf[0..], off, &hexes[i]);
-                            off = append(buf[0..], off, "\",\"size\":");
-                            off = appendInt(buf[0..], off, @intCast(plug.data.len));
-                            off = append(buf[0..], off, "}");
+                            roff = append(reg_json[0..], roff, "{\"name\":\"");
+                            roff = append(reg_json[0..], roff, name);
+                            roff = append(reg_json[0..], roff, "\",\"hash\":\"");
+                            roff = append(reg_json[0..], roff, &hexes[i]);
+                            roff = append(reg_json[0..], roff, "\",\"size\":");
+                            roff = appendInt(reg_json[0..], roff, @intCast(plug.data.len));
+                            roff = append(reg_json[0..], roff, "}");
                         }
-                        off = append(buf[0..], off, "]}");
-                        const ok_per_peer = if (g_disc) |*d| d.dhtPut(registry_key, buf[0..off], "registry", 3) catch false else false;
-                        if (ok_per_peer) std.debug.print("[sidecar] published registry → {s} ({d}B)\n", .{ registry_key, off });
-                        // 兼容 fallback: 同时 publish 全局 registry/plugins
-                        if (my_peer_id.len > 0 and !std.mem.eql(u8, registry_key, "registry/plugins")) {
-                            const ok_global = if (g_disc) |*d| d.dhtPut("registry/plugins", buf[0..off], "registry", 3) catch false else false;
-                            if (ok_global) std.debug.print("[sidecar] published registry → registry/plugins (global fallback)\n", .{});
+                        roff = append(reg_json[0..], roff, "]");
+                        var rr_buf: [64]u8 = undefined;
+                        const rr_ret = core.coreControl("register_local_plugins", reg_json[0..roff], &rr_buf);
+                        if (rr_ret > 0) {
+                            std.debug.print("[core] register_local_plugins: {s}\n", .{rr_buf[0..@intCast(rr_ret)]});
                         }
                     }
+                    // 触发 Core sidecar_ready — Core 自动 publish registry + 自动 discover
+                    core.onEvent(1, "sidecar_ready");
                 }
                 last_disc_state = disc_now;
 
