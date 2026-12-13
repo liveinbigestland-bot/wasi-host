@@ -32,6 +32,13 @@ fn readWasmMem(caller: ?*h.c.wasmtime_caller_t, ptr: u32, len: u32) []const u8 {
     return base[ptr..][0..len];
 }
 
+/// safeWasmBuf: 从 WASM memory 拿可写 buffer，带 bounds check。越界返回 null
+fn safeWasmBuf(bridge: *hc.HostBridgeContext, ptr: u32, cap: u32) ?[]u8 {
+    if (ptr + cap > bridge.mem_size) return null;
+    if (ptr + cap < ptr) return null; // 溢出
+    return bridge.mem_base[ptr..][0..cap];
+}
+
 // ============================================================================
 // 系统信息 Host Funcs（纯 Zig，不需要 Discovery）
 // ============================================================================
@@ -387,7 +394,10 @@ fn corePluginInfo(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]con
         results[0].of.i32 = -1;
         return null;
     };
-    const resp_buf = bridge.mem_base[resp_ptr..][0..resp_cap];
+    const resp_buf = safeWasmBuf(bridge, resp_ptr, resp_cap) orelse {
+        results[0].of.i32 = -1;
+        return null;
+    };
     results[0].of.i32 = if (bridge.plugin.info) |cb| cb(handle, resp_buf) else -1;
     return null;
 }
@@ -399,7 +409,10 @@ fn corePluginListActive(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [
         results[0].of.i32 = -1;
         return null;
     };
-    const resp_buf = bridge.mem_base[resp_ptr..][0..resp_cap];
+    const resp_buf = safeWasmBuf(bridge, resp_ptr, resp_cap) orelse {
+        results[0].of.i32 = -1;
+        return null;
+    };
     results[0].of.i32 = if (bridge.plugin.list_active) |cb| cb(resp_buf) else -1;
     return null;
 }
@@ -416,7 +429,10 @@ fn coreDhtGet(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]const h
         return null;
     };
     const key = readWasmMem(caller, key_ptr, key_len);
-    const resp_buf = bridge.mem_base[resp_ptr..][0..resp_cap];
+    const resp_buf = safeWasmBuf(bridge, resp_ptr, resp_cap) orelse {
+        results[0].of.i32 = -1;
+        return null;
+    };
     results[0].of.i32 = if (bridge.dht.get) |cb| cb(bridge.allocator, key, resp_buf) else -1;
     return null;
 }
@@ -447,7 +463,10 @@ fn coreDhtNodeInfo(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]co
         results[0].of.i32 = -1;
         return null;
     };
-    const resp_buf = bridge.mem_base[resp_ptr..][0..resp_cap];
+    const resp_buf = safeWasmBuf(bridge, resp_ptr, resp_cap) orelse {
+        results[0].of.i32 = -1;
+        return null;
+    };
     results[0].of.i32 = if (bridge.dht.node_info) |cb| cb(bridge.allocator, resp_buf) else -1;
     return null;
 }
@@ -488,7 +507,10 @@ fn coreFsRead(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]const h
     if (!fsPathSafe(path)) return null;
     const file = std.fs.cwd().openFile(path, .{}) catch return null;
     defer file.close();
-    const buf = bridge.mem_base[buf_ptr..][0..buf_cap];
+    const buf = safeWasmBuf(bridge, buf_ptr, buf_cap) orelse {
+        results[0].of.i32 = -1;
+        return null;
+    };
     const n = file.readAll(buf) catch return null;
     results[0].of.i32 = @intCast(n);
     return null;
@@ -534,7 +556,10 @@ fn coreFsListDir(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]cons
     var dir = std.fs.cwd().openDir(path, .{}) catch return null;
     defer dir.close();
     // 写入 JSON 数组格式: ["name1","name2",...]
-    var out = bridge.mem_base[buf_ptr..][0..buf_cap];
+    var out = safeWasmBuf(bridge, buf_ptr, buf_cap) orelse {
+        results[0].of.i32 = -1;
+        return null;
+    };
     var pos: usize = 0;
     const sep = [_]u8{','};
     const open = [_]u8{'['};
@@ -578,7 +603,7 @@ fn coreContentHash(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]co
     const bridge = getBridgeCtx(caller) orelse return null;
     const input = readWasmMem(caller, input_ptr, input_len);
     // hash 输出固定 64 hex 字符
-    const out_buf = bridge.mem_base[out_ptr..][0..64];
+    const out_buf = safeWasmBuf(bridge, out_ptr, 64) orelse return null;
     if (bridge.content.hash) |cb| {
         _ = cb(input, out_buf);
     }
@@ -610,7 +635,10 @@ fn coreContentFetch(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]c
         return null;
     };
     const key = readWasmMem(caller, key_ptr, key_len);
-    const resp_buf = bridge.mem_base[resp_ptr..][0..resp_cap];
+    const resp_buf = safeWasmBuf(bridge, resp_ptr, resp_cap) orelse {
+        results[0].of.i32 = -1;
+        return null;
+    };
     results[0].of.i32 = if (bridge.content.fetch) |cb| cb(bridge.allocator, key, resp_buf) else -1;
     return null;
 }
@@ -649,7 +677,10 @@ fn coreContentCacheList(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [
         results[0].of.i32 = 0;
         return null;
     };
-    const buf = bridge.mem_base[buf_ptr..][0..buf_cap];
+    const buf = safeWasmBuf(bridge, buf_ptr, buf_cap) orelse {
+        results[0].of.i32 = 0;
+        return null;
+    };
     results[0].of.i32 = if (bridge.content.cache_list) |cb| cb(buf) else 0;
     return null;
 }
