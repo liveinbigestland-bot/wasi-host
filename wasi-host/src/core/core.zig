@@ -79,6 +79,7 @@ var g_unload_total: u32 = 0; // 累计 unload 次数
 var g_last_heartbeat_ms: i64 = 0; // Core 更新的心跳时间戳（原生壳可以读）
 var g_last_discover_ms: i64 = 0; // 上次 discoverPeerRegistry 触发时间（毫秒）
 var g_discover_running: bool = false; // discover 正在执行，防止重入
+var g_last_publish_ms: i64 = 0; // 上次 registry publish 时间（毫秒）
 
 // respawn 计数器: handle → 已 respawn 次数 (超过 3 次就放弃)
 var g_respawn_counts: [64]u8 = undefined;
@@ -197,6 +198,38 @@ fn removeLocalPlugin(name: []const u8) void {
             g_local_plugin_count -= 1;
             return;
         }
+    }
+}
+
+/// 把 Core spawn 的插件也注册到 publish 缓存 — 让其他 peer 能 discover 到
+fn addToPublishCache(name: []const u8, hash: []const u8, size: u32) void {
+    // 先查是否已存在同名 → 更新 hash + size
+    var i: usize = 0;
+    while (i < g_publish_count) : (i += 1) {
+        const existing_name = g_publish_names[i][0..g_publish_name_lens[i]];
+        if (std.mem.eql(u8, existing_name, name)) {
+            // 同名更新 — 只更新 hash（如果不同）和 size
+            if (hash.len == 64) {
+                @memcpy(g_publish_hashes[i][0..64], hash);
+                g_publish_hash_lens[i] = 64;
+            }
+            g_publish_sizes[i] = size;
+            return;
+        }
+    }
+    // 新插件 → 追加
+    if (g_publish_count < MAX_PUBLISH_PLUGINS) {
+        const idx = g_publish_count;
+        if (name.len > 0 and name.len <= MAX_PLUGIN_NAME_LEN) {
+            @memcpy(g_publish_names[idx][0..name.len], name);
+            g_publish_name_lens[idx] = @intCast(name.len);
+        }
+        if (hash.len == 64) {
+            @memcpy(g_publish_hashes[idx][0..64], hash);
+            g_publish_hash_lens[idx] = 64;
+        }
+        g_publish_sizes[idx] = size;
+        g_publish_count += 1;
     }
 }
 
@@ -886,6 +919,20 @@ export fn core_tick() void {
         }
     }
 
+    // ── 定期重发布本地 registry (每 5min) ──
+    // DHT 值可能过期或被覆盖，保持自己的 registry 新鲜
+    if (g_hotreload_triggered and g_publish_count > 0) {
+        const publish_interval_ms: i64 = 5 * 60 * 1000; // 5 分钟
+        if (g_last_publish_ms == 0 or (now_ms - g_last_publish_ms >= publish_interval_ms)) {
+            const ready = dht_sidecar_ready();
+            if (ready == 1) {
+                resetScratch();
+                _ = publishMyRegistry();
+                g_last_publish_ms = now_ms;
+            }
+        }
+    }
+
     g_last_tick_ms = now_ms;
 }
 
@@ -1016,6 +1063,8 @@ fn discoverPeerRegistry(resp: []u8) i32 {
                 if (h > 0) {
                     spawned_count += 1;
                     updateLocalPlugin(name, hash_slice, @intCast(h));
+                    // 加入 publish 缓存 — 让 version switch/new spawn 的插件也被 publish
+                    addToPublishCache(name, hash_slice, @intCast(@abs(bytes_len)));
                     var cmd: [MAX_CMD_LEN]u8 = undefined;
                     var cp: usize = 0;
                     if (is_switch) {
@@ -1267,6 +1316,8 @@ fn runHotreloadDemo() void {
         // 把 spawn 的插件记入本地 registry 缓存 — 版本对比的基础
         const hash_slice_hd: []const u8 = &hash;
         updateLocalPlugin(name, hash_slice_hd, @intCast(handle));
+        // 同时加入 publish 缓存 — Core spawn 的插件也能被其他 peer discover
+        addToPublishCache(name, hash_slice_hd, @intCast(@abs(wasm_len)));
         var tmp: [64]u8 = undefined;
         const n = std.fmt.bufPrint(&tmp, "hotreload: spawn handle={d}", .{handle}) catch break;
         log(LOG_INFO, n);
@@ -1313,12 +1364,22 @@ export fn on_event(event_type: u32, data_ptr: [*]const u8, data_len: u32) void {
             resetScratch();
             if (g_publish_count > 0) {
                 _ = publishMyRegistry();
+                g_last_publish_ms = env_now_ms();
             }
             // 触发首次 discoverPeerRegistry
             g_last_discover_ms = 0; // 让下一个 tick 立即跑
         },
-        2 => log(LOG_INFO, "new_node"),
-        3 => log(LOG_INFO, "dht_change"),
+        2 => {
+            // new_node: 新 peer 加入 DHT → 快速 discover 看有没有新插件
+            log(LOG_INFO, "new_node → trigger discover");
+            g_last_discover_ms = 0;
+        },
+        3 => {
+            // dht_change: DHT 拓扑变化 → 立即 discover + 重发布自己的 registry
+            log(LOG_INFO, "dht_change → trigger discover + republish");
+            g_last_discover_ms = 0;
+            g_last_publish_ms = 0;
+        },
         4 => {
             // plugin_completed: auto-unload（正常完成，释放资源）
             resetScratch();
