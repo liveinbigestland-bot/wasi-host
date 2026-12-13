@@ -67,6 +67,8 @@ const LOG_ERROR: i32 = 3;
 var g_initialized: bool = false;
 var g_tick_count: u64 = 0;
 var g_last_tick_ms: i64 = 0;
+var g_hotreload_triggered: bool = false; // 防止重复触发热加载
+var g_reload_hex_index: u32 = 0; // registry 遍历下标
 
 // Core 自己的 scratch buffer（从 Core 的 WASM memory 前 1MB 里切）
 // 用全局数组——wasm32 下会放在 memory 静态区，offset 固定
@@ -439,6 +441,46 @@ export fn core_control(
     return writeResp(resp, "{\"error\":\"unknown action\"}");
 }
 
+/// 从 registry JSON 里提取第 N 个 plugin 的 hash 值
+/// registry 格式: {"plugins":[{"name":"...","hash":"2cf2...","size":N},...]}
+fn extractHashAt(registry: []const u8, index: usize) ?[64]u8 {
+    var idx: usize = 0;
+    var search_start: usize = 0;
+    while (idx <= index) {
+        // 找下一个 "hash":" 位置
+        const key = "\"hash\":\"";
+        const pos = std.mem.indexOfPos(u8, registry, search_start, key) orelse return null;
+        const val_start = pos + key.len;
+        // 读 64 位 hex
+        if (val_start + 64 > registry.len) return null;
+        if (idx == index) {
+            var hex: [64]u8 = undefined;
+            @memcpy(&hex, registry[val_start..][0..64]);
+            return hex;
+        }
+        // 跳到下一个 hash（当前 hash 后第 64+2 位是结束引号，再后搜下一个 key）
+        search_start = val_start + 64 + 2;
+        idx += 1;
+    }
+    return null;
+}
+
+/// 从 registry JSON 里提取第 N 个 plugin 的 name
+fn extractNameAt(registry: []const u8, index: usize) ?[]const u8 {
+    var idx: usize = 0;
+    var search_start: usize = 0;
+    while (idx <= index) {
+        const key = "\"name\":\"";
+        const pos = std.mem.indexOfPos(u8, registry, search_start, key) orelse return null;
+        const val_start = pos + key.len;
+        const val_end = std.mem.indexOfScalar(u8, registry[val_start..], '"') orelse return null;
+        if (idx == index) return registry[val_start..][0..val_end];
+        search_start = val_start + val_end + 1;
+        idx += 1;
+    }
+    return null;
+}
+
 export fn core_tick() void {
     if (!g_initialized) return;
     g_tick_count += 1;
@@ -450,7 +492,84 @@ export fn core_tick() void {
         log(LOG_DEBUG, "tick alive");
     }
 
+    // sidecar ready 后触发热加载演示链（只触发一次）
+    if (!g_hotreload_triggered and g_tick_count > 10) {
+        const ready = dht_sidecar_ready();
+        if (ready == 1) {
+            runHotreloadDemo();
+            g_hotreload_triggered = true;
+        }
+    }
+
     g_last_tick_ms = now_ms;
+}
+
+/// 完整热加载演示链: dht_get registry → 解析 hash → content_fetch wasm → plugin_spawn(bytes路径)
+fn runHotreloadDemo() void {
+    log(LOG_INFO, "=== hotreload demo start ===");
+
+    // 1. dht_get("registry/plugins") 拿索引
+    const registry_key_off = scratchWrite("registry/plugins") orelse return;
+    const registry_cap: i32 = 4096;
+    const registry_buf_off = scratchAlloc(@intCast(registry_cap)) orelse return;
+    const registry_len = dht_get(
+        @intCast(registry_key_off),
+        @intCast("registry/plugins".len),
+        registry_buf_off,
+        registry_cap,
+    );
+    if (registry_len <= 0) {
+        log(LOG_WARN, "hotreload: registry not found");
+        return;
+    }
+    const registry = g_scratch[@intCast(registry_buf_off)..][0..@intCast(registry_len)];
+    log(LOG_INFO, "hotreload: got registry");
+
+    // 2. 遍历 registry plugins，逐个 fetch + spawn
+    var idx: usize = 0;
+    while (idx < 3) {
+        const name = extractNameAt(registry, idx) orelse break;
+        const hash = extractHashAt(registry, idx) orelse break;
+
+        // content_fetch("wasm/v1/<hash>")
+        const key = std.fmt.bufPrint(&g_scratch, "wasm/v1/{s}", .{&hash}) catch break;
+        const key_off = scratchWrite(key) orelse break;
+        const wasm_cap: i32 = 8 * 1024 * 1024;
+        const wasm_off = scratchAlloc(@intCast(wasm_cap)) orelse break;
+        const wasm_len = content_fetch(
+            @intCast(key_off),
+            @intCast(key.len),
+            wasm_off,
+            wasm_cap,
+        );
+        if (wasm_len <= 0) {
+            log(LOG_WARN, "hotreload: content_fetch failed");
+            idx += 1;
+            continue;
+        }
+        log(LOG_INFO, "hotreload: fetched wasm");
+
+        // 直接传 wasm bytes 给 plugin_spawn (Phase 8 bytes_len>0 路径)
+        const cfg_json = "{}";
+        const name_off = scratchWrite(name) orelse break;
+        const cfg_off = scratchWrite(cfg_json) orelse break;
+        log(LOG_INFO, "hotreload: spawning with bytes");
+        const handle = plugin_spawn(
+            @intCast(name_off),
+            @intCast(name.len),
+            @intCast(cfg_off),
+            @intCast(cfg_json.len),
+            wasm_off,
+            wasm_len,
+        );
+        var tmp: [64]u8 = undefined;
+        const n = std.fmt.bufPrint(&tmp, "hotreload: spawn handle={d}", .{handle}) catch break;
+        log(LOG_INFO, n);
+
+        idx += 1;
+    }
+
+    log(LOG_INFO, "=== hotreload demo done ===");
 }
 
 export fn core_deinit() void {
