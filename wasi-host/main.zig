@@ -1450,11 +1450,33 @@ pub fn main() !void {
                         hexes[i] = hex;
                         std.debug.print("[sidecar] published {s} → wasm/v1/{s} ({d}B)\n", .{ plug.path, hex, plug.data.len });
                     }
-                    // publish 插件索引 registry: {"plugins":[{"name":"ai_plugin","hash":"...","size":N},...]}
+                    // publish 插件索引 registry: {"peer_id":"...","plugins":[...]}
                     {
                         var buf: [1024]u8 = undefined;
                         var off: usize = 0;
-                        off = append(buf[0..], off, "{\"plugins\":[");
+                        // 拿本节点 peer_id 做 key 后缀
+                        var my_peer_id: []const u8 = "";
+                        if (g_disc) |*disc| {
+                            if (disc.state(g_alloc)) |st| {
+                                my_peer_id = st.peer_id;
+                                defer g_alloc.free(st.management_id);
+                                defer g_alloc.free(st.peer_id);
+                                defer g_alloc.free(st.public_key_hex);
+                                for (st.listen_addrs) |a| g_alloc.free(a);
+                                g_alloc.free(st.listen_addrs);
+                                for (st.external_addrs) |a| g_alloc.free(a);
+                                g_alloc.free(st.external_addrs);
+                                g_alloc.free(st.autonat_status);
+                            } else |_| {}
+                        }
+                        const registry_key = if (my_peer_id.len > 0)
+                            std.fmt.allocPrint(g_alloc, "registry/{s}/plugins", .{my_peer_id}) catch "registry/plugins"
+                        else
+                            "registry/plugins";
+                        defer if (my_peer_id.len > 0) g_alloc.free(registry_key);
+                        off = append(buf[0..], off, "{\"peer_id\":\"");
+                        off = append(buf[0..], off, my_peer_id);
+                        off = append(buf[0..], off, "\",\"plugins\":[");
                         for (embedded_list, 0..) |plug, i| {
                             if (i > 0) off = append(buf[0..], off, ",");
                             const name = std.fs.path.basename(plug.path);
@@ -1467,8 +1489,13 @@ pub fn main() !void {
                             off = append(buf[0..], off, "}");
                         }
                         off = append(buf[0..], off, "]}");
-                        const ok = if (g_disc) |*d| d.dhtPut("registry/plugins", buf[0..off], "registry", 3) catch false else false;
-                        if (ok) std.debug.print("[sidecar] published registry → registry/plugins ({d}B)\n", .{off});
+                        const ok_per_peer = if (g_disc) |*d| d.dhtPut(registry_key, buf[0..off], "registry", 3) catch false else false;
+                        if (ok_per_peer) std.debug.print("[sidecar] published registry → {s} ({d}B)\n", .{ registry_key, off });
+                        // 兼容 fallback: 同时 publish 全局 registry/plugins
+                        if (my_peer_id.len > 0 and !std.mem.eql(u8, registry_key, "registry/plugins")) {
+                            const ok_global = if (g_disc) |*d| d.dhtPut("registry/plugins", buf[0..off], "registry", 3) catch false else false;
+                            if (ok_global) std.debug.print("[sidecar] published registry → registry/plugins (global fallback)\n", .{});
+                        }
                     }
                 }
                 last_disc_state = disc_now;
