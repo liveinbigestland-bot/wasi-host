@@ -1176,6 +1176,13 @@ pub fn main() !void {
                 return 1;
             }
         }.cache_check,
+        .cache_save = struct {
+            fn cache_save(hash_hex: []const u8, bytes: []const u8) i32 {
+                if (!content_mod.isValidHash(hash_hex)) return 0;
+                content_mod.writeCache(hash_hex, bytes) catch return 0;
+                return 1;
+            }
+        }.cache_save,
     };
 
     var g_core_instance: ?wasmtime_rt.CoreInstance = null;

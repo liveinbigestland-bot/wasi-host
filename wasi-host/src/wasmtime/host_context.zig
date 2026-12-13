@@ -45,6 +45,8 @@ pub const ContentVTable = struct {
     fetch: ?*const fn (alloc: std.mem.Allocator, key: []const u8, resp_buf: []u8) i32 = null,
     /// content_cache_check: 本地缓存里是否有这个 hash
     cache_check: ?*const fn (hash_hex: []const u8) i32 = null,
+    /// content_cache_save: 把 bytes 写入本地缓存 wasm-cache/<hex>.wasm。返回 1=成功
+    cache_save: ?*const fn (hash_hex: []const u8, bytes: []const u8) i32 = null,
 };
 
 /// HostBridgeContext — 通过 store userdata 传给 Core host funcs 的回调表

@@ -614,6 +614,21 @@ fn coreContentCacheCheck(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: 
     return null;
 }
 
+fn coreContentCacheSave(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]const h.c.wasmtime_val_t, _: usize, results: [*c]h.c.wasmtime_val_t, _: usize) callconv(.C) ?*h.Trap {
+    const hash_ptr: u32 = @intCast(args[0].of.i32);
+    const hash_len: u32 = @intCast(args[1].of.i32);
+    const bytes_ptr: u32 = @intCast(args[2].of.i32);
+    const bytes_len: u32 = @intCast(args[3].of.i32);
+    const bridge = getBridgeCtx(caller) orelse {
+        results[0].of.i32 = 0;
+        return null;
+    };
+    const hash = readWasmMem(caller, hash_ptr, hash_len);
+    const bytes = readWasmMem(caller, bytes_ptr, bytes_len);
+    results[0].of.i32 = if (bridge.content.cache_save) |cb| cb(hash, bytes) else 0;
+    return null;
+}
+
 // ============================================================================
 // registerCoreHostFuncs — 完整 Core host func 注册
 // ============================================================================
@@ -687,6 +702,7 @@ pub fn registerCoreHostFuncs(linker: *h.Linker) void {
     register1R(linker, "env", "content_publish", @ptrCast(&coreContentPublish), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "content_fetch", @ptrCast(&coreContentFetch), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "content_cache_check", @ptrCast(&coreContentCacheCheck), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
+    register1R(linker, "env", "content_cache_save", @ptrCast(&coreContentCacheSave), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
 }
 
 // ── helper: 注册 0 params / 1 result ──
