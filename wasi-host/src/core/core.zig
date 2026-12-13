@@ -233,6 +233,25 @@ fn addToPublishCache(name: []const u8, hash: []const u8, size: u32) void {
     }
 }
 
+/// 从 publish 缓存移除一个插件 — 卸载后不应继续 advertise
+fn removeFromPublishCache(name: []const u8) void {
+    var i: usize = 0;
+    while (i < g_publish_count) : (i += 1) {
+        const n = g_publish_names[i][0..g_publish_name_lens[i]];
+        if (std.mem.eql(u8, n, name)) {
+            if (i < g_publish_count - 1) {
+                g_publish_names[i] = g_publish_names[g_publish_count - 1];
+                g_publish_name_lens[i] = g_publish_name_lens[g_publish_count - 1];
+                g_publish_hashes[i] = g_publish_hashes[g_publish_count - 1];
+                g_publish_hash_lens[i] = g_publish_hash_lens[g_publish_count - 1];
+                g_publish_sizes[i] = g_publish_sizes[g_publish_count - 1];
+            }
+            g_publish_count -= 1;
+            return;
+        }
+    }
+}
+
 fn emitCmd(cmd_json: []const u8) void {
     if (cmd_json.len == 0 or cmd_json.len > MAX_CMD_LEN) return;
     g_cmd_buf[g_cmd_head] = [_]u8{0} ** MAX_CMD_LEN;
@@ -795,10 +814,11 @@ export fn core_control(
     // ── core_metrics: Core 自监控状态 ──
     if (std.mem.eql(u8, action, "core_metrics")) {
         const now_ms = env_now_ms();
-        var tmp: [128]u8 = undefined;
-        const n = std.fmt.bufPrint(&tmp, "{{\"tick_count\":{d},\"events\":{d},\"respawns\":{d},\"unloads\":{d},\"last_heartbeat\":{d},\"now\":{d}}}", .{
-            g_tick_count,        g_event_count, g_respawn_total, g_unload_total,
-            g_last_heartbeat_ms, now_ms,
+        var tmp: [256]u8 = undefined;
+        const n = std.fmt.bufPrint(&tmp, "{{\"tick_count\":{d},\"events\":{d},\"respawns\":{d},\"unloads\":{d},\"last_heartbeat\":{d},\"now\":{d},\"local_plugins\":{d},\"publish_plugins\":{d},\"peer_ids\":{d},\"discover_running\":{},\"hotreload_done\":{}}}", .{
+            g_tick_count,        g_event_count,      g_respawn_total,       g_unload_total,
+            g_last_heartbeat_ms, now_ms,             g_local_plugin_count,  g_publish_count,
+            g_peer_id_count,     g_discover_running, g_hotreload_triggered,
         }) catch return -1;
         return writeResp(resp, n);
     }
@@ -1031,6 +1051,7 @@ fn discoverPeerRegistry(resp: []u8) i32 {
                     log(LOG_WARN, m);
                     _ = plugin_unload(@intCast(old_handle));
                     removeLocalPlugin(name);
+                    removeFromPublishCache(name);
                 }
                 version_switches += 1;
             } else {
@@ -1065,6 +1086,10 @@ fn discoverPeerRegistry(resp: []u8) i32 {
                     updateLocalPlugin(name, hash_slice, @intCast(h));
                     // 加入 publish 缓存 — 让 version switch/new spawn 的插件也被 publish
                     addToPublishCache(name, hash_slice, @intCast(@abs(bytes_len)));
+                    // 持久化 wasm 字节码到本地缓存 — 下次重启不用再从 DHT 拉
+                    const hex_off_cs = scratchWrite(hash_slice) orelse continue;
+                    const saved = content_cache_save(hex_off_cs, @intCast(hash_slice.len), bytes_off, bytes_len);
+                    if (saved == 1) log(LOG_DEBUG, "discover: saved wasm to cache");
                     var cmd: [MAX_CMD_LEN]u8 = undefined;
                     var cp: usize = 0;
                     if (is_switch) {
@@ -1417,7 +1442,10 @@ fn autoUnload(json: []const u8) void {
     g_unload_total += 1;
     // 同步移除本地 registry 缓存（保持版本对比基线一致）
     const name = extractName(json);
-    if (name.len > 0) removeLocalPlugin(name);
+    if (name.len > 0) {
+        removeLocalPlugin(name);
+        removeFromPublishCache(name);
+    }
     const msg = std.fmt.bufPrint(&g_scratch, "auto_unload handle={d} ({s})", .{ handle, name }) catch "auto_unload";
     log(LOG_INFO, msg);
     _ = plugin_unload(@intCast(handle));
@@ -1464,7 +1492,10 @@ fn smartHandleEvent(json: []const u8, kind: FailureKind) void {
         resetScratch();
         g_unload_total += 1;
         // 同步移除本地 registry 缓存
-        if (name.len > 0) removeLocalPlugin(name);
+        if (name.len > 0) {
+            removeLocalPlugin(name);
+            removeFromPublishCache(name);
+        }
         const msg = std.fmt.bufPrint(&g_scratch, "give up respawn handle={d} (3x), unload", .{handle}) catch "";
         log(LOG_ERROR, msg);
         _ = plugin_unload(@intCast(handle));
