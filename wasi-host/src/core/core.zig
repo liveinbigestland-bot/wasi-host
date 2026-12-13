@@ -31,6 +31,7 @@ extern fn env_sleep_ms(ms: i32) void;
 extern fn env_log(level: i32, msg_off: i32, msg_len: i32) void;
 
 extern fn plugin_spawn(name_off: i32, name_len: i32, cfg_off: i32, cfg_len: i32, bytes_off: i32, bytes_len: i32) i32;
+extern fn plugin_spawn_from_hash(name_off: i32, name_len: i32, cfg_off: i32, cfg_len: i32, hex_off: i32, hex_len: i32) i32;
 extern fn plugin_cancel(handle: i32) i32;
 extern fn plugin_pause(handle: i32) i32;
 extern fn plugin_resume(handle: i32) i32;
@@ -53,6 +54,7 @@ extern fn fs_list_dir(path_off: i32, path_len: i32, buf_off: i32, buf_cap: i32) 
 extern fn content_hash(bytes_off: i32, bytes_len: i32, hex_off: i32) void;
 extern fn content_publish(key_off: i32, key_len: i32, val_off: i32, val_len: i32) i32;
 extern fn content_fetch(key_off: i32, key_len: i32, buf_off: i32, buf_cap: i32) i32;
+extern fn content_fetch_save(key_off: i32, key_len: i32, hex_off: i32, hex_len: i32) i32;
 extern fn content_cache_check(hex_off: i32, hex_len: i32) i32;
 extern fn content_cache_save(hex_off: i32, hex_len: i32, bytes_off: i32, bytes_len: i32) i32;
 extern fn content_cache_list(buf_off: i32, buf_cap: i32) i32;
@@ -287,7 +289,7 @@ fn incRespawnCount(handle: u32) u8 {
 
 // Core 自己的 scratch buffer（从 Core 的 WASM memory 前 1MB 里切）
 // 用全局数组——wasm32 下会放在 memory 静态区，offset 固定
-var g_scratch: [4 * 1024 * 1024]u8 = undefined;
+var g_scratch: [256 * 1024]u8 = undefined;
 var g_scratch_offset: u32 = 0;
 
 fn resetScratch() void {
@@ -1083,35 +1085,33 @@ fn discoverPeerRegistry(resp: []u8) i32 {
                 new_versions += 1;
             }
 
-            // resetScratch: 每次 fetch 前清空 — 保证 4MB fetch buffer 能放下
+            // Core 零字节搬运路径 — 只传 dht_key + hash 字符串
             resetScratch();
 
-            // 构建 wasm key + content_fetch
+            // 先查本地缓存是否已存在 — 避免重复拉 DHT
+            const hex_off = scratchWrite(hash_slice) orelse break;
+            const cached = content_cache_check(hex_off, 64);
             const wk_pre = "wasm/v1/";
             var wasm_key: [72]u8 = undefined;
             @memcpy(wasm_key[0..wk_pre.len], wk_pre);
-            const local_h_slice: []const u8 = &local_hashes[di];
-            @memcpy(wasm_key[wk_pre.len..][0..64], local_h_slice);
+            @memcpy(wasm_key[wk_pre.len..][0..64], local_hashes[di][0..]);
             const wk_s = wasm_key[0..72];
             const wk_off = scratchWrite(wk_s) orelse break;
 
-            // 用 scratchAlloc 拿 4MB fetch buffer (匹配 scratch 总大小)
-            const fetch_cap: i32 = 4 * 1024 * 1024;
-            const fetch_off = scratchAlloc(@intCast(fetch_cap)) orelse break;
-            const fetch_len = content_fetch(wk_off, @intCast(wk_s.len), fetch_off, fetch_cap);
-            if (fetch_len <= 0) continue;
+            if (cached == 0) {
+                // host 内部拉 DHT + 写 wasm-cache/<hash>.wasm — Core 零 buffer
+                const saved = content_fetch_save(wk_off, @intCast(wk_s.len), hex_off, 64);
+                if (saved == 0) continue;
+            }
 
-            // spawn + cache_save
+            // spawn_from_hash — host 从 cache 读 wasm，Core 只传 64B hash
             const cfg_off = scratchWrite("{}") orelse break;
             const name_off = scratchWrite(name) orelse break;
-            const h = plugin_spawn(name_off, @intCast(name.len), cfg_off, 2, fetch_off, fetch_len);
+            const h = plugin_spawn_from_hash(name_off, @intCast(name.len), cfg_off, 2, hex_off, 64);
             if (h > 0) {
                 spawned_count += 1;
                 updateLocalPlugin(name, hash_slice, @intCast(h));
-                addToPublishCache(name, hash_slice, @intCast(@abs(fetch_len)));
-                // hash 在 scratch wk_off+8 处 (wasm_key = "wasm/v1/" + 64hex)
-                const saved = content_cache_save(wk_off + 8, 64, fetch_off, fetch_len);
-                if (saved == 1) log(LOG_DEBUG, "discover: saved wasm to cache");
+                addToPublishCache(name, hash_slice, 0); // host 知道 size，Core 传 0 即可
                 var cmd: [MAX_CMD_LEN]u8 = undefined;
                 var cp: usize = 0;
                 cp += (std.fmt.bufPrint(cmd[cp..], "{{\"cmd\":\"{s}\",\"peer\":\"{s}\",\"plugin\":\"{s}\",\"handle\":{d}}}", .{ if (is_switch) "version_switched" else "discover_spawned", peer_id, name, h }) catch "").len;

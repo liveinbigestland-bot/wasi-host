@@ -324,6 +324,24 @@ fn corePluginSpawn(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]co
     return null;
 }
 
+fn corePluginSpawnFromHash(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]const h.c.wasmtime_val_t, _: usize, results: [*c]h.c.wasmtime_val_t, _: usize) callconv(.C) ?*h.Trap {
+    const name_ptr: u32 = @intCast(args[0].of.i32);
+    const name_len: u32 = @intCast(args[1].of.i32);
+    const cfg_ptr: u32 = @intCast(args[2].of.i32);
+    const cfg_len: u32 = @intCast(args[3].of.i32);
+    const hash_ptr: u32 = @intCast(args[4].of.i32);
+    const hash_len: u32 = @intCast(args[5].of.i32);
+    const bridge = getBridgeCtx(caller) orelse {
+        results[0].of.i32 = -1;
+        return null;
+    };
+    const name = readWasmMem(caller, name_ptr, name_len);
+    const cfg = readWasmMem(caller, cfg_ptr, cfg_len);
+    const hash = readWasmMem(caller, hash_ptr, hash_len);
+    results[0].of.i32 = if (bridge.plugin.spawn_from_hash) |cb| cb(name, cfg, hash) else -1;
+    return null;
+}
+
 fn corePluginCancel(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]const h.c.wasmtime_val_t, _: usize, results: [*c]h.c.wasmtime_val_t, _: usize) callconv(.C) ?*h.Trap {
     const handle: u32 = @intCast(args[0].of.i32);
     const bridge = getBridgeCtx(caller) orelse {
@@ -670,6 +688,21 @@ fn coreContentCacheSave(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [
     return null;
 }
 
+fn coreContentFetchSave(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]const h.c.wasmtime_val_t, _: usize, results: [*c]h.c.wasmtime_val_t, _: usize) callconv(.C) ?*h.Trap {
+    const key_ptr: u32 = @intCast(args[0].of.i32);
+    const key_len: u32 = @intCast(args[1].of.i32);
+    const hash_ptr: u32 = @intCast(args[2].of.i32);
+    const hash_len: u32 = @intCast(args[3].of.i32);
+    const bridge = getBridgeCtx(caller) orelse {
+        results[0].of.i32 = 0;
+        return null;
+    };
+    const key = readWasmMem(caller, key_ptr, key_len);
+    const hash = readWasmMem(caller, hash_ptr, hash_len);
+    results[0].of.i32 = if (bridge.content.fetch_save) |cb| cb(bridge.allocator, key, hash) else 0;
+    return null;
+}
+
 fn coreContentCacheList(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]const h.c.wasmtime_val_t, _: usize, results: [*c]h.c.wasmtime_val_t, _: usize) callconv(.C) ?*h.Trap {
     const buf_ptr: u32 = @intCast(args[0].of.i32);
     const buf_cap: u32 = @intCast(args[1].of.i32);
@@ -740,6 +773,7 @@ pub fn registerCoreHostFuncs(linker: *h.Linker) void {
 
     // ── plugin namespace — 所有 plugin_* 返回 i32 ──
     register1R(linker, "env", "plugin_spawn", @ptrCast(&corePluginSpawn), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
+    register1R(linker, "env", "plugin_spawn_from_hash", @ptrCast(&corePluginSpawnFromHash), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "plugin_cancel", @ptrCast(&corePluginCancel), &.{h.c.WASMTIME_I32}, h.c.WASMTIME_I32);
     register1R(linker, "env", "plugin_pause", @ptrCast(&corePluginPause), &.{h.c.WASMTIME_I32}, h.c.WASMTIME_I32);
     register1R(linker, "env", "plugin_resume", @ptrCast(&corePluginResume), &.{h.c.WASMTIME_I32}, h.c.WASMTIME_I32);
@@ -765,6 +799,7 @@ pub fn registerCoreHostFuncs(linker: *h.Linker) void {
     register1R(linker, "env", "content_hash", @ptrCast(&coreContentHash), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, null); // void return
     register1R(linker, "env", "content_publish", @ptrCast(&coreContentPublish), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "content_fetch", @ptrCast(&coreContentFetch), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
+    register1R(linker, "env", "content_fetch_save", @ptrCast(&coreContentFetchSave), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "content_cache_check", @ptrCast(&coreContentCacheCheck), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "content_cache_save", @ptrCast(&coreContentCacheSave), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "content_cache_list", @ptrCast(&coreContentCacheList), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);

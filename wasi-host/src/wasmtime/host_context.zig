@@ -24,6 +24,8 @@ pub const DhtVTable = struct {
 pub const PluginVTable = struct {
     /// plugin_spawn: 启动插件实例。bytes_len>0 → PM.startFromBytes；bytes_len=0 → 从文件按 name 加载。返回 handle (>0)，-1 表示失败
     spawn: ?*const fn (name: []const u8, cfg: []const u8, bytes: []const u8) i32 = null,
+    /// plugin_spawn_from_hash: 只传 name + cfg + hash，host 自己从 wasm-cache/<hash>.wasm 读字节码 spawn。返回 handle
+    spawn_from_hash: ?*const fn (name: []const u8, cfg: []const u8, hash_hex: []const u8) i32 = null,
     plugin_cancel: ?*const fn (handle: u32) i32 = null,
     plugin_pause: ?*const fn (handle: u32) i32 = null,
     plugin_resume: ?*const fn (handle: u32) i32 = null,
@@ -43,8 +45,11 @@ pub const ContentVTable = struct {
     hash: ?*const fn (input: []const u8, out: []u8) i32 = null,
     /// content_publish: 发布字节码到 DHT
     publish: ?*const fn (alloc: std.mem.Allocator, key: []const u8, value: []const u8) i32 = null,
-    /// content_fetch: 从 DHT 拉取，写入 resp_buf
+    /// content_fetch: 从 DHT 拉取，写入 resp_buf（Core scratch 路径）
     fetch: ?*const fn (alloc: std.mem.Allocator, key: []const u8, resp_buf: []u8) i32 = null,
+    /// content_fetch_save: host 内部从 DHT 流式拉取 wasm + 直接写 wasm-cache/<hash>.wasm
+    /// 全程不碰 Core scratch，Core 只传 dht_key + hash（各 64B）。返回 1=成功 0=失败
+    fetch_save: ?*const fn (alloc: std.mem.Allocator, dht_key: []const u8, hash_hex: []const u8) i32 = null,
     /// content_cache_check: 本地缓存里是否有这个 hash
     cache_check: ?*const fn (hash_hex: []const u8) i32 = null,
     /// content_cache_save: 把 bytes 写入本地缓存 wasm-cache/<hex>.wasm。返回 1=成功

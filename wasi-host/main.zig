@@ -972,6 +972,33 @@ pub fn main() !void {
                 return @intCast(handle);
             }
         }.spawn,
+        // Core 只传 name + cfg + hash，host 从 wasm-cache/<hash>.wasm 读字节码
+        .spawn_from_hash = struct {
+            fn spawn_from_hash(name_: []const u8, cfg_: []const u8, hash_hex: []const u8) i32 {
+                const pm = g_plugin_manager orelse return -1;
+                if (!content_mod.isValidHash(hash_hex)) return -1;
+                const path = std.fmt.allocPrint(g_alloc, "{s}/{s}.wasm", .{ content_mod.cache_dir, hash_hex }) catch return -1;
+                defer g_alloc.free(path);
+                const file = std.fs.cwd().openFile(path, .{}) catch return -1;
+                defer file.close();
+                const bytes = file.readToEndAlloc(g_alloc, 1024 * 1024 * 10) catch return -1;
+                defer g_alloc.free(bytes);
+
+                // 解析 cfg JSON
+                var cfg_snap = plugin_mod.ConfigSnapshot{};
+                if (cfg_.len > 0) {
+                    var p = std.json.parseFromSlice(std.json.Value, g_alloc, cfg_, .{}) catch return -1;
+                    defer p.deinit();
+                    const root = p.value.object;
+                    if (root.get("timeout_ms")) |v| cfg_snap.timeout_ms = @intCast(v.integer);
+                    if (root.get("mem_kb")) |v| cfg_snap.mem_kb = @intCast(v.integer);
+                    if (root.get("network")) |v| cfg_snap.network = v.bool;
+                    if (root.get("write")) |v| cfg_snap.write = v.bool;
+                }
+                const handle = pm.startFromBytes(name_, bytes, cfg_snap) catch return -1;
+                return @intCast(handle);
+            }
+        }.spawn_from_hash,
         .plugin_cancel = struct {
             fn cancel(handle: u32) i32 {
                 const pm = g_plugin_manager orelse return 0;
@@ -1218,6 +1245,27 @@ pub fn main() !void {
                 return @intCast(n);
             }
         }.fetch,
+        // Core 只传 dht_key + hash，host 内部拉取 + 直接写磁盘，不碰 Core scratch
+        .fetch_save = struct {
+            fn fetch_save(a: std.mem.Allocator, dht_key: []const u8, hash_hex: []const u8) i32 {
+                if (!content_mod.isValidHash(hash_hex)) return 0;
+                // 先检查 cache 已存在
+                const path = std.fmt.allocPrint(g_alloc, "{s}/{s}.wasm", .{ content_mod.cache_dir, hash_hex }) catch return 0;
+                defer g_alloc.free(path);
+                if (std.fs.cwd().openFile(path, .{})) |f| {
+                    f.close();
+                    return 1; // 已存在 = 成功
+                } else |_| {}
+                // 从 DHT 拉
+                const disc = if (g_disc) |*d| d else return 0;
+                const entry = disc.dhtGet(a, dht_key) catch return 0;
+                const e = entry orelse return 0;
+                if (!e.found) return 0;
+                // 流式写磁盘 — host 内部持有 bytes，不碰 Core scratch
+                content_mod.writeCache(hash_hex, e.value) catch return 0;
+                return 1;
+            }
+        }.fetch_save,
         // Core 传 hash_hex（64 字符小写 hex），查本地 wasm-cache/<hex>.wasm
         .cache_check = struct {
             fn cache_check(hash_hex: []const u8) i32 {
