@@ -1183,6 +1183,49 @@ pub fn main() !void {
                 return 1;
             }
         }.cache_save,
+        .cache_list = struct {
+            fn cache_list(buf: []u8) i32 {
+                std.fs.cwd().makeDir(content_mod.cache_dir) catch {};
+                var dir = std.fs.cwd().openDir(content_mod.cache_dir, .{ .iterate = true }) catch {
+                    @memcpy(buf[0..2], "[]");
+                    return 2;
+                };
+                defer dir.close();
+                var off: usize = 0;
+                off = append(buf, off, "[");
+                var first = true;
+                var count: usize = 0;
+                var it = dir.iterate();
+                while (it.next() catch null) |entry| {
+                    if (entry.kind != .file) continue;
+                    const name = entry.name;
+                    if (!std.mem.endsWith(u8, name, ".wasm")) continue;
+                    if (!first) off = append(buf, off, ",");
+                    first = false;
+                    off = append(buf, off, "\"");
+                    off = append(buf, off, name[0 .. name.len - 5]);
+                    off = append(buf, off, "\"");
+                    count += 1;
+                    if (count >= 16) break;
+                }
+                off = append(buf, off, "]");
+                return @intCast(off);
+            }
+        }.cache_list,
+        .cache_clear = struct {
+            fn cache_clear() i32 {
+                var dir = std.fs.cwd().openDir(content_mod.cache_dir, .{ .iterate = true }) catch return 0;
+                defer dir.close();
+                var it = dir.iterate();
+                var removed: i32 = 0;
+                while (it.next() catch null) |entry| {
+                    if (!std.mem.endsWith(u8, entry.name, ".wasm")) continue;
+                    dir.deleteFile(entry.name) catch continue;
+                    removed += 1;
+                }
+                return removed;
+            }
+        }.cache_clear,
     };
 
     var g_core_instance: ?wasmtime_rt.CoreInstance = null;
@@ -1260,6 +1303,12 @@ pub fn main() !void {
             const cache_ret = core.coreControl("content_cache_check", "0000000000000000000000000000000000000000000000000000000000000000", &resp_buf);
             if (cache_ret > 0) {
                 std.debug.print("[core] core_control('content_cache_check') = {d}, resp='{s}'\n", .{ cache_ret, resp_buf[0..@intCast(cache_ret)] });
+            }
+
+            // content_cache_list — 列出 wasm-cache 目录
+            const cache_list_ret = core.coreControl("content_cache_list", "", &resp_buf);
+            if (cache_list_ret > 0) {
+                std.debug.print("[core] core_control('content_cache_list') = {d}, resp='{s}'\n", .{ cache_list_ret, resp_buf[0..@intCast(cache_list_ret)] });
             }
 
             // dht_node_info — 无 sidecar → graceful fallback JSON

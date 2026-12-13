@@ -629,6 +629,25 @@ fn coreContentCacheSave(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [
     return null;
 }
 
+fn coreContentCacheList(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]const h.c.wasmtime_val_t, _: usize, results: [*c]h.c.wasmtime_val_t, _: usize) callconv(.C) ?*h.Trap {
+    const buf_ptr: u32 = @intCast(args[0].of.i32);
+    const buf_cap: u32 = @intCast(args[1].of.i32);
+    const bridge = getBridgeCtx(caller) orelse {
+        results[0].of.i32 = 0;
+        return null;
+    };
+    const buf = bridge.mem_base[buf_ptr..][0..buf_cap];
+    results[0].of.i32 = if (bridge.content.cache_list) |cb| cb(buf) else 0;
+    return null;
+}
+
+fn coreContentCacheClear(_: ?*anyopaque, _caller: ?*h.c.wasmtime_caller_t, _args: [*c]const h.c.wasmtime_val_t, _: usize, results: [*c]h.c.wasmtime_val_t, _: usize) callconv(.C) ?*h.Trap {
+    _ = _caller;
+    _ = _args;
+    results[0].of.i32 = 0;
+    return null;
+}
+
 // ============================================================================
 // registerCoreHostFuncs — 完整 Core host func 注册
 // ============================================================================
@@ -703,6 +722,8 @@ pub fn registerCoreHostFuncs(linker: *h.Linker) void {
     register1R(linker, "env", "content_fetch", @ptrCast(&coreContentFetch), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "content_cache_check", @ptrCast(&coreContentCacheCheck), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "content_cache_save", @ptrCast(&coreContentCacheSave), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
+    register1R(linker, "env", "content_cache_list", @ptrCast(&coreContentCacheList), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
+    register1R(linker, "env", "content_cache_clear", @ptrCast(&coreContentCacheClear), &.{}, h.c.WASMTIME_I32);
 }
 
 // ── helper: 注册 0 params / 1 result ──

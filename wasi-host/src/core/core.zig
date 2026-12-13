@@ -54,6 +54,8 @@ extern fn content_publish(key_off: i32, key_len: i32, val_off: i32, val_len: i32
 extern fn content_fetch(key_off: i32, key_len: i32, buf_off: i32, buf_cap: i32) i32;
 extern fn content_cache_check(hex_off: i32, hex_len: i32) i32;
 extern fn content_cache_save(hex_off: i32, hex_len: i32, bytes_off: i32, bytes_len: i32) i32;
+extern fn content_cache_list(buf_off: i32, buf_cap: i32) i32;
+extern fn content_cache_clear() i32;
 
 // 日志级别
 const LOG_DEBUG: i32 = 0;
@@ -80,18 +82,26 @@ fn resetScratch() void {
     g_scratch_offset = 0;
 }
 
-/// 给字符串数据在 scratch 里分配空间，返回 i32 offset
+/// g_scratch 在 WASM memory 里的绝对起始地址
+fn scratchBase() u32 {
+    return @intCast(@intFromPtr(&g_scratch[0]));
+}
+
+/// 给字符串数据在 scratch 里分配空间，返回 i32 WASM memory 绝对 offset
 fn scratchWrite(data: []const u8) ?i32 {
     if (g_scratch_offset + @as(u32, @intCast(data.len)) > g_scratch.len) return null;
-    const off = g_scratch_offset;
+    const base: u32 = @intCast(@intFromPtr(&g_scratch[0]));
+    @memcpy(g_scratch[g_scratch_offset..][0..data.len], data);
+    const off = base + g_scratch_offset;
     g_scratch_offset += @intCast(data.len);
-    @memcpy(g_scratch[off..][0..data.len], data);
     return @intCast(off);
 }
 
+/// 给原始 bytes 在 scratch 里分配空间，返回 i32 WASM memory 绝对 offset
 fn scratchAlloc(cap: usize) ?i32 {
     if (g_scratch_offset + @as(u32, @intCast(cap)) > g_scratch.len) return null;
-    const off = g_scratch_offset;
+    const base: u32 = @intCast(@intFromPtr(&g_scratch[0]));
+    const off = base + g_scratch_offset;
     g_scratch_offset += @intCast(cap);
     return @intCast(off);
 }
@@ -179,6 +189,7 @@ export fn core_control(
     resp_cap: u32,
 ) i32 {
     if (!g_initialized) return -1;
+    resetScratch();
 
     const action = action_ptr[0..action_len];
     const params = params_ptr[0..params_len];
@@ -204,8 +215,9 @@ export fn core_control(
         if (params_len == 0) return -1;
         const hex_off = scratchAlloc(64) orelse return -1;
         content_hash(@intCast(@intFromPtr(params.ptr)), @intCast(params.len), hex_off);
-        // 直接从 scratch 读 hex
-        const hex = g_scratch[@intCast(hex_off)..][0..64];
+        // 直接用原生指针读 WASM memory（hex_off 是绝对偏移）
+        const hex_ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(hex_off)));
+        const hex = hex_ptr[0..64];
         return writeResp(resp, hex);
     }
 
@@ -438,6 +450,25 @@ export fn core_control(
         );
     }
 
+    // ── content_cache_list: 列出 wasm-cache 目录 ──
+    if (std.mem.eql(u8, action, "content_cache_list")) {
+        const cap: i32 = 4096;
+        const buf_off = scratchAlloc(@intCast(cap)) orelse return -1;
+        const list_len = content_cache_list(buf_off, cap);
+        // 直接用原生指针读 WASM memory（不用 g_scratch 数组）
+        const abs_ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(buf_off)));
+        const list_str = abs_ptr[0..@intCast(list_len)];
+        return writeResp(resp, list_str);
+    }
+
+    // ── content_cache_clear: 清空 wasm-cache 目录 ──
+    if (std.mem.eql(u8, action, "content_cache_clear")) {
+        const removed = content_cache_clear();
+        var tmp: [32]u8 = undefined;
+        const n = std.fmt.bufPrint(&tmp, "{{\"removed\":{d}}}", .{removed}) catch return -1;
+        return writeResp(resp, n);
+    }
+
     // 未知 action
     return writeResp(resp, "{\"error\":\"unknown action\"}");
 }
@@ -523,7 +554,8 @@ fn runHotreloadDemo() void {
         log(LOG_WARN, "hotreload: registry not found");
         return;
     }
-    const registry = g_scratch[@intCast(registry_buf_off)..][0..@intCast(registry_len)];
+    const reg_ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(registry_buf_off)));
+    const registry = reg_ptr[0..@intCast(registry_len)];
     log(LOG_INFO, "hotreload: got registry");
 
     // 2. 遍历 registry plugins，逐个 fetch + spawn + cache

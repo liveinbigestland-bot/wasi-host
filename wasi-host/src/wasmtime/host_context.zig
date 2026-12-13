@@ -47,6 +47,10 @@ pub const ContentVTable = struct {
     cache_check: ?*const fn (hash_hex: []const u8) i32 = null,
     /// content_cache_save: 把 bytes 写入本地缓存 wasm-cache/<hex>.wasm。返回 1=成功
     cache_save: ?*const fn (hash_hex: []const u8, bytes: []const u8) i32 = null,
+    /// content_cache_list: 列出 wasm-cache 目录下所有 .wasm 文件，写入 buf 为 JSON 数组。返回写入字节数
+    cache_list: ?*const fn (buf: []u8) i32 = null,
+    /// content_cache_clear: 清空 wasm-cache 目录。返回 1=成功
+    cache_clear: ?*const fn () i32 = null,
 };
 
 /// HostBridgeContext — 通过 store userdata 传给 Core host funcs 的回调表
