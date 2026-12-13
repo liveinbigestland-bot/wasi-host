@@ -1102,12 +1102,34 @@ pub fn main() !void {
                     @memcpy(resp_buf[0..n], empty[0..n]);
                     return @intCast(n);
                 }
-                const tmp = std.fmt.bufPrint(resp_buf, "{{\"count\":{d}}}", .{all.len}) catch {
-                    const n = @min(empty.len, resp_buf.len);
-                    @memcpy(resp_buf[0..n], empty[0..n]);
-                    return @intCast(n);
-                };
-                return @intCast(tmp.len);
+                // 拼完整 JSON 数组: [{"handle":N,"name":"...","state":"...","duration_ms":N,"exit_code":N}, ...]
+                var off: usize = 0;
+                off = append(resp_buf[off..], off, "[");
+                for (all, 0..) |info, i| {
+                    if (i > 0) off = append(resp_buf[off..], off, ",");
+                    off = append(resp_buf[off..], off, "{\"handle\":");
+                    off = appendInt(resp_buf[off..], off, @intCast(info.handle));
+                    off = append(resp_buf[off..], off, ",\"name\":\"");
+                    off = append(resp_buf[off..], off, info.name);
+                    off = append(resp_buf[off..], off, "\",\"state\":\"");
+                    const state_str = switch (info.state) {
+                        .running => "running",
+                        .paused => "paused",
+                        .completed => "completed",
+                        .failed => "failed",
+                        .cancelled => "cancelled",
+                        .timeout => "timeout",
+                        .starting => "starting",
+                    };
+                    off = append(resp_buf[off..], off, state_str);
+                    off = append(resp_buf[off..], off, "\",\"duration_ms\":");
+                    off = appendInt(resp_buf[off..], off, @intCast(@min(info.duration_ms, std.math.maxInt(u32))));
+                    off = append(resp_buf[off..], off, ",\"exit_code\":");
+                    off = appendInt(resp_buf[off..], off, @intCast(@abs(info.exit_code)));
+                    off = append(resp_buf[off..], off, "}");
+                }
+                off = append(resp_buf[off..], off, "]");
+                return @intCast(off);
             }
         }.list_active,
     };
@@ -1404,6 +1426,14 @@ pub fn main() !void {
                 const disc_now = g_disc != null;
                 if (disc_now and !last_disc_state) {
                     core.onEvent(1, "sidecar_ready");
+                    // 自动 publish embedded plugins 到 DHT
+                    for (embedded_list) |plug| {
+                        const hex = content_mod.publish(g_alloc, plug.data) catch |err| {
+                            std.debug.print("[sidecar] publish {s} failed: {}\n", .{ plug.path, err });
+                            continue;
+                        };
+                        std.debug.print("[sidecar] published {s} → wasm/v1/{s} ({d}B)\n", .{ plug.path, hex, plug.data.len });
+                    }
                 }
                 last_disc_state = disc_now;
             }

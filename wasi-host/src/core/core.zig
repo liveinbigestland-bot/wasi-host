@@ -405,6 +405,14 @@ export fn core_control(
         return if (found) writeResp(resp, "{\"cached\":true}") else writeResp(resp, "{\"cached\":false}");
     }
 
+    // ── pm_status: Core.tick 定期查询 PM 状态变化 ──
+    if (std.mem.eql(u8, action, "pm_status")) {
+        return plugin_list_active(
+            @intCast(@intFromPtr(resp.ptr)),
+            @intCast(resp.len),
+        );
+    }
+
     // 未知 action
     return writeResp(resp, "{\"error\":\"unknown action\"}");
 }
