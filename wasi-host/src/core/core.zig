@@ -1,0 +1,286 @@
+/// Core WASM — 可热更新的插件运行时核心
+///
+/// 所有 host func 通过 **纯 i32 offset** 传参（避开 wasmtime many pointer bug）
+/// Core 导出给原生壳用 wasm32 指针，Core 调 host func 用 i32 offset
+///
+/// Core 导出函数（原生壳调用，Core 侧用 wasm32 指针类型）：
+///   core_init      (config_ptr, config_len)             → i32
+///   core_control   (action_ptr, action_len,             → i32  返回 response_len
+///                   params_ptr, params_len,
+///                   resp_ptr,  resp_cap)
+///   core_tick      ()                                    → void
+///   core_deinit    ()                                    → void
+///   on_event       (event_type, data_ptr, data_len)      → void
+///   on_timer       (timer_id, cookie)                    → void
+///   main           ()                                    → void
+///
+/// Core 导入函数（Core 调用，全部 i32 offset）：
+///   env_log(level, msg_off, msg_len)
+///   plugin_spawn/cancel/pause/resume/unload/state/info/list_active  — i32 in/out
+///   dht_get/put/node_info/sidecar_ready
+///   fs_read/write/exists/list_dir
+///   content_hash/publish/fetch/cache_check
+const std = @import("std");
+
+// ============================================================================
+// Host API Declarations — 全部 i32 offset 版本（和 host_bridge 注册一致）
+// ============================================================================
+
+extern fn env_now_ms() i64;
+extern fn env_sleep_ms(ms: i32) void;
+extern fn env_log(level: i32, msg_off: i32, msg_len: i32) void;
+
+extern fn plugin_spawn(wasm_off: i32, wasm_len: i32, name_off: i32, name_len: i32, cfg_off: i32, cfg_len: i32) i32;
+extern fn plugin_cancel(handle: i32) i32;
+extern fn plugin_pause(handle: i32) i32;
+extern fn plugin_resume(handle: i32) i32;
+extern fn plugin_unload(handle: i32) i32;
+extern fn plugin_state(handle: i32, state_out: i32) i32;
+extern fn plugin_info(handle: i32, buf_off: i32, buf_cap: i32) i32;
+extern fn plugin_list_active(buf_off: i32, buf_cap: i32) i32;
+
+extern fn dht_get(key_off: i32, key_len: i32, buf_off: i32, buf_cap: i32) i32;
+extern fn dht_put(key_off: i32, key_len: i32, val_off: i32, val_len: i32, perm: i32) i32;
+extern fn dht_node_info(buf_off: i32, buf_cap: i32) i32;
+extern fn dht_sidecar_ready() i32;
+
+extern fn fs_read(path_off: i32, path_len: i32, buf_off: i32, buf_cap: i32) i32;
+extern fn fs_write(path_off: i32, path_len: i32, data_off: i32, data_len: i32) i32;
+extern fn fs_exists(path_off: i32, path_len: i32) i32;
+extern fn fs_list_dir(path_off: i32, path_len: i32, buf_off: i32, buf_cap: i32) i32;
+
+extern fn content_hash(bytes_off: i32, bytes_len: i32, hex_off: i32) void;
+extern fn content_publish(key_off: i32, key_len: i32, val_off: i32, val_len: i32) i32;
+extern fn content_fetch(key_off: i32, key_len: i32, buf_off: i32, buf_cap: i32) i32;
+extern fn content_cache_check(hex_off: i32, hex_len: i32) i32;
+
+// 日志级别
+const LOG_DEBUG: i32 = 0;
+const LOG_INFO: i32 = 1;
+const LOG_WARN: i32 = 2;
+const LOG_ERROR: i32 = 3;
+
+// ============================================================================
+// Core 内部状态
+// ============================================================================
+
+var g_initialized: bool = false;
+var g_tick_count: u64 = 0;
+var g_last_tick_ms: i64 = 0;
+
+// Core 自己的 scratch buffer（从 Core 的 WASM memory 前 1MB 里切）
+// 用全局数组——wasm32 下会放在 memory 静态区，offset 固定
+var g_scratch: [1024 * 1024]u8 = undefined;
+var g_scratch_offset: u32 = 0;
+
+fn resetScratch() void {
+    g_scratch_offset = 0;
+}
+
+/// 给字符串数据在 scratch 里分配空间，返回 i32 offset
+fn scratchWrite(data: []const u8) ?i32 {
+    if (g_scratch_offset + @as(u32, @intCast(data.len)) > g_scratch.len) return null;
+    const off = g_scratch_offset;
+    g_scratch_offset += @intCast(data.len);
+    @memcpy(g_scratch[off..][0..data.len], data);
+    return @intCast(off);
+}
+
+fn scratchAlloc(cap: usize) ?i32 {
+    if (g_scratch_offset + @as(u32, @intCast(cap)) > g_scratch.len) return null;
+    const off = g_scratch_offset;
+    g_scratch_offset += @intCast(cap);
+    return @intCast(off);
+}
+
+// 把 Core 内的 []const u8 写到原生壳传进来的 buf slice
+fn writeResp(buf: []u8, resp: []const u8) i32 {
+    const n = @min(resp.len, buf.len);
+    @memcpy(buf[0..n], resp[0..n]);
+    return @intCast(n);
+}
+
+fn parseInt(s: []const u8) u32 {
+    var r: u32 = 0;
+    for (s) |c| {
+        if (c >= '0' and c <= '9') r = r * 10 + (c - '0');
+    }
+    return r;
+}
+
+// Core 内部 env_log 便捷封装
+fn log(level: i32, msg: []const u8) void {
+    resetScratch();
+    if (scratchWrite(msg)) |off| {
+        env_log(level, off, @intCast(msg.len));
+    }
+}
+
+// ============================================================================
+// Executable 入口
+// ============================================================================
+
+pub fn main() void {
+    // 占位入口 — 原生壳会主动调 core_init/core_tick
+}
+
+export fn test_add() i32 {
+    return 42;
+}
+
+// ============================================================================
+// Core 导出函数 — 原生壳调用（wasm32 指针类型）
+// ============================================================================
+
+export fn core_init(config_ptr: [*]const u8, config_len: u32) i32 {
+    _ = config_ptr;
+    _ = config_len;
+
+    g_scratch_offset = 0;
+    g_initialized = true;
+    g_tick_count = 0;
+    g_last_tick_ms = env_now_ms();
+
+    log(LOG_INFO, "core initialized");
+    return 0;
+}
+
+export fn core_control(
+    action_ptr: [*]const u8,
+    action_len: u32,
+    params_ptr: [*]const u8,
+    params_len: u32,
+    resp_ptr: [*]u8,
+    resp_cap: u32,
+) i32 {
+    if (!g_initialized) return -1;
+
+    const action = action_ptr[0..action_len];
+    const params = params_ptr[0..params_len];
+    const resp = resp_ptr[0..resp_cap];
+
+    resetScratch();
+
+    if (std.mem.eql(u8, action, "ping")) {
+        return writeResp(resp, "{\"status\":\"ok\"}");
+    }
+
+    if (std.mem.eql(u8, action, "status")) {
+        const ready = dht_sidecar_ready();
+        var tmp: [128]u8 = undefined;
+        const n = std.fmt.bufPrint(&tmp,
+            \\{{"initialized":true,"tick_count":{d},"sidecar_ready":{}}}
+        , .{ g_tick_count, ready == 1 }) catch "{\"error\":\"fmt\"}";
+        return writeResp(resp, n);
+    }
+
+    if (std.mem.eql(u8, action, "content_hash")) {
+        // params 就是要 hash 的 bytes
+        if (params_len == 0) return -1;
+        const hex_off = scratchAlloc(64) orelse return -1;
+        content_hash(@intCast(@intFromPtr(params.ptr)), @intCast(params.len), hex_off);
+        // 直接从 scratch 读 hex
+        const hex = g_scratch[@intCast(hex_off)..][0..64];
+        return writeResp(resp, hex);
+    }
+
+    if (std.mem.eql(u8, action, "dht_get")) {
+        // params 就是 key
+        if (params_len == 0) return -1;
+        const n = dht_get(
+            @intCast(@intFromPtr(params.ptr)),
+            @intCast(params.len),
+            @intCast(@intFromPtr(resp.ptr)),
+            @intCast(resp.len),
+        );
+        return n;
+    }
+
+    if (std.mem.eql(u8, action, "dht_put")) {
+        // params = "key|value" 格式
+        const sep = std.mem.indexOf(u8, params, "|") orelse return -1;
+        const key = params[0..sep];
+        const val = params[sep + 1 ..];
+        const ok = dht_put(
+            @intCast(@intFromPtr(key.ptr)),
+            @intCast(key.len),
+            @intCast(@intFromPtr(val.ptr)),
+            @intCast(val.len),
+            3,
+        );
+        return if (ok == 1) writeResp(resp, "{\"status\":\"ok\"}") else writeResp(resp, "{\"error\":\"put failed\"}");
+    }
+
+    if (std.mem.eql(u8, action, "dht_node_info")) {
+        return dht_node_info(@intCast(@intFromPtr(resp.ptr)), @intCast(resp.len));
+    }
+
+    if (std.mem.eql(u8, action, "plugin_list_active")) {
+        return plugin_list_active(@intCast(@intFromPtr(resp.ptr)), @intCast(resp.len));
+    }
+
+    if (std.mem.eql(u8, action, "plugin_cancel")) {
+        const handle = parseInt(params);
+        const ok = plugin_cancel(@intCast(handle));
+        return if (ok == 1) writeResp(resp, "{\"status\":\"ok\"}") else writeResp(resp, "{\"error\":\"not found\"}");
+    }
+
+    if (std.mem.eql(u8, action, "plugin_pause")) {
+        const handle = parseInt(params);
+        const ok = plugin_pause(@intCast(handle));
+        return if (ok == 1) writeResp(resp, "{\"status\":\"ok\"}") else writeResp(resp, "{\"error\":\"not found\"}");
+    }
+
+    if (std.mem.eql(u8, action, "plugin_resume")) {
+        const handle = parseInt(params);
+        const ok = plugin_resume(@intCast(handle));
+        return if (ok == 1) writeResp(resp, "{\"status\":\"ok\"}") else writeResp(resp, "{\"error\":\"not found\"}");
+    }
+
+    if (std.mem.eql(u8, action, "plugin_unload")) {
+        const handle = parseInt(params);
+        const ok = plugin_unload(@intCast(handle));
+        return if (ok == 1) writeResp(resp, "{\"status\":\"ok\"}") else writeResp(resp, "{\"error\":\"not found\"}");
+    }
+
+    // 未知 action
+    return writeResp(resp, "{\"error\":\"unknown action\"}");
+}
+
+export fn core_tick() void {
+    if (!g_initialized) return;
+    g_tick_count += 1;
+
+    const now_ms = env_now_ms();
+
+    // 每秒打一条 alive log
+    if (g_tick_count % 50 == 0) {
+        log(LOG_DEBUG, "tick alive");
+    }
+
+    g_last_tick_ms = now_ms;
+}
+
+export fn core_deinit() void {
+    log(LOG_INFO, "core_deinit");
+    g_initialized = false;
+}
+
+export fn on_event(event_type: u32, data_ptr: [*]const u8, data_len: u32) void {
+    if (!g_initialized) return;
+    _ = data_ptr;
+    _ = data_len;
+    switch (event_type) {
+        1 => log(LOG_INFO, "sidecar_ready"),
+        2 => log(LOG_INFO, "new_node"),
+        3 => log(LOG_INFO, "dht_change"),
+        else => log(LOG_INFO, "event"),
+    }
+}
+
+export fn on_timer(timer_id: u32, cookie: u64) void {
+    if (!g_initialized) return;
+    _ = cookie;
+    log(LOG_INFO, "timer fired");
+    _ = timer_id;
+}

@@ -3,11 +3,10 @@ const json = std.json;
 const builtin = @import("builtin");
 const logging = @import("logging");
 
-const wasm3 = @cImport({
-    @cInclude("wasm3.h");
-    @cInclude("m3_env.h");
-    @cInclude("m3_api_wasi.h");
-});
+// ── Phase 1: wasm3 → wasmtime 替换 ────────────────────────────────
+const wasmtime_rt = @import("wasmtime");
+
+// wasm3 @cImport 已移除 —— Phase 1 用 wasmtime runtime 替代
 
 const p2p_config_mod = @import("src/p2p/config.zig");
 const p2p_bindings = @import("src/host/p2p_bindings.zig");
@@ -19,9 +18,11 @@ const control_mod = @import("src/control/server.zig");
 
 /// 进程级分配器（runPlugin 作为线程入口时无法通过参数获得）
 var g_alloc: std.mem.Allocator = undefined;
+/// 进程级 wasmtime Engine 单例
+var g_engine: wasmtime_rt.EngineSingleton = .{};
 /// 动态插件运行时管理器（worker 完成时回写结果）
 var g_plugin_manager: ?*plugin_mod.Manager = null;
-/// 进程内 libp2p Discovery 实例，wasm3 userdata 与控制面共用。
+/// 进程内 libp2p Discovery 实例，与控制面共用。
 var g_disc: ?discovery_mod.Discovery = null;
 
 const plug_ai = @embedFile("plug/ai_plugin.wasm");
@@ -119,85 +120,19 @@ fn lookupEmbedded(path: []const u8) ?[]const u8 {
     return null;
 }
 
-// ── M3RawCall host functions ──────────────────────────────────────
-// wasm3 M3RawCall signature:
-//   const void* (*)(IM3Runtime, IM3ImportContext, uint64_t* _sp, void* _mem)
-//
-// Return NULL (= m3Err_none) for success.
-// Write return value: *((type*)_sp) = value
-
+// ── wasm3 M3RawCall host functions 已注释 ────────────────────────────
+// Phase 1: wasmtime host func 注册后续处理，当前先让插件能跑起来。
+// TODO: Phase 2 实现 wasmtime linker.define_func 版本的 host_cpu_cores 等
+///
 // WASI errno: __WASI_ERRNO_ACCES = 2 (Permission denied)
-// 用于沙箱 stub：当 cfg.write=false 时阻止 WASM 写文件能力。
-const WASI_ERRNO_ACCES: u32 = 2;
-
-/// 沙箱 stub：始终返回 WASI EACCES（Permission denied），用于覆盖
-/// m3_LinkWASI 已链接的 fd_write/path_open/fd_fdstat_set_flags，
-/// 在 cfg.write=false 时强制阻断 WASM 对宿主文件系统的写入/打开能力。
-fn wasi_stub_denied(
-    _: ?*anyopaque,
-    _: ?*anyopaque,
-    sp: ?*u64,
-    _: ?*anyopaque,
-) callconv(.C) ?*const anyopaque {
-    if (sp) |s| {
-        // 返回值写入 sp[0] 低 32 位（WASI errno 为 u16/u32 都兼容）
-        @as(*u32, @ptrCast(@alignCast(s))).* = WASI_ERRNO_ACCES;
-    }
-    return null; // m3Err_none：分发成功，errno 由 WASM 读取
-}
-
-/// 在 m3_LinkWASI 之后链接沙箱 stub，覆盖写能力相关函数。
-/// 链接顺序：m3_LinkWASI 在前，本函数在后 — wasm3 的 FindAndLinkFunction
-/// 对每个匹配 import 调用 CompileRawFunction，后调用覆盖前绑定。
-fn linkWriteBlockingStubs(mod: ?*wasm3.M3Module) void {
-    const stub: wasm3.M3RawCall = @ptrCast(&wasi_stub_denied);
-    // fd_write: i(i*i*) — 阻断所有 fd 写入（含 stdout/stderr，配置 write=false 即不允许）
-    _ = wasm3.m3_LinkRawFunction(mod, "wasi_unstable", "fd_write", "i(i*i*)", stub);
-    _ = wasm3.m3_LinkRawFunction(mod, "wasi_snapshot_preview1", "fd_write", "i(i*i*)", stub);
-    // fd_fdstat_set_flags: i(ii) — 阻止把 fd 改为可写
-    _ = wasm3.m3_LinkRawFunction(mod, "wasi_unstable", "fd_fdstat_set_flags", "i(ii)", stub);
-    _ = wasm3.m3_LinkRawFunction(mod, "wasi_snapshot_preview1", "fd_fdstat_set_flags", "i(ii)", stub);
-    // path_open: i(ii*iiIIi*) — 阻止打开任何路径（含只读打开，避免探测沙箱边界）
-    _ = wasm3.m3_LinkRawFunction(mod, "wasi_unstable", "path_open", "i(ii*iiIIi*)", stub);
-    _ = wasm3.m3_LinkRawFunction(mod, "wasi_snapshot_preview1", "path_open", "i(ii*iiIIi*)", stub);
-}
-
-fn host_cpu_cores(_: ?*anyopaque, _: ?*anyopaque, sp: ?*u64, _: ?*anyopaque) callconv(.C) ?*const anyopaque {
-    @as(*u32, @ptrCast(@alignCast(sp))).* = getCpuCores();
-    return null;
-}
-
-fn host_cpu_usage(_: ?*anyopaque, _: ?*anyopaque, sp: ?*u64, _: ?*anyopaque) callconv(.C) ?*const anyopaque {
-    @as(*f32, @ptrCast(@alignCast(sp))).* = readCpuUsage();
-    return null;
-}
-
-fn host_mem_total(_: ?*anyopaque, _: ?*anyopaque, sp: ?*u64, _: ?*anyopaque) callconv(.C) ?*const anyopaque {
-    sp.?.* = std.process.totalSystemMemory() catch 0;
-    return null;
-}
-
-fn host_mem_free(_: ?*anyopaque, _: ?*anyopaque, sp: ?*u64, _: ?*anyopaque) callconv(.C) ?*const anyopaque {
-    sp.?.* = readFreeMemory();
-    return null;
-}
-
-fn host_os_tag(runtime: ?*anyopaque, _: ?*anyopaque, sp: ?*u64, _: ?*anyopaque) callconv(.C) ?*const anyopaque {
-    var mem_len: u32 = 0;
-    const i3runtime = @as(wasm3.IM3Runtime, @ptrCast(@alignCast(runtime)));
-    const mem_base = wasm3.m3_GetMemory(i3runtime, &mem_len, 0);
-
-    const name_len = std.mem.indexOfScalar(u8, &os_name_buf, 0) orelse @min(@as(usize, 31), os_name_buf.len);
-    const safe_offset = if (mem_len > 128) mem_len - 128 else 0;
-
-    if (mem_base) |base| {
-        const dest = base + safe_offset;
-        @memcpy(dest[0..name_len], os_name_buf[0..name_len]);
-        dest[name_len] = 0;
-    }
-    @as(*u32, @ptrCast(@alignCast(sp))).* = safe_offset;
-    return null;
-}
+// const WASI_ERRNO_ACCES: u32 = 2;
+// fn wasi_stub_denied(...) ...
+// fn linkWriteBlockingStubs(mod: ?*wasm3.M3Module) ...
+// fn host_cpu_cores(...) ...
+// fn host_cpu_usage(...) ...
+// fn host_mem_total(...) ...
+// fn host_mem_free(...) ...
+// fn host_os_tag(...) ...
 
 const TimeoutGuard = struct {
     timer: std.time.Timer,
@@ -220,21 +155,17 @@ const TimeoutGuard = struct {
     }
 };
 
-/// WASM 执行 worker 上下文。
-/// launchPlugin 在堆上分配 work；worker 接管 env/runtime，完成 m3_Call、
-/// 事件上报、结果回写和资源释放。控制信号（取消/超时）通过 m3_Yield 与
-/// 循环回边钩子在指令边界生效，worker 因此总能正常退出并释放资源；
-/// 仅当卡在原生宿主调用（如阻塞 socket）时才由等待方 detach。
+/// WASM 执行 worker 上下文（wasmtime 版本）。
+/// Phase 1：fuel 配额 + 同步 call；取消/暂停靠 fuel 耗尽间接熔断。
 const PluginCallWork = struct {
     cfg: PlugConfig,
-    env: *wasm3.M3Environment,
-    runtime: *wasm3.M3Runtime,
-    entry_fn: *wasm3.M3Function,
+    instance: wasmtime_rt.PluginInstance,
+    compiled: wasmtime_rt.CompiledModule,
     mgr: ?*plugin_mod.Manager,
     plugin_handle: u64,
     start_time: i128,
     control: *plugin_mod.ControlBlock,
-    /// 模块字节码（wasm3 不拷贝，worker 结束后释放）
+    /// 模块字节码（worker 结束后释放）
     owned_bytes: []const u8,
     /// 动态模式 cfg.name 由 worker 释放
     name_owned: bool,
@@ -261,7 +192,10 @@ const PluginCallWork = struct {
         plugin_mod.tls_control = self.control;
         defer plugin_mod.tls_control = null;
 
-        const call_result = wasm3.m3_Call(self.entry_fn, 0, null);
+        // Phase 1: wasmtime call 是阻塞的 —— 没有 yield 钩子
+        // 取消检查在 call 完成后进行；fuel 配额做粗粒度熔断
+        var call_err: ?anyerror = null;
+        if (self.instance.call()) |_| {} else |e| call_err = e;
         const dur_ms = self.durationMs();
         const sig = self.control.signal.load(.acquire);
 
@@ -271,21 +205,16 @@ const PluginCallWork = struct {
         } else if (sig == plugin_mod.sig_cancel) {
             std.debug.print("[取消] {s}: 已被请求终止\n", .{self.cfg.name});
             if (self.mgr) |pm| pm.setResult(self.plugin_handle, .cancelled, -7, dur_ms, "cancelled");
-        } else if (call_result) |msg| {
-            const slice = std.mem.sliceTo(msg, 0);
-            if (std.mem.indexOf(u8, slice, "exit") != null) {
-                self.postComplete(dur_ms);
-            } else {
-                std.debug.print("[错误] {s}: 执行失败 ({s})\n", .{ self.cfg.name, slice });
-                if (self.mgr) |pm| pm.setResult(self.plugin_handle, .failed, -5, dur_ms, slice);
-            }
+        } else if (call_err) |err| {
+            std.debug.print("[错误] {s}: 执行失败 ({})\n", .{ self.cfg.name, err });
+            if (self.mgr) |pm| pm.setResult(self.plugin_handle, .failed, -5, dur_ms, @errorName(err));
         } else {
             self.postComplete(dur_ms);
         }
 
-        // 释放运行时与环境（worker 接管的所有权）
-        wasm3.m3_FreeRuntime(self.runtime);
-        wasm3.m3_FreeEnvironment(self.env);
+        // 释放 wasmtime 资源
+        self.instance.deinit();
+        self.compiled.deinit();
         g_alloc.free(self.owned_bytes);
         if (self.name_owned) g_alloc.free(self.cfg.name);
         if (self.self_free) g_alloc.destroy(self);
@@ -707,7 +636,7 @@ fn configFromControlJson(v: std.json.Value) plugin_mod.ConfigSnapshot {
     return cfg;
 }
 
-/// 装载核心。owned_bytes 所有权在本函数终止时统一释放（解析已复制数据）。
+/// 装载核心（wasmtime 版本）。owned_bytes 所有权在本函数终止时统一释放（解析已复制数据）。
 /// wait=true：阻塞至完成/超时（启动期语义）；wait=false：立即返回（动态语义）。
 fn launchPlugin(
     cfg: PlugConfig,
@@ -715,7 +644,9 @@ fn launchPlugin(
     network_enabled: bool,
     wait: bool,
 ) !u64 {
-    // wasm3 不拷贝字节码：早期错误路径这里释放，成功路径转交 worker
+    _ = network_enabled; // Phase 1: host func 注册暂未启用
+
+    // 成功路径转交 worker，失败路径 defer 释放
     var bytes_owned: bool = true;
     defer if (bytes_owned) g_alloc.free(owned_bytes);
 
@@ -753,121 +684,51 @@ fn launchPlugin(
         return error.PluginLaunchFailed;
     };
 
-    const env = wasm3.m3_NewEnvironment() orelse {
-        std.debug.print("[错误] {s}: 创建环境失败\n", .{name});
-        reportPluginError(handle, -1, "Failed to create WASM environment");
+    // ── wasmtime: Compile ──
+    const engine = g_engine.get();
+    const compiled = wasmtime_rt.CompiledModule.compile(engine, owned_bytes) catch |err| {
+        std.debug.print("[错误] {s}: 模块编译失败 ({})\n", .{ name, err });
+        reportPluginError(handle, -2, "Failed to compile WASM module");
         return error.PluginLaunchFailed;
     };
-    // 资源所有权标志：早期错误路径由 defer 释放；成功路径转交给 worker。
-    var env_owned: bool = true;
-    defer if (env_owned) wasm3.m3_FreeEnvironment(env);
 
-    const disc_userdata: ?*anyopaque = if (discovery_mod.getDiscovery()) |d| @ptrCast(d) else null;
-    const runtime = wasm3.m3_NewRuntime(env, cfg.mem_kb * 1024, disc_userdata) orelse {
-        std.debug.print("[错误] {s}: 创建运行时失败\n", .{name});
-        reportPluginError(handle, -1, "Failed to create WASM runtime");
+    if (guard.check()) {
+        std.debug.print("[超时] {s}: 编译超时\n", .{name});
+        reportPluginError(handle, -2, "Compile timeout");
+        compiled.deinit();
+        return error.PluginLaunchFailed;
+    }
+
+    // ── wasmtime: Instantiate ──
+    // Phase 2: store_userdata 注入 Discovery 指针，让 host func 能 DHT 访问
+    const instance_opts = wasmtime_rt.PluginInstance.Options{
+        .fuel = 100_000_000,
+        .inherit_stdio = true,
+        .inherit_host = false,
+        .store_userdata = if (g_disc) |*disc| @ptrCast(disc) else null,
+    };
+    var instance = wasmtime_rt.PluginInstance.init(engine, compiled, instance_opts) catch |err| {
+        std.debug.print("[错误] {s}: 实例化失败 ({})\n", .{ name, err });
+        reportPluginError(handle, -3, @errorName(err));
+        compiled.deinit();
         return error.PluginLaunchFailed;
     };
-    var runtime_owned: bool = true;
-    defer if (runtime_owned) wasm3.m3_FreeRuntime(runtime);
 
     if (guard.check()) {
-        std.debug.print("[超时] {s}: 初始化超时\n", .{name});
-        reportPluginError(handle, -1, "Initialization timeout");
+        std.debug.print("[超时] {s}: 实例化超时\n", .{name});
+        reportPluginError(handle, -3, "Instantiate timeout");
+        instance.deinit();
+        compiled.deinit();
         return error.PluginLaunchFailed;
     }
 
-    var mod: ?*wasm3.M3Module = null;
-    if (wasm3.m3_ParseModule(env, &mod, owned_bytes.ptr, @intCast(owned_bytes.len)) != 0) {
-        std.debug.print("[错误] {s}: 模块解析失败\n", .{name});
-        reportPluginError(handle, -2, "Failed to parse WASM module");
-        return error.PluginLaunchFailed;
-    }
-    if (guard.check()) {
-        reportPluginError(handle, -2, "Parse timeout");
-        return error.PluginLaunchFailed;
-    }
-
-    if (wasm3.m3_LoadModule(runtime, mod) != 0) {
-        std.debug.print("[错误] {s}: 模块加载失败\n", .{name});
-        reportPluginError(handle, -3, "Failed to load WASM module");
-        return error.PluginLaunchFailed;
-    }
-    if (guard.check()) {
-        reportPluginError(handle, -3, "Load timeout");
-        return error.PluginLaunchFailed;
-    }
-
-    _ = wasm3.m3_LinkWASI(mod);
-    // P0-2 沙箱强制：在 m3_LinkWASI 之后覆盖 fd_write/path_open/fd_fdstat_set_flags，
-    // 使 cfg.write=false 时 WASM 无法绕过配置直接调用 WASI 写入或打开文件。
-    if (!cfg.write) {
-        linkWriteBlockingStubs(mod);
-        std.debug.print("[沙箱] {s}: write=false → 已阻断 WASI fd_write/path_open/fd_fdstat_set_flags\n", .{name});
-    }
-    if (guard.check()) {
-        reportPluginError(handle, -3, "Link timeout");
-        return error.PluginLaunchFailed;
-    }
-
-    if (cfg.allow_host_info) {
-        inline for (.{
-            .{ "cpu_cores", "i()", &host_cpu_cores },
-            .{ "cpu_usage", "f()", &host_cpu_usage },
-            .{ "mem_total", "I()", &host_mem_total },
-            .{ "mem_free", "I()", &host_mem_free },
-            .{ "os_tag", "*()", &host_os_tag },
-        }) |entry| {
-            const result = wasm3.m3_LinkRawFunction(mod, "host", entry[0], entry[1], @ptrCast(entry[2]));
-            if (result) |msg| {
-                const slice = std.mem.sliceTo(msg, 0);
-                if (std.mem.indexOf(u8, slice, "function lookup") == null) {
-                    std.debug.print("[警告] {s}: 绑定 {s} 失败 ({s})\n", .{ name, entry[0], slice });
-                }
-            }
-        }
-    }
-
-    // 注册 P2P 宿主函数（如果 P2P 网络已启用）
-    if (network_enabled and cfg.network) {
-        inline for (.{
-            .{ "dht_get", "i(ii)", &p2p_bindings.host_dht_get },
-            .{ "dht_put", "i(iiiii)", &p2p_bindings.host_dht_put },
-            .{ "node_info", "i()", &p2p_bindings.host_node_info },
-        }) |entry| {
-            const result = wasm3.m3_LinkRawFunction(mod, "host", entry[0], entry[1], @ptrCast(entry[2]));
-            if (result) |msg| {
-                const slice = std.mem.sliceTo(msg, 0);
-                if (std.mem.indexOf(u8, slice, "function lookup") == null) {
-                    std.debug.print("[警告] {s}: 绑定 {s} 失败 ({s})\n", .{ name, entry[0], slice });
-                }
-            }
-        }
-        std.debug.print("[p2p] 已为 {s} 注册 P2P 宿主函数\n", .{name});
-    }
-    if (guard.check()) {
-        reportPluginError(handle, -3, "Binding timeout");
-        return error.PluginLaunchFailed;
-    }
-
-    var entry_fn: ?*wasm3.M3Function = null;
-    if (wasm3.m3_FindFunction(&entry_fn, runtime, "_start") != 0) {
-        std.debug.print("[警告] {s}: 未找到 _start 入口\n", .{name});
-        reportPluginError(handle, -4, "Failed to find _start entry point");
-        return error.PluginLaunchFailed;
-    }
-    if (entry_fn == null) {
-        reportPluginError(handle, -4, "Missing _start entry point");
-        return error.PluginLaunchFailed;
-    }
-
+    // ── 构造 work 并启动 worker ──
     const work = try g_alloc.create(PluginCallWork);
     errdefer g_alloc.destroy(work);
     work.* = .{
         .cfg = cfg,
-        .env = env,
-        .runtime = runtime,
-        .entry_fn = entry_fn.?,
+        .instance = instance,
+        .compiled = compiled,
         .mgr = g_plugin_manager,
         .plugin_handle = handle,
         .start_time = start_time,
@@ -876,16 +737,15 @@ fn launchPlugin(
         .name_owned = !wait,
         .self_free = !wait,
     };
-    env_owned = false;
-    runtime_owned = false;
     bytes_owned = false;
 
     work.thread = std.Thread.spawn(.{}, PluginCallWork.run, .{work}) catch |e| {
         std.debug.print("[错误] {s}: 无法创建执行线程 ({})\n", .{ name, e });
         reportPluginError(handle, -6, "Failed to spawn worker thread");
+        // worker 未启动，我们来释放 resources
+        instance.deinit();
+        compiled.deinit();
         g_alloc.destroy(work);
-        env_owned = true;
-        runtime_owned = true;
         return e;
     };
 
@@ -909,7 +769,8 @@ fn launchPlugin(
         return handle;
     }
 
-    // 超时：先发取消信号，worker 应在指令边界退出；给予 200ms 宽限
+    // 超时：先发取消信号 —— wasmtime call 是同步阻塞的，无法在指令边界中断
+    // 给 200ms 宽限，若仍不退出则 detach（泄漏 store/module 引用是不可避免的）
     control.timeoutCancel();
     var grace: u64 = 0;
     while (grace < 200) {
@@ -922,7 +783,6 @@ fn launchPlugin(
         work.thread.?.join();
         g_alloc.destroy(work);
     } else {
-        // 卡在原生宿主调用（如阻塞 socket）：无法中断，detach 兜底
         std.debug.print("[超时] {s}: 执行超时 {d}ms（worker 已 detach）\n", .{ name, cfg.timeout_ms });
         work.thread.?.detach();
     }
@@ -936,6 +796,229 @@ pub fn main() !void {
     defer _ = gpa.deinit();
     const alloc = gpa.allocator();
     g_alloc = alloc;
+
+    // ── 初始化 wasmtime Engine 单例 ────────────────────────
+    g_engine.init() catch |err| {
+        std.debug.print("[错误] 无法初始化 wasmtime Engine: {}\n", .{err});
+        return error.WasmtimeInitFailed;
+    };
+    defer g_engine.deinit();
+
+    // ── Phase 3: 加载 Core WASM ────────────────────────────────
+    const core_bytes: ?[]u8 = std.fs.cwd().readFileAlloc(alloc, "zig-out/plugins/core.wasm", 10 * 1024 * 1024) catch |err| blk: {
+        std.debug.print("[core] zig-out/plugins/core.wasm 未找到: {} (跳过 Core 集成)\n", .{err});
+        break :blk null;
+    };
+    defer if (core_bytes) |b| alloc.free(b);
+
+    // HostBridgeContext — Core host func callback 从这里拿 discovery/pm/log/vtable
+    var bridge_ctx: wasmtime_rt.HostBridgeContext = .{
+        .allocator = alloc,
+        .discovery_ptr = if (g_disc) |*d| @ptrCast(d) else null,
+        .pm_ptr = if (g_plugin_manager) |pm| @ptrCast(pm) else null,
+        .sidecar_ready = g_disc != null,
+        .logFn = struct {
+            fn log(level: u32, msg: []const u8) void {
+                const prefix = switch (level) {
+                    0 => "[core:debug]",
+                    1 => "[core:info] ",
+                    2 => "[core:warn] ",
+                    else => "[core:err]  ",
+                };
+                std.debug.print("{s} {s}\n", .{ prefix, msg });
+            }
+        }.log,
+    };
+
+    // ── DHT vtable 填充 ──
+    bridge_ctx.dht = .{
+        .get = struct {
+            fn get(_a: std.mem.Allocator, key: []const u8, resp_buf: []u8) i32 {
+                const disc = if (g_disc) |*d| d else return -1;
+                const entry = disc.dhtGet(_a, key) catch return -1;
+                const e = entry orelse return -1;
+                if (!e.found) return -1;
+                const n = @min(e.value.len, resp_buf.len);
+                @memcpy(resp_buf[0..n], e.value[0..n]);
+                return @intCast(n);
+            }
+        }.get,
+        .put = struct {
+            fn put(_a_: std.mem.Allocator, key: []const u8, value: []const u8, owner: []const u8, permission: u8) i32 {
+                _ = _a_;
+                const disc = if (g_disc) |*d| d else return 0;
+                return @intFromBool(disc.dhtPut(key, value, owner, permission) catch false);
+            }
+        }.put,
+        .node_info = struct {
+            fn node_info(_a_: std.mem.Allocator, resp_buf: []u8) i32 {
+                _ = _a_;
+                const msg = if (g_disc != null) "{\"node_id\":\"local\",\"ring_size\":1}" else "{\"node_id\":null,\"ring_size\":0}";
+                const n = @min(msg.len, resp_buf.len);
+                @memcpy(resp_buf[0..n], msg[0..n]);
+                return @intCast(n);
+            }
+        }.node_info,
+        .sidecar_ready = struct {
+            fn ready() bool {
+                return g_disc != null;
+            }
+        }.ready,
+    };
+
+    // ── Plugin vtable 填充 ──
+    bridge_ctx.plugin = .{
+        .spawn = struct {
+            fn spawn(name_: []const u8, cfg_: []const u8) i32 {
+                _ = name_;
+                _ = cfg_;
+                return -1;
+            }
+        }.spawn,
+        .plugin_cancel = struct {
+            fn cancel(handle: u32) i32 {
+                const pm = g_plugin_manager orelse return 0;
+                return @intFromBool(pm.cancel(handle));
+            }
+        }.cancel,
+        .plugin_pause = struct {
+            fn pause(handle: u32) i32 {
+                const pm = g_plugin_manager orelse return 0;
+                return @intFromBool(pm.pause(handle));
+            }
+        }.pause,
+        .plugin_resume = struct {
+            fn do_resume(handle: u32) i32 {
+                const pm = g_plugin_manager orelse return 0;
+                return @intFromBool(pm.resumePlugin(handle));
+            }
+        }.do_resume,
+        .plugin_unload = struct {
+            fn unload(handle: u32) i32 {
+                const pm = g_plugin_manager orelse return 0;
+                return @intFromBool(pm.unload(handle));
+            }
+        }.unload,
+        .state = struct {
+            fn state(handle: u32, resp_buf: []u8) i32 {
+                const pm = g_plugin_manager orelse return -1;
+                const info = pm.snapshot(g_alloc, handle) catch return -1;
+                _ = info orelse return -1;
+                const msg = "{\"state\":\"running\"}";
+                const n = @min(msg.len, resp_buf.len);
+                @memcpy(resp_buf[0..n], msg[0..n]);
+                return @intCast(n);
+            }
+        }.state,
+        .info = struct {
+            fn info(h_: u32, resp_buf: []u8) i32 {
+                _ = h_;
+                const msg = "{\"plugin\":\"\"}";
+                const n = @min(msg.len, resp_buf.len);
+                @memcpy(resp_buf[0..n], msg[0..n]);
+                return @intCast(n);
+            }
+        }.info,
+        .list_active = struct {
+            fn list_active(resp_buf: []u8) i32 {
+                const msg = "[]";
+                const n = @min(msg.len, resp_buf.len);
+                @memcpy(resp_buf[0..n], msg[0..n]);
+                return @intCast(n);
+            }
+        }.list_active,
+    };
+
+    // ── Content vtable 填充 ──
+    bridge_ctx.content = .{
+        .hash = struct {
+            fn hash(input: []const u8, out: []u8) i32 {
+                const hex = content_mod.hashHex(input);
+                if (out.len < 64) return 0;
+                @memcpy(out[0..64], &hex);
+                return 64;
+            }
+        }.hash,
+        // Core 自己构造 DHT key/value，直接写 Discovery
+        .publish = struct {
+            fn publish(a_: std.mem.Allocator, key: []const u8, value: []const u8) i32 {
+                _ = a_;
+                const disc = if (g_disc) |*d| d else return 0;
+                const owner = key;
+                return @intFromBool(disc.dhtPut(key, value, owner, 3) catch false);
+            }
+        }.publish,
+        // Core 用完整 DHT key（如 "wasm/v1/<hex>"）拉取
+        .fetch = struct {
+            fn fetch(a: std.mem.Allocator, key: []const u8, resp_buf: []u8) i32 {
+                const disc = if (g_disc) |*d| d else return -1;
+                const entry = disc.dhtGet(a, key) catch return -1;
+                const e = entry orelse return -1;
+                if (!e.found) return -1;
+                const n = @min(e.value.len, resp_buf.len);
+                @memcpy(resp_buf[0..n], e.value[0..n]);
+                return @intCast(n);
+            }
+        }.fetch,
+        // Core 传 hash_hex（64 字符小写 hex），查本地 wasm-cache/<hex>.wasm
+        .cache_check = struct {
+            fn cache_check(hash_hex: []const u8) i32 {
+                if (!content_mod.isValidHash(hash_hex)) return 0;
+                const path = std.fmt.allocPrint(g_alloc, "{s}/{s}.wasm", .{ content_mod.cache_dir, hash_hex }) catch return 0;
+                defer g_alloc.free(path);
+                const file = std.fs.cwd().openFile(path, .{}) catch return 0;
+                file.close();
+                return 1;
+            }
+        }.cache_check,
+    };
+
+    var g_core_instance: ?wasmtime_rt.CoreInstance = null;
+    defer if (g_core_instance) |*c| c.deinit();
+    if (core_bytes) |bytes| {
+        std.debug.print("[core] loading core.wasm ({}B)...\n", .{bytes.len});
+        g_core_instance = wasmtime_rt.CoreInstance.init(g_engine.get(), bytes, &bridge_ctx) catch |err| blk: {
+            std.debug.print("[core] CoreInstance.init failed: {}\n", .{err});
+            break :blk null;
+        };
+        if (g_core_instance) |*core| {
+            std.debug.print("[core] ✅ Core WASM 嵌入成功！\n", .{});
+            const config_json = "{\"log_level\":\"info\"}";
+            const ret = core.coreInit(config_json);
+            std.debug.print("[core] core_init({d}B config) = {d}\n", .{ config_json.len, ret });
+
+            var resp_buf: [64]u8 = undefined;
+            const ping = "ping";
+            const ctl_ret = core.coreControl(ping, "", &resp_buf);
+            if (ctl_ret > 0) {
+                std.debug.print("[core] core_control('ping') = {d}, resp='{s}'\n", .{ ctl_ret, resp_buf[0..@intCast(ctl_ret)] });
+            } else {
+                std.debug.print("[core] core_control('ping') = {d}\n", .{ctl_ret});
+            }
+
+            const status = "status";
+            const st_ret = core.coreControl(status, "", &resp_buf);
+            if (st_ret > 0) {
+                std.debug.print("[core] core_control('status') = {d}, resp='{s}'\n", .{ st_ret, resp_buf[0..@intCast(st_ret)] });
+            }
+
+            // 验证无效 action 返回 -1
+            const bad = "unknown_action_xyz";
+            const bad_ret = core.coreControl(bad, "", &resp_buf);
+            std.debug.print("[core] core_control('unknown') = {d} (预期 -1)\n", .{bad_ret});
+
+            // content_hash e2e 测试 — 完整 host func callback 链
+            const hash_payload = "hello";
+            const hash_ret = core.coreControl("content_hash", hash_payload, &resp_buf);
+            if (hash_ret > 0) {
+                std.debug.print("[core] core_control('content_hash','{s}') = {d}, resp='{s}'\n", .{ hash_payload, hash_ret, resp_buf[0..@intCast(hash_ret)] });
+            }
+
+            // tick 测试
+            core.coreTick();
+            std.debug.print("[core] core_tick() called\n", .{});
+        }
+    }
 
     // ── CLI args ───────────────────────────────────────────────
     const args = try std.process.argsAlloc(alloc);
@@ -1035,8 +1118,7 @@ pub fn main() !void {
         break :blk &defaults;
     };
 
-    // runPlugin 内部已将 m3_Call 移至 worker 线程并带超时熔断；
-    // 外层仍按插件并发执行，join 等待全部返回（超时的 worker 已 detach）。
+    // wasmtime call 在 worker 线程内同步执行；外层按插件并发，join 等待全部返回。
     var threads = std.ArrayList(std.Thread).init(alloc);
     defer {
         for (threads.items) |t| t.join();
@@ -1064,6 +1146,35 @@ pub fn main() !void {
     if (network_enabled) {
         const run_duration = p2p_cfg.?.run_duration_s;
         std.debug.print("[p2p] sidecar 已就绪，保持运行 {d}s\n", .{run_duration});
-        std.time.sleep(run_duration * std.time.ns_per_s);
+        // 事件循环：每 20ms tick Core WASM，直到 run_duration_s 到期
+        const start_ns = std.time.nanoTimestamp();
+        var last_timer_ns: i128 = start_ns;
+        var last_disc_state = g_disc != null;
+        while (std.time.nanoTimestamp() - start_ns < @as(i128, run_duration) * 1_000_000_000) {
+            if (g_core_instance) |*core| {
+                core.coreTick();
+                // Timer 事件：每 5s 触发
+                const now = std.time.nanoTimestamp();
+                if (now - last_timer_ns >= 5 * std.time.ns_per_s) {
+                    core.onTimer(1, @intCast(@as(u64, @intCast(now))));
+                    last_timer_ns = now;
+                }
+                // sidecar ready 事件：首次检测到 Discovery 就绪时触发
+                const disc_now = g_disc != null;
+                if (disc_now and !last_disc_state) {
+                    core.onEvent(1, "sidecar_ready");
+                }
+                last_disc_state = disc_now;
+            }
+            std.time.sleep(20 * std.time.ns_per_ms);
+        }
+        if (g_core_instance) |*core| {
+            core.coreTick(); // final tick
+        }
+    } else {
+        // 非 P2P 模式也 tick 一下 Core（如果存在）
+        if (g_core_instance) |*core| {
+            core.coreTick();
+        }
     }
 }

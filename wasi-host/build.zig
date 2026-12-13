@@ -30,6 +30,22 @@ pub fn build(b: *std.Build) void {
         }).step);
     }
 
+    // ── Core WASM（可热更新的核心） ──
+    // src/core/core.zig 编译为 wasm32-wasi Executable（有 pub fn main()）
+    // Executable 模式自动 export memory/table，不需要原生壳注入
+    const core_wasm = b.addExecutable(.{
+        .name = "core",
+        .root_source_file = b.path("src/core/core.zig"),
+        .target = wasm_target,
+        .optimize = optimize,
+        .link_libc = false,
+    });
+    core_wasm.rdynamic = true;
+    const core_install = b.addInstallArtifact(core_wasm, .{
+        .dest_dir = .{ .override = .{ .custom = "plugins" } },
+    });
+    plugin_step.dependOn(&core_install.step);
+
     const host_target = b.standardTargetOptions(.{});
     const exe = b.addExecutable(.{
         .name = "wasi-host",
@@ -43,46 +59,31 @@ pub fn build(b: *std.Build) void {
         exe.linkSystemLibrary("ws2_32"); // UDP sockets（Winsock，仅 Windows 需要）
     }
 
-    // Link wasm3 static library (built from wasm3/build.zig)
-    const wasm3_lib = b.addStaticLibrary(.{
-        .name = "m3",
-        .target = host_target,
-        .optimize = optimize,
-    });
-    wasm3_lib.root_module.addCMacro("d_m3HasWASI", "");
-    // ARM 的 LLVM 后端无法满足 wasm3 解释器分发处的 musttail 要求
-    // （ICE: failed to perform tail call elimination），禁用 tail call
-    if (host_target.result.cpu.arch == .arm) {
-        wasm3_lib.root_module.addCMacro("M3_HAS_TAIL_CALL", "0");
-    }
-    wasm3_lib.addIncludePath(b.path("wasm3/source"));
-    wasm3_lib.addCSourceFiles(.{
-        .root = b.path("wasm3/source"),
-        .files = &.{
-            "m3_api_libc.c",
-            "extensions/m3_extensions.c",
-            "m3_api_meta_wasi.c",
-            "m3_api_tracer.c",
-            "m3_api_uvwasi.c",
-            "m3_api_wasi.c",
-            "m3_bind.c",
-            "m3_code.c",
-            "m3_compile.c",
-            "m3_core.c",
-            "m3_env.c",
-            "m3_exec.c",
-            "m3_function.c",
-            "m3_info.c",
-            "m3_module.c",
-            "m3_parse.c",
+    // ── wasmtime C API 链接（import lib + DLL） ──
+    // 用官方 artifact 的 import lib 链接，避免静态库符号冲突
+    exe.addIncludePath(b.path("third_party/wasmtime/include"));
+    exe.root_module.addCMacro("WASM_API_EXTERN", "");
+    exe.root_module.addCMacro("WASI_API_EXTERN", "");
+    exe.root_module.addCMacro("WASMTIME_API_EXTERN", "");
+
+    // lib 路径按 target 选择
+    const wasmtime_lib_dir = switch (host_target.result.os.tag) {
+        .windows => switch (host_target.result.cpu.arch) {
+            .x86_64 => "third_party/wasmtime/lib/x86_64-windows-msvc",
+            else => @panic("unsupported Windows arch for wasmtime"),
         },
-        .flags = &.{"-std=c11"},
-    });
-    wasm3_lib.linkLibC();
-    exe.linkLibrary(wasm3_lib);
-    // 显式暴露 wasm3 头文件给 main.zig 的 @cImport（不依赖 linkLibrary 的传递暂存，
-    // 其暂存目录可能在构建其他目标（如 test）时被缓存清理清空）
-    exe.addIncludePath(b.path("wasm3/source"));
+        .linux => switch (host_target.result.cpu.arch) {
+            .x86_64 => "third_party/wasmtime/lib/x86_64-linux-musl",
+            .arm => "third_party/wasmtime/lib/armv7-linux-musleabihf",
+            else => @panic("unsupported Linux arch for wasmtime"),
+        },
+        else => @panic("unsupported OS for wasmtime"),
+    };
+    exe.addLibraryPath(b.path(wasmtime_lib_dir));
+    exe.linkSystemLibrary("wasmtime");
+    if (host_target.result.os.tag == .windows) {
+        exe.linkSystemLibrary("kernel32"); // wasmtime 需要
+    }
 
     std.debug.print("[build] Platform: {s}, Arch: {s}\n", .{
         @tagName(host_target.result.os.tag),
@@ -94,6 +95,19 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/logging/index.zig"),
     });
     exe.root_module.addImport("logging", logging_module);
+
+    // Add wasmtime runtime module
+    const wasmtime_module = b.createModule(.{
+        .root_source_file = b.path("src/wasmtime/runtime.zig"),
+    });
+    wasmtime_module.addIncludePath(b.path("third_party/wasmtime/include"));
+    wasmtime_module.addCMacro("WASM_API_EXTERN", "");
+    wasmtime_module.addCMacro("WASI_API_EXTERN", "");
+    wasmtime_module.addCMacro("WASMTIME_API_EXTERN", "");
+    exe.root_module.addImport("wasmtime", wasmtime_module);
+
+    // core_instance.zig 通过 runtime.zig 的 @import("core_instance.zig") 加载
+    // 不需要额外 build.zig 配置（同目录相对路径）
 
     exe.step.dependOn(plugin_step);
 
