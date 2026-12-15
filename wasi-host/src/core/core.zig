@@ -90,6 +90,10 @@ var g_pm_poll_last_ms: i64 = 0; // 上次 pollPM 时间
 var g_sidecar_ready_seen: bool = false; // sidecar_ready 上一次看到的状态
 var g_sidecar_ready_triggered: bool = false; // sidecar_ready 已触发过 publish/discover（只触发一次）
 
+// Phase 33: manifest 加载标记 — 原生壳 sidecar_ready 后写 wasm-cache/plugins.manifest
+// Core 自主读 manifest 替代 coreControl("register_local_plugins")
+var g_manifest_loaded: bool = false;
+
 // respawn 计数器: handle → 已 respawn 次数 (超过 3 次就放弃)
 var g_respawn_counts: [64]u8 = undefined;
 var g_respawn_handles: [64]u32 = undefined;
@@ -1194,10 +1198,68 @@ fn discoverPeerRegistry(resp: []u8) i32 {
     return writeResp(resp, peers_json[0..peers_pos]);
 }
 
+/// Phase 33: 读 wasm-cache/plugins.manifest 加载 embedded plugins 到 publish cache
+/// 原生壳 sidecar_ready 后写 manifest，Core 自主读（替代 coreControl register_local_plugins）
+fn loadEmbeddedManifest() void {
+    if (g_manifest_loaded) return; // 只加载一次
+
+    const path = "wasm-cache/plugins.manifest";
+    resetScratch();
+    const path_off = scratchWrite(path) orelse return;
+    const exists = fs_exists(@intCast(path_off), @intCast(path.len));
+    if (exists != 1) return; // 原生壳还没写，下次再试
+
+    const cap: i32 = 2048;
+    const buf_off = scratchAlloc(@intCast(cap)) orelse return;
+    const n = fs_read(@intCast(path_off), @intCast(path.len), buf_off, cap);
+    if (n <= 2) return; // "[]" = 2 字节，空数组
+
+    const buf_ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(buf_off)));
+    const json = buf_ptr[0..@intCast(n)];
+    log(LOG_INFO, "loading wasm-cache/plugins.manifest");
+
+    // 简单字符串搜索解析 JSON 数组
+    var scan: usize = 0;
+    while (scan < json.len and g_publish_count < MAX_PUBLISH_PLUGINS) {
+        const name_hk = std.mem.indexOfPos(u8, json, scan, "\"name\":\"") orelse break;
+        const name_start = name_hk + "\"name\":\"".len;
+        const name_end = std.mem.indexOfScalarPos(u8, json, name_start, '"') orelse break;
+        const name = json[name_start..name_end];
+
+        const hash_hk = std.mem.indexOfPos(u8, json, name_end, "\"hash\":\"") orelse break;
+        const hash_start = hash_hk + "\"hash\":\"".len;
+        const hash_end = std.mem.indexOfScalarPos(u8, json, hash_start, '"') orelse break;
+        const hash = json[hash_start..hash_end];
+
+        const size_hk = std.mem.indexOfPos(u8, json, hash_end, "\"size\":") orelse break;
+        const num_start = size_hk + "\"size\":".len;
+        var size: u32 = 0;
+        var sp = num_start;
+        while (sp < json.len and json[sp] >= '0' and json[sp] <= '9') {
+            size = size * 10 + @as(u32, @intCast(json[sp] - '0'));
+            sp += 1;
+        }
+        scan = sp;
+
+        if (name.len == 0 or hash.len != MAX_PLUGIN_HASH_LEN) continue;
+
+        addToPublishCache(name, hash, size);
+        var tmp: [80]u8 = undefined;
+        const m = std.fmt.bufPrint(&tmp, "manifest: loaded {s} hash={s}...", .{ name, hash[0..8] }) catch "";
+        log(LOG_INFO, m);
+    }
+
+    g_manifest_loaded = true;
+}
+
 /// 构建并 publish 本节点的插件 registry 到 DHT
 /// 自动获取 peer_id，同时写 per-peer key 和 global fallback
 /// 返回 1 成功，0 失败
 fn publishMyRegistry() u32 {
+    // Phase 33: 首次 publish 前尝试读 wasm-cache/plugins.manifest
+    // 原生壳 sidecar_ready 后写 manifest，Core 自主读取
+    loadEmbeddedManifest();
+
     if (g_publish_count == 0) {
         log(LOG_WARN, "publish_registry: no local plugins registered");
         return 0;

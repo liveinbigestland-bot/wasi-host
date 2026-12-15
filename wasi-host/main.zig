@@ -1637,7 +1637,8 @@ pub fn main() !void {
                         hexes[i] = hex;
                         std.debug.print("[sidecar] published {s} → wasm/v1/{s} ({d}B)\n", .{ plug.path, hex, plug.data.len });
                     }
-                    // 告诉 Core 有哪些 embedded plugins — Core 负责构建 + publish registry
+
+                    // Phase 33: 写 wasm-cache/plugins.manifest → Core 自主读取（零 coreControl 调用）
                     {
                         var reg_json: [1024]u8 = undefined;
                         var roff: usize = 0;
@@ -1654,11 +1655,10 @@ pub fn main() !void {
                             roff = append(reg_json[0..], roff, "}");
                         }
                         roff = append(reg_json[0..], roff, "]");
-                        var rr_buf: [64]u8 = undefined;
-                        const rr_ret = core.coreControl("register_local_plugins", reg_json[0..roff], &rr_buf);
-                        if (rr_ret > 0) {
-                            std.debug.print("[core] register_local_plugins: {s}\n", .{rr_buf[0..@intCast(rr_ret)]});
-                        }
+                        std.fs.cwd().writeFile(.{ .sub_path = "wasm-cache/plugins.manifest", .data = reg_json[0..roff] }) catch |err| {
+                            std.debug.print("[sidecar] write manifest failed: {}\n", .{err});
+                        };
+                        std.debug.print("[sidecar] wrote wasm-cache/plugins.manifest ({d} plugins)\n", .{embedded_list.len});
                     }
                     // sidecar_ready 事件由 Core pollPM 自检测替代 — 不再需要原生壳推 onEvent
                 }
