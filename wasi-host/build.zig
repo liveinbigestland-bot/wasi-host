@@ -81,6 +81,10 @@ pub fn build(b: *std.Build) void {
     };
     exe.addLibraryPath(b.path(wasmtime_lib_dir));
     exe.linkSystemLibrary("wasmtime");
+    if (host_target.result.os.tag == .linux) {
+        // 官方 Linux wasmtime 静态库包含 Rust std backtrace/unwind 引用。
+        exe.linkSystemLibrary("unwind");
+    }
     if (host_target.result.os.tag == .windows) {
         exe.linkSystemLibrary("kernel32"); // wasmtime 需要
     }

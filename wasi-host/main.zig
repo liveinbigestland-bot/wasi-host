@@ -296,7 +296,8 @@ fn infoToJson(arena: std.mem.Allocator, info: anytype) !control_info_json {
 /// Core 初始化成功后，写操作先落到 inbox，由 Core 统一调度。
 /// 初始化失败或入队失败时保持 false，控制面继续走原有同步 PM 路径。
 var g_core_command_mode: bool = false;
-var g_core_cmd_next_id = std.atomic.Value(u64).init(1);
+// ARMv7 不支持 64 位原子操作；文件内 cmd_id 仍以 JSON u64 传输。
+var g_core_cmd_next_id = std.atomic.Value(u32).init(1);
 const core_inbox_dir = "wasm-cache/inbox";
 
 fn tryEnqueueCoreCommand(
@@ -311,7 +312,7 @@ fn tryEnqueueCoreCommand(
 
     // 运行期播种一次，避免快速重启后从 1 覆盖上次遗留的 inbox 文件。
     if (g_core_cmd_next_id.load(.monotonic) == 1) {
-        const seed: u64 = @intCast(@max(1, std.time.milliTimestamp()));
+        const seed: u32 = @truncate(@as(u64, @intCast(@max(1, std.time.milliTimestamp()))));
         _ = g_core_cmd_next_id.cmpxchgWeak(1, seed, .monotonic, .monotonic);
     }
     const cmd_id = g_core_cmd_next_id.fetchAdd(1, .monotonic);
