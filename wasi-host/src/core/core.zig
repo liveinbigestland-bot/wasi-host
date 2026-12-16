@@ -98,6 +98,10 @@ var g_last_routing_peers: i32 = -1; // -1 = 尚未采样
 var g_last_store_count: i32 = -1;
 var g_topology_poll_last_ms: i64 = 0;
 
+// Phase 36: metrics 自动 emit — Core 每 15s 自报，原生壳不再主动轮询
+var g_last_metrics_emit_ms: i64 = 0;
+const METRICS_EMIT_INTERVAL_MS: i64 = 15000;
+
 // respawn 计数器: handle → 已 respawn 次数 (超过 3 次就放弃)
 var g_respawn_counts: [64]u8 = undefined;
 var g_respawn_handles: [64]u32 = undefined;
@@ -106,7 +110,7 @@ var g_respawn_count: usize = 0;
 // Core → Native 命令 outbox: 环形缓冲区
 // Core 侧 emitCmd() 写入 JSON，Native 侧 core_poll_cmd() 读走
 // 每条命令格式: {"cmd":"xxx","payload":{...}}
-const MAX_CMD_LEN = 256;
+const MAX_CMD_LEN = 384; // Phase 36: metrics JSON 最坏 ~280B（原 256 不够）
 const MAX_CMD_COUNT = 8;
 var g_cmd_buf: [MAX_CMD_COUNT][MAX_CMD_LEN]u8 = undefined;
 var g_cmd_len: [MAX_CMD_COUNT]u8 = undefined; // 每条命令实际长度
@@ -277,6 +281,30 @@ fn emitCmd(cmd_json: []const u8) void {
     g_cmd_head = @intCast((g_cmd_head + 1) % MAX_CMD_COUNT);
 }
 
+/// Phase 36: 格式化 metrics JSON（core_metrics action 和自动 emit 共用）
+/// 返回长度，-1 表示格式化失败
+fn formatMetrics(buf: []u8) i32 {
+    const now_ms = env_now_ms();
+    const n = std.fmt.bufPrint(buf, "{{\"tick_count\":{d},\"events\":{d},\"respawns\":{d},\"unloads\":{d},\"last_heartbeat\":{d},\"now\":{d},\"local_plugins\":{d},\"publish_plugins\":{d},\"peer_ids\":{d},\"discover_running\":{},\"hotreload_done\":{}}}", .{
+        g_tick_count,        g_event_count,      g_respawn_total,       g_unload_total,
+        g_last_heartbeat_ms, now_ms,             g_local_plugin_count,  g_publish_count,
+        g_peer_id_count,     g_discover_running, g_hotreload_triggered,
+    }) catch return -1;
+    return @intCast(n.len);
+}
+
+/// Phase 36: 每 15s 自动把 metrics 推进 outbox，原生壳 pollCmd 即可看到
+fn emitMetrics() void {
+    var tmp: [MAX_CMD_LEN]u8 = undefined;
+    const n = formatMetrics(&tmp);
+    if (n <= 0) return;
+    const body = tmp[0..@intCast(n)];
+
+    var cmd: [MAX_CMD_LEN]u8 = undefined;
+    const wrapped = std.fmt.bufPrint(&cmd, "{{\"cmd\":\"metrics\",\"data\":{s}}}", .{body}) catch return;
+    emitCmd(wrapped);
+}
+
 fn getRespawnCount(handle: u32) u8 {
     var i: usize = 0;
     while (i < g_respawn_count) : (i += 1) {
@@ -398,57 +426,6 @@ fn extractPeerId(json: []const u8) []const u8 {
     const rest = json[pos + key.len ..];
     const end = std.mem.indexOfScalar(u8, rest, '"') orelse return "";
     return rest[0..end];
-}
-
-/// 从原生壳传的 JSON 数组里解析 publish plugins
-/// 格式: [{"name":"a.wasm","hash":"abc","size":123},{"name":"b",...}]
-/// 解析到 g_publish_* 全局数组。成功返回 1，失败返回 0
-fn parsePublishPlugins(json: []const u8) u32 {
-    if (json.len == 0) return 0;
-    g_publish_count = 0;
-
-    // 逐个找 "name":"..." 位置
-    var scan: usize = 0;
-    while (g_publish_count < MAX_PUBLISH_PLUGINS) {
-        const key = "\"name\":\"";
-        const pos = std.mem.indexOfPos(u8, json, scan, key) orelse break;
-        const val_start = pos + key.len;
-        const name_end = std.mem.indexOfScalar(u8, json[val_start..], '"') orelse break;
-        const name = json[val_start..][0..name_end];
-        if (name.len == 0 or name.len > MAX_PLUGIN_NAME_LEN) {
-            scan = val_start + name_end + 1;
-            continue;
-        }
-        // 后面必须有同一个 plugin 对象里的 hash
-        const scan_after_name = val_start + name_end + 1;
-        if (std.mem.indexOfPos(u8, json, scan_after_name, "\"hash\":\"")) |hash_pos| {
-            const hash_start = hash_pos + "\"hash\":\"".len;
-            // hash 是 64 位 hex，直接读
-            if (hash_start + 64 <= json.len) {
-                const hash = json[hash_start..][0..64];
-                // 找 size
-                var size_val: u32 = 0;
-                if (std.mem.indexOfPos(u8, json, hash_start + 64, "\"size\":")) |size_pos| {
-                    const size_rest = json[size_pos + "\"size\":".len ..];
-                    for (size_rest) |c| {
-                        if (c >= '0' and c <= '9') {
-                            size_val = size_val * 10 + @as(u32, @intCast(c - '0'));
-                        } else break;
-                    }
-                }
-                // 存
-                const idx = g_publish_count;
-                @memcpy(g_publish_names[idx][0..name.len], name);
-                g_publish_name_lens[idx] = @intCast(name.len);
-                @memcpy(g_publish_hashes[idx][0..64], hash);
-                g_publish_hash_lens[idx] = 64;
-                g_publish_sizes[idx] = size_val;
-                g_publish_count += 1;
-            }
-        }
-        scan = val_start + name_end + 1;
-    }
-    return 1;
 }
 
 // Core 内部 env_log 便捷封装
@@ -835,16 +812,6 @@ export fn core_control(
         return writeResp(resp, n);
     }
 
-    // ── register_local_plugins: 原生壳告诉 Core 内嵌的插件清单 ──
-    // params = JSON 数组: [{"name":"a.wasm","hash":"abc...","size":123}, ...]
-    if (std.mem.eql(u8, action, "register_local_plugins")) {
-        resetScratch();
-        const got = parsePublishPlugins(params);
-        var tmp: [48]u8 = undefined;
-        const n = std.fmt.bufPrint(&tmp, "{{\"registered\":{d},\"ok\":{d}}}", .{ g_publish_count, got }) catch return -1;
-        return writeResp(resp, n);
-    }
-
     // ── publish_my_registry: Core 构建 registry JSON 并 publish 到 DHT ──
     if (std.mem.eql(u8, action, "publish_my_registry")) {
         resetScratch();
@@ -854,16 +821,13 @@ export fn core_control(
         return writeResp(resp, n);
     }
 
-    // ── core_metrics: Core 自监控状态 ──
+    // ── core_metrics: Core 自监控状态（手动查询入口，--help/调试用）──
     if (std.mem.eql(u8, action, "core_metrics")) {
-        const now_ms = env_now_ms();
-        var tmp: [256]u8 = undefined;
-        const n = std.fmt.bufPrint(&tmp, "{{\"tick_count\":{d},\"events\":{d},\"respawns\":{d},\"unloads\":{d},\"last_heartbeat\":{d},\"now\":{d},\"local_plugins\":{d},\"publish_plugins\":{d},\"peer_ids\":{d},\"discover_running\":{},\"hotreload_done\":{}}}", .{
-            g_tick_count,        g_event_count,      g_respawn_total,       g_unload_total,
-            g_last_heartbeat_ms, now_ms,             g_local_plugin_count,  g_publish_count,
-            g_peer_id_count,     g_discover_running, g_hotreload_triggered,
-        }) catch return -1;
-        return writeResp(resp, n);
+        var tmp: [MAX_CMD_LEN]u8 = undefined;
+        const n = formatMetrics(&tmp);
+        if (n < 0) return -1;
+        const len: usize = @intCast(n);
+        return writeResp(resp, tmp[0..len]);
     }
 
     // ── discover_peer_registry: 遍历 g_peer_ids，拉远端 peer 的插件索引 ──
@@ -975,6 +939,13 @@ export fn core_tick() void {
             g_topology_poll_last_ms = now_ms;
             pollDhtTopology();
         }
+    }
+
+    // ── Phase 36: metrics 自动 emit (每 15s) ──
+    // 原生壳只需 pollCmd，不再主动 coreControl("core_metrics")
+    if (now_ms - g_last_metrics_emit_ms >= METRICS_EMIT_INTERVAL_MS) {
+        g_last_metrics_emit_ms = now_ms;
+        emitMetrics();
     }
 
     // ── 自动 discover 远端 peer 插件 + 版本冲突热更新 (每 30s) ──

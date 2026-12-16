@@ -1601,7 +1601,6 @@ pub fn main() !void {
         std.debug.print("[p2p] sidecar 已就绪，保持运行 {d}s\n", .{run_duration});
         // 事件循环：每 20ms tick Core WASM，直到 run_duration_s 到期
         const start_ns = std.time.nanoTimestamp();
-        var last_metrics_ns: i128 = start_ns;
         var last_cmd_poll_ns: i128 = start_ns;
         var last_disc_state = g_disc != null;
         while (std.time.nanoTimestamp() - start_ns < @as(i128, run_duration) * 1_000_000_000) {
@@ -1658,15 +1657,9 @@ pub fn main() !void {
                 }
                 last_disc_state = disc_now;
 
-                // ── Core 自监控 metrics (每 15s) ──
-                if (now - last_metrics_ns >= 15 * std.time.ns_per_s) {
-                    last_metrics_ns = now;
-                    var mbuf: [256]u8 = undefined;
-                    const mret = core.coreControl("core_metrics", "", &mbuf);
-                    if (mret > 0) {
-                        std.debug.print("[core:metrics] {s}\n", .{mbuf[0..@intCast(mret)]});
-                    }
-                }
+                // Phase 36: metrics 由 Core 每 15s 自动 emit 到 outbox，
+                // 上方 pollCmd 循环会打印 [core→host] {"cmd":"metrics",...}
+                // 原生壳不再主动 coreControl("core_metrics")
             }
             std.time.sleep(20 * std.time.ns_per_ms);
         }
