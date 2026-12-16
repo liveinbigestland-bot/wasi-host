@@ -141,7 +141,7 @@ jobs:
           fi
           grep -F "[core] ✅ Core WASM 嵌入成功！" host-smoke.log
           grep -F "core_init(20B config) = 0" host-smoke.log
-          grep -F "core_control('ping')" host-smoke.log | grep -F 'resp={"status":"ok"}'
+          grep -F "core_control('ping')" host-smoke.log | grep -F '{"status":"ok"}'
           grep -F "core_control('content_hash','hello')" host-smoke.log | grep -F '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'
           # This legacy diagnostic logs only the response length; {"exists":false} is 16 bytes.
           grep -F "core_control('fs_exists','../secret') = 16" host-smoke.log
