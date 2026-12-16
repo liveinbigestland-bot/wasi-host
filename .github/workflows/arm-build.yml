@@ -70,6 +70,15 @@ jobs:
           rustup target add armv7-unknown-linux-gnueabihf
           cargo install cargo-zigbuild --version "${CARGO_ZIGBUILD_VERSION}" --locked
 
+      - name: Install QEMU ARM user-mode and glibc loader
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static libc6-armhf-cross
+          qemu-arm-static --version | head -1
+          test -x /usr/arm-linux-gnueabihf/lib/ld-linux-armhf.so.3
+
       - name: Restore wasmtime C API ${{ env.WASMTIME_VERSION }}
         run: |
           set -euo pipefail
@@ -105,6 +114,59 @@ jobs:
           file "$sidecar" | grep -E 'ELF 32-bit.*ARM.*(EABI5|hard-float)'
           readelf -h "$host" | grep -E 'Class:.*ELF32|Machine:.*ARM'
           readelf -h "$sidecar" | grep -E 'Class:.*ELF32|Machine:.*ARM'
+
+      - name: Run host Core smoke under QEMU Cortex-A5
+        run: |
+          set -euo pipefail
+          smoke="${RUNNER_TEMP}/arm-smoke"
+          mkdir -p "$smoke/zig-out/plugins"
+          cp "${RUNNER_TEMP}/wasi-host-arm/plugins/core.wasm" "$smoke/zig-out/plugins/core.wasm"
+          cat > "$smoke/config.json" <<'JSON'
+          {"plugins":[],"p2p":{"enabled":false}}
+          JSON
+          cd "$smoke"
+          set +e
+          timeout 120s qemu-arm-static -L /usr/arm-linux-gnueabihf -cpu cortex-a5 \
+            "${RUNNER_TEMP}/wasi-host-arm/bin/wasi-host" > host-smoke.log 2>&1
+          status=$?
+          set -e
+          cat host-smoke.log
+          if [ "$status" -ne 0 ]; then
+            echo "::error::QEMU host smoke exited with $status"
+            exit "$status"
+          fi
+          grep -F "[core] ✅ Core WASM 嵌入成功！" host-smoke.log
+          grep -F "core_init(20B config) = 0" host-smoke.log
+          grep -F "core_control('ping')" host-smoke.log | grep -F 'resp={"status":"ok"}'
+          grep -F "core_control('content_hash','hello')" host-smoke.log | grep -F '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'
+          grep -F "core_control('fs_exists','../secret') = -1" host-smoke.log
+          grep -F "[core] core_tick() called" host-smoke.log
+          if grep -Eq 'Segmentation fault|Illegal instruction|panic:|CoreInstance.init failed' host-smoke.log; then
+            echo "::error::Unexpected runtime failure in QEMU host smoke"
+            exit 1
+          fi
+
+      - name: Run pure-logic ARM unit tests under QEMU
+        run: |
+          set -euo pipefail
+          tests="${RUNNER_TEMP}/arm-tests"
+          mkdir -p "$tests"
+          run_test() {
+            local source="$1"
+            local name="$2"
+            zig test "$source" \
+              -target arm-linux-gnueabihf \
+              -mcpu cortex_a5 \
+              -O ReleaseSafe \
+              -lc \
+              --test-no-exec \
+              -femit-bin="${tests}/${name}"
+            timeout 120s qemu-arm-static -L /usr/arm-linux-gnueabihf -cpu cortex-a5 \
+              "${tests}/${name}"
+          }
+          run_test src/p2p/crypto/hash.zig hash-tests
+          run_test src/p2p/crypto/identity.zig identity-tests
+          run_test src/plugin/content.zig content-tests
 
       - name: Upload ARM binaries
         uses: actions/upload-artifact@v4
