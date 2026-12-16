@@ -85,7 +85,7 @@ fn makeStateResult(allocator: std.mem.Allocator, epoch: u64) ![]u8 {
         .routing_peers = 2,
         .store_count = 7,
         .autonat_status = "public",
-        .relay_enabled = false,
+        .relay_enabled = true,
         .epoch = epoch,
     }, .{});
 }

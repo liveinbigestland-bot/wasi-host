@@ -81,7 +81,8 @@ const EntryWire = struct {
 };
 
 const GetResult = struct {
-    entry: ?EntryWire,
+    // 旧版 sidecar 的 not-found 响应可能只有 {"found":false}。
+    entry: ?EntryWire = null,
 };
 
 const AcceptedResult = struct {
@@ -1559,6 +1560,8 @@ fn testLateMock(executable: []const u8, config: []const u8) !void {
     var iface = sidecar.discovery();
     try std.testing.expectError(error.Timeout, iface.dhtGet(std.testing.allocator, "late"));
     std.time.sleep(300 * std.time.ns_per_ms);
+    // 本用例验证迟到响应后的连接恢复；80ms 仅用于制造首次超时。
+    sidecar.core.request_timeout_ms = 2000;
     var snapshot = try iface.state(std.testing.allocator);
     defer snapshot.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u64, 1), snapshot.epoch);
@@ -1740,13 +1743,8 @@ test "real sidecar: ping + state + put + get end-to-end" {
     const disc_mut: *discovery_mod.Discovery = @constCast(&disc);
 
     // 1) state — 验证连接正常
-    const state = try disc_mut.state(allocator);
-    defer allocator.free(state.management_id);
-    defer allocator.free(state.peer_id);
-    defer allocator.free(state.public_key_hex);
-    defer allocator.free(state.listen_addrs);
-    defer allocator.free(state.external_addrs);
-    defer allocator.free(state.autonat_status);
+    var state = try disc_mut.state(allocator);
+    defer state.deinit(allocator);
     try std.testing.expect(state.connected_peers == 0);
     try std.testing.expect(state.store_count == 0);
     std.debug.print("  sidecar state ok: peer_id={s} store_count=0\n", .{state.peer_id});
@@ -1759,10 +1757,8 @@ test "real sidecar: ping + state + put + get end-to-end" {
     // 3) get（本地，应当立即命中）
     const maybe_entry = try disc_mut.dhtGet(allocator, "greeting");
     try std.testing.expect(maybe_entry != null);
-    const entry = maybe_entry.?;
-    defer allocator.free(entry.key);
-    defer allocator.free(entry.value);
-    defer allocator.free(entry.owner);
+    var entry = maybe_entry.?;
+    defer entry.deinit(allocator);
     try std.testing.expectEqualStrings("greeting", entry.key);
     try std.testing.expectEqualStrings("hello world", entry.value);
     try std.testing.expectEqualStrings(state.management_id, entry.owner);
