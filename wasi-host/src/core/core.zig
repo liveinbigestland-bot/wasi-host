@@ -10,7 +10,6 @@
 ///                   resp_ptr,  resp_cap)
 ///   core_tick      ()                                    → void
 ///   core_deinit    ()                                    → void
-///   on_event       (event_type, data_ptr, data_len)      → void
 ///   main           ()                                    → void
 ///
 /// Core 导入函数（Core 调用，全部 i32 offset）：
@@ -74,7 +73,7 @@ var g_tick_count: u64 = 0;
 var g_last_tick_ms: i64 = 0;
 var g_hotreload_triggered: bool = false; // 防止重复触发热加载
 var g_reload_hex_index: u32 = 0; // registry 遍历下标
-var g_event_count: u64 = 0; // 收到的事件总数
+var g_event_count: u64 = 0; // pollPM 检测到的状态变化总数（Phase 35 起；原 on_event 计数）
 var g_respawn_total: u32 = 0; // 累计 respawn 次数
 var g_unload_total: u32 = 0; // 累计 unload 次数
 var g_last_heartbeat_ms: i64 = 0; // Core 更新的心跳时间戳（原生壳可以读）
@@ -92,6 +91,12 @@ var g_sidecar_ready_triggered: bool = false; // sidecar_ready 已触发过 publi
 // Phase 33: manifest 加载标记 — 原生壳 sidecar_ready 后写 wasm-cache/plugins.manifest
 // Core 自主读 manifest 替代 coreControl("register_local_plugins")
 var g_manifest_loaded: bool = false;
+
+// Phase 35: DHT 拓扑变化追踪 — 替代已删除的 on_event type 2/3 (new_node/dht_change)
+// Core 每 5s 调 dht_node_info 自己对比，无需原生壳推事件
+var g_last_routing_peers: i32 = -1; // -1 = 尚未采样
+var g_last_store_count: i32 = -1;
+var g_topology_poll_last_ms: i64 = 0;
 
 // respawn 计数器: handle → 已 respawn 次数 (超过 3 次就放弃)
 var g_respawn_counts: [64]u8 = undefined;
@@ -962,6 +967,16 @@ export fn core_tick() void {
         }
     }
 
+    // ── Phase 35: DHT 拓扑轮询 (每 5s) ──
+    // 替代已删除的 on_event type 2/3 (new_node/dht_change)
+    {
+        const topo_interval_ms: i64 = 5000;
+        if (now_ms - g_topology_poll_last_ms >= topo_interval_ms) {
+            g_topology_poll_last_ms = now_ms;
+            pollDhtTopology();
+        }
+    }
+
     // ── 自动 discover 远端 peer 插件 + 版本冲突热更新 (每 30s) ──
     // 需要: sidecar ready + 配置了 peer_ids + 不在运行中
     if (g_hotreload_triggered and !g_discover_running and g_peer_id_count > 0) {
@@ -1521,62 +1536,6 @@ export fn core_poll_cmd() i32 {
     return @intCast(base);
 }
 
-export fn on_event(event_type: u32, data_ptr: [*]const u8, data_len: u32) void {
-    if (!g_initialized) return;
-    g_event_count += 1;
-    g_last_heartbeat_ms = env_now_ms();
-    const data = if (data_len > 0) data_ptr[0..data_len] else "";
-    switch (event_type) {
-        1 => {
-            // sidecar ready → 自动 publish 本地 registry + 自动 discover
-            log(LOG_INFO, "sidecar_ready → auto publish registry + discover");
-            resetScratch();
-            if (g_publish_count > 0) {
-                _ = publishMyRegistry();
-                g_last_publish_ms = env_now_ms();
-            }
-            // 触发首次 discoverPeerRegistry
-            g_last_discover_ms = 0; // 让下一个 tick 立即跑
-        },
-        2 => {
-            // new_node: 新 peer 加入 DHT → 快速 discover 看有没有新插件
-            log(LOG_INFO, "new_node → trigger discover");
-            g_last_discover_ms = 0;
-        },
-        3 => {
-            // dht_change: DHT 拓扑变化 → 立即 discover + 重发布自己的 registry
-            log(LOG_INFO, "dht_change → trigger discover + republish");
-            g_last_discover_ms = 0;
-            g_last_publish_ms = 0;
-        },
-        4 => {
-            // plugin_completed: auto-unload（正常完成，释放资源）
-            resetScratch();
-            log(LOG_INFO, "plugin_completed → auto-unload");
-            autoUnload(data);
-        },
-        5 => {
-            // plugin_failed: auto-respawn（最多 3 次，超过就 unload）
-            resetScratch();
-            log(LOG_WARN, "plugin_failed");
-            smartHandleEvent(data, .failed);
-        },
-        6 => {
-            // plugin_timeout: auto-respawn（最多 3 次）
-            resetScratch();
-            log(LOG_WARN, "plugin_timeout");
-            smartHandleEvent(data, .timeout);
-        },
-        7 => {
-            // plugin_cancelled: auto-unload（主动取消，不 respawn）
-            resetScratch();
-            log(LOG_WARN, "plugin_cancelled → auto-unload");
-            autoUnload(data);
-        },
-        else => log(LOG_INFO, "event"),
-    }
-}
-
 /// 非 running 状态后自动 unload 插件（释放 PM 资源）
 fn autoUnload(json: []const u8) void {
     if (json.len == 0) return;
@@ -1649,6 +1608,68 @@ fn smartHandleEvent(json: []const u8, kind: FailureKind) void {
         emitCmd(c);
     }
     _ = kind;
+}
+
+/// Phase 35: 从 JSON 里提取整数字段（如 "routing_peers":3）
+fn extractIntField(json: []const u8, field: []const u8) ?i32 {
+    var key_buf: [48]u8 = undefined;
+    const key = std.fmt.bufPrint(&key_buf, "\"{s}\":", .{field}) catch return null;
+    const pos = std.mem.indexOf(u8, json, key) orelse return null;
+    const num_start = pos + key.len;
+    var val: i32 = 0;
+    var i = num_start;
+    if (i < json.len and json[i] == '-') i += 1;
+    const digits_start = i;
+    while (i < json.len and json[i] >= '0' and json[i] <= '9') {
+        val = val * 10 + @as(i32, @intCast(json[i] - '0'));
+        i += 1;
+    }
+    if (i == digits_start) return null;
+    if (num_start < json.len and json[num_start] == '-') val = -val;
+    return val;
+}
+
+/// Phase 35: Core 自主 DHT 拓扑轮询 — 每 5s 对比 routing_peers / store_count
+/// 替代已删除的 on_event type 2 (new_node) / type 3 (dht_change):
+///   routing_peers 增加 → 有新节点加入路由表 → 立即 discover 找新插件
+///   store_count 变化  → DHT 存储变化（可能是新 registry 写入）→ 立即 discover + republish
+fn pollDhtTopology() void {
+    if (dht_sidecar_ready() != 1) return;
+
+    resetScratch();
+    const cap: i32 = 512;
+    const buf_off = scratchAlloc(@intCast(cap)) orelse return;
+    const n = dht_node_info(buf_off, cap);
+    if (n <= 0) return;
+
+    const buf_ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(buf_off)));
+    const json = buf_ptr[0..@intCast(n)];
+
+    const routing = extractIntField(json, "routing_peers") orelse return;
+    const store = extractIntField(json, "store_count") orelse return;
+
+    // 首次采样: 只记录基线，不触发
+    if (g_last_routing_peers < 0) {
+        g_last_routing_peers = routing;
+        g_last_store_count = store;
+        return;
+    }
+
+    const routing_increased = routing > g_last_routing_peers;
+    const store_changed = store != g_last_store_count;
+
+    if (routing_increased) {
+        log(LOG_INFO, "dht topology: routing_peers increased → trigger discover");
+        g_last_discover_ms = 0; // core_tick 下一轮立即 discover
+    }
+    if (store_changed) {
+        log(LOG_INFO, "dht topology: store_count changed → trigger discover + republish");
+        g_last_discover_ms = 0;
+        g_last_publish_ms = 0; // core_tick 下一轮立即 republish
+    }
+
+    g_last_routing_peers = routing;
+    g_last_store_count = store;
 }
 
 /// Core 自主 PM 轮询 — 每 300ms 从 host 拿活动插件列表，对比状态变化
@@ -1733,6 +1754,7 @@ fn pollPM() void {
 
         if (is_new or changed) {
             g_seen_states[handle] = state_code;
+            if (changed) g_event_count += 1; // Phase 35: 统计 pollPM 检测到的状态变化（原 on_event 计数）
             if (state_code >= 4) {
                 // 构造简化 payload — autoUnload/smartHandleEvent 接受
                 var payload: [128]u8 = undefined;

@@ -49,7 +49,6 @@ pub const CoreInstance = struct {
     f_control: h.Func,
     f_tick: ?h.Func,
     f_deinit: ?h.Func,
-    f_on_event: ?h.Func,
     f_poll_cmd: ?h.Func,
 
     // 约定的 scratch region：1MB，从 offset 0 开始
@@ -139,7 +138,6 @@ pub const CoreInstance = struct {
         var f_control: ?h.Func = null;
         var f_tick: ?h.Func = null;
         var f_deinit: ?h.Func = null;
-        var f_on_event: ?h.Func = null;
         var f_poll_cmd: ?h.Func = null;
 
         inline for (.{
@@ -147,7 +145,6 @@ pub const CoreInstance = struct {
             .{ "core_control", 12, &f_control },
             .{ "core_tick", 9, &f_tick },
             .{ "core_deinit", 11, &f_deinit },
-            .{ "on_event", 8, &f_on_event },
             .{ "core_poll_cmd", 13, &f_poll_cmd },
         }) |exp| {
             var ex: h.Extern = undefined;
@@ -177,7 +174,6 @@ pub const CoreInstance = struct {
             .f_control = f_control.?,
             .f_tick = f_tick,
             .f_deinit = f_deinit,
-            .f_on_event = f_on_event,
             .f_poll_cmd = f_poll_cmd,
         };
     }
@@ -286,21 +282,6 @@ pub const CoreInstance = struct {
     pub fn coreTick(self: *CoreInstance) void {
         if (self.f_tick) |func| {
             _ = self.callVoid(func);
-        }
-    }
-
-    pub fn onEvent(self: *CoreInstance, event_type: u32, data: []const u8) void {
-        if (self.f_on_event) |func| {
-            self.resetScratch();
-            const data_off = self.allocAndWrite(data) orelse return;
-            var args: [3]h.Val = undefined;
-            args[0].kind = h.c.WASMTIME_I32;
-            args[0].of.i32 = @intCast(event_type);
-            args[1].kind = h.c.WASMTIME_I32;
-            args[1].of.i32 = @intCast(data_off);
-            args[2].kind = h.c.WASMTIME_I32;
-            args[2].of.i32 = @intCast(data.len);
-            _ = h.c.wasmtime_func_call(self.ctx, &func, &args[0], 3, null, 0, null);
         }
     }
 
