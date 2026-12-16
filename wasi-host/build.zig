@@ -66,7 +66,15 @@ pub fn build(b: *std.Build) void {
     exe.root_module.addCMacro("WASI_API_EXTERN", "");
     exe.root_module.addCMacro("WASMTIME_API_EXTERN", "");
 
-    // lib 路径按 target 选择
+    // lib 路径按 target 选择；ARM 的 libc ABI 必须与 wasmtime 包一致。
+    const arm_abi = switch (host_target.result.cpu.arch) {
+        .arm => switch (host_target.result.abi) {
+            .gnueabihf => "gnueabihf",
+            .musleabihf => "musleabihf",
+            else => @panic("unsupported ARM ABI for wasmtime; use gnueabihf or musleabihf"),
+        },
+        else => "",
+    };
     const wasmtime_lib_dir = switch (host_target.result.os.tag) {
         .windows => switch (host_target.result.cpu.arch) {
             .x86_64 => "third_party/wasmtime/lib/x86_64-windows-msvc",
@@ -74,7 +82,7 @@ pub fn build(b: *std.Build) void {
         },
         .linux => switch (host_target.result.cpu.arch) {
             .x86_64 => "third_party/wasmtime/lib/x86_64-linux-musl",
-            .arm => "third_party/wasmtime/lib/armv7-linux-musleabihf",
+            .arm => b.fmt("third_party/wasmtime/lib/armv7-linux-{s}", .{arm_abi}),
             else => @panic("unsupported Linux arch for wasmtime"),
         },
         else => @panic("unsupported OS for wasmtime"),
@@ -117,7 +125,7 @@ pub fn build(b: *std.Build) void {
 
     b.installArtifact(exe);
 
-    // host+sidecar 必须作为同一目标的一对产物安装。
+    // host+sidecar 必须作为同一 ABI 的一对产物安装。
     const rust_triple: []const u8 = switch (host_target.result.os.tag) {
         .windows => if (host_target.result.cpu.arch == .x86_64)
             "x86_64-pc-windows-msvc"
@@ -125,7 +133,11 @@ pub fn build(b: *std.Build) void {
             @panic("unsupported Windows Rust target"),
         .linux => switch (host_target.result.cpu.arch) {
             .x86_64 => "x86_64-unknown-linux-musl",
-            .arm => "armv7-unknown-linux-musleabihf",
+            .arm => switch (host_target.result.abi) {
+                .gnueabihf => "armv7-unknown-linux-gnueabihf",
+                .musleabihf => "armv7-unknown-linux-musleabihf",
+                else => @panic("unsupported ARM ABI for Rust sidecar"),
+            },
             else => @panic("unsupported Linux Rust target"),
         },
         else => @panic("unsupported sidecar target"),
