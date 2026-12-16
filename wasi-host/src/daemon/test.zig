@@ -92,10 +92,7 @@ const config_mod = @import("config.zig");
 
 test "config parse empty json uses defaults" {
     const cfg = try config_mod.parseConfig(testing.allocator, "{}");
-    defer {
-        testing.allocator.free(cfg.log_path);
-        testing.allocator.free(cfg.main_node_host);
-    }
+    defer config_mod.freeConfig(testing.allocator, cfg);
     try testing.expect(cfg.enable);
     try testing.expect(cfg.supervise);
     try testing.expectEqual(@as(u64, 30000), cfg.check_interval_ms);
@@ -121,10 +118,7 @@ test "config overrides specified fields" {
         \\}
     ;
     const cfg = try config_mod.parseConfig(testing.allocator, json);
-    defer {
-        testing.allocator.free(cfg.log_path);
-        testing.allocator.free(cfg.main_node_host);
-    }
+    defer config_mod.freeConfig(testing.allocator, cfg);
     try testing.expect(!cfg.enable);
     try testing.expect(!cfg.supervise);
     try testing.expectEqual(@as(u64, 5000), cfg.check_interval_ms);
@@ -144,10 +138,7 @@ test "config ignores unknown fields" {
         \\}
     ;
     const cfg = try config_mod.parseConfig(testing.allocator, json);
-    defer {
-        testing.allocator.free(cfg.log_path);
-        testing.allocator.free(cfg.main_node_host);
-    }
+    defer config_mod.freeConfig(testing.allocator, cfg);
     try testing.expect(!cfg.enable);
     try testing.expectEqual(@as(u64, 10000), cfg.check_interval_ms);
 }
@@ -161,10 +152,7 @@ test "config default config values" {
 
 test "config empty log path" {
     const cfg = try config_mod.parseConfig(testing.allocator, "{}");
-    defer {
-        testing.allocator.free(cfg.log_path);
-        testing.allocator.free(cfg.main_node_host);
-    }
+    defer config_mod.freeConfig(testing.allocator, cfg);
     try testing.expectEqualSlices(u8, "", cfg.log_path);
 }
 
@@ -1000,10 +988,111 @@ test "web config overrides" {
         \\}
     ;
     const cfg = try config_mod.parseConfig(testing.allocator, json);
-    defer {
-        testing.allocator.free(cfg.log_path);
-        testing.allocator.free(cfg.main_node_host);
-    }
+    defer config_mod.freeConfig(testing.allocator, cfg);
     try testing.expect(cfg.web_api_enable);
     try testing.expectEqual(@as(u16, 9090), cfg.web_api_port);
+    try testing.expectEqual(@as(usize, 1), cfg.web_cors_allowed_origins.len);
+    try testing.expectEqualSlices(u8, "*", cfg.web_cors_allowed_origins[0]);
+}
+
+test "web cors config copies origins and supports disabling" {
+    const json =
+        \\{
+        \\  "controller_host": "localhost",
+        \\  "web_cors_allowed_origins": [
+        \\    "https://37ptabi7d9agel958ag.traesite.cn",
+        \\    "http://localhost:8080"
+        \\  ]
+        \\}
+    ;
+    const cfg = try config_mod.parseConfig(testing.allocator, json);
+    defer config_mod.freeConfig(testing.allocator, cfg);
+    try testing.expectEqual(@as(usize, 2), cfg.web_cors_allowed_origins.len);
+    try testing.expectEqualSlices(u8, "localhost", cfg.controller_host);
+    try testing.expectEqualSlices(u8, "https://37ptabi7d9agel958ag.traesite.cn", cfg.web_cors_allowed_origins[0]);
+    try testing.expectEqualSlices(u8, "http://localhost:8080", cfg.web_cors_allowed_origins[1]);
+
+    const disabled_json =
+        \\{"web_cors_allowed_origins": []}
+    ;
+    const disabled = try config_mod.parseConfig(testing.allocator, disabled_json);
+    defer config_mod.freeConfig(testing.allocator, disabled);
+    try testing.expectEqual(@as(usize, 0), disabled.web_cors_allowed_origins.len);
+}
+
+test "web cors wildcard response" {
+    const request =
+        "GET /api/health HTTP/1.1\r\n" ++
+        "Host: controller.local\r\n" ++
+        "Origin: https://example.com\r\n\r\n";
+    const policy = web_mod.CorsPolicy.resolve(request, &.{"*"});
+    try testing.expect(policy.allowed);
+    try testing.expect(policy.wildcard);
+
+    var response = std.ArrayList(u8).init(testing.allocator);
+    defer response.deinit();
+    try web_mod.buildHttpResponse(&response, 200, "application/json", "{}");
+    try web_mod.appendCorsHeaders(testing.allocator, &response, policy, false);
+    try testing.expect(std.mem.indexOf(u8, response.items, "Connection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n{}") != null);
+    try testing.expect(std.mem.indexOf(u8, response.items, "Access-Control-Allow-Origin: *\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, response.items, "Access-Control-Allow-Methods") == null);
+    try testing.expect(std.mem.indexOf(u8, response.items, "Vary: Origin") == null);
+}
+
+test "web cors exact allowlist and case-insensitive origin header" {
+    const allowed = "https://37ptabi7d9agel958ag.traesite.cn";
+    const request =
+        "OPTIONS /api/nodes HTTP/1.1\r\n" ++
+        "Host: controller.local\r\n" ++
+        "oRiGiN: https://37ptabi7d9agel958ag.traesite.cn\r\n" ++
+        "Access-Control-Request-Method: GET\r\n\r\n";
+    const origins = &.{ allowed, "http://localhost:3000" };
+    const policy = web_mod.CorsPolicy.resolve(request, origins);
+    try testing.expect(policy.allowed);
+    try testing.expect(!policy.wildcard);
+
+    var response = std.ArrayList(u8).init(testing.allocator);
+    defer response.deinit();
+    try web_mod.buildHttpResponse(&response, 204, "text/plain", "");
+    try web_mod.appendCorsHeaders(testing.allocator, &response, policy, true);
+    try testing.expect(std.mem.indexOf(u8, response.items, "Connection: close\r\nVary: Origin\r\nAccess-Control-Allow-Origin: https://37ptabi7d9agel958ag.traesite.cn\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, response.items, "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, response.items, "Access-Control-Allow-Headers: Content-Type\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, response.items, "Access-Control-Max-Age: 600\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, response.items, "Vary: Origin\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, response.items, "Content-Length: 0\r\n") != null);
+}
+
+test "web cors omits allow header for unlisted origin" {
+    const request =
+        "GET /api/nodes HTTP/1.1\r\n" ++
+        "Host: controller.local\r\n" ++
+        "Origin: https://untrusted.example\r\n\r\n";
+    const origins = &.{"https://allowed.example"};
+    const policy = web_mod.CorsPolicy.resolve(request, origins);
+    try testing.expect(!policy.allowed);
+
+    var response = std.ArrayList(u8).init(testing.allocator);
+    defer response.deinit();
+    try web_mod.buildJsonError(&response, 403, "origin not allowed");
+    try web_mod.appendCorsHeaders(testing.allocator, &response, policy, false);
+    try testing.expect(std.mem.indexOf(u8, response.items, "HTTP/1.1 403 Forbidden\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, response.items, "Access-Control-Allow-Origin") == null);
+    try testing.expect(std.mem.indexOf(u8, response.items, "Vary: Origin\r\n") != null);
+}
+
+test "web cors no origin still varies cached response in allowlist mode" {
+    const request =
+        "GET /api/health HTTP/1.1\r\n" ++
+        "Host: controller.local\r\n\r\n";
+    const policy = web_mod.CorsPolicy.resolve(request, &.{"https://allowed.example"});
+    try testing.expect(policy.allowed);
+    try testing.expect(policy.origin == null);
+
+    var response = std.ArrayList(u8).init(testing.allocator);
+    defer response.deinit();
+    try web_mod.buildHttpResponse(&response, 200, "application/json", "{}");
+    try web_mod.appendCorsHeaders(testing.allocator, &response, policy, false);
+    try testing.expect(std.mem.indexOf(u8, response.items, "Access-Control-Allow-Origin") == null);
+    try testing.expect(std.mem.indexOf(u8, response.items, "Vary: Origin\r\n") != null);
 }

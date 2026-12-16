@@ -47,6 +47,9 @@ pub const DaemonConfig = struct {
     // Web 管理 API（仅主节点，提供 REST API + 仪表盘）
     web_api_enable: bool = false,
     web_api_port: u16 = 20888,
+    // 允许跨域访问的 Origin（协议 + 主机 + 端口，不带路径和末尾 /）。
+    // 默认 "*" 允许任意来源；设为 [] 时不返回 CORS 许可头。
+    web_cors_allowed_origins: []const []const u8 = &.{"*"},
 
     // 控制通道鉴权 token（需与 wasi-host 配置的 control_token 一致）
     control_token: ?[]const u8 = null,
@@ -57,19 +60,59 @@ pub fn parseConfig(alloc: std.mem.Allocator, json_text: []const u8) !DaemonConfi
     var parsed = try std.json.parseFromSlice(DaemonConfig, alloc, json_text, .{
         .ignore_unknown_fields = true,
     });
+    defer parsed.deinit();
+
     var cfg = parsed.value;
-    // 深拷贝字符串字段（parsed.deinit 会释放 arena 内存）
-    if (cfg.log_path.len > 0) {
-        cfg.log_path = try alloc.dupe(u8, cfg.log_path);
+    // 这些字段会在 parsed.deinit 后继续使用，必须深拷贝。
+    // 先清空引用，确保后续分配失败时 freeConfig 不会释放 JSON arena 内存。
+    cfg.log_path = "";
+    cfg.main_node_host = "";
+    cfg.controller_host = "";
+    cfg.web_cors_allowed_origins = &.{};
+    cfg.control_token = null;
+    errdefer freeConfig(alloc, cfg);
+
+    if (parsed.value.log_path.len > 0) {
+        cfg.log_path = try alloc.dupe(u8, parsed.value.log_path);
     }
-    if (cfg.main_node_host.len > 0) {
-        cfg.main_node_host = try alloc.dupe(u8, cfg.main_node_host);
+    if (parsed.value.main_node_host.len > 0) {
+        cfg.main_node_host = try alloc.dupe(u8, parsed.value.main_node_host);
     }
-    if (cfg.controller_host.len > 0) {
-        cfg.controller_host = try alloc.dupe(u8, cfg.controller_host);
+    if (parsed.value.controller_host.len > 0) {
+        cfg.controller_host = try alloc.dupe(u8, parsed.value.controller_host);
     }
-    parsed.deinit();
+    if (parsed.value.control_token) |token| {
+        if (token.len > 0) cfg.control_token = try alloc.dupe(u8, token);
+    }
+
+    const parsed_origins = parsed.value.web_cors_allowed_origins;
+    if (parsed_origins.len > 0) {
+        const origins = try alloc.alloc([]const u8, parsed_origins.len);
+        errdefer alloc.free(origins);
+        var copied: usize = 0;
+        errdefer for (origins[0..copied]) |origin| alloc.free(origin);
+        for (parsed_origins, 0..) |origin, i| {
+            origins[i] = try alloc.dupe(u8, origin);
+            copied += 1;
+        }
+        cfg.web_cors_allowed_origins = origins;
+    }
+
     return cfg;
+}
+
+/// 释放 parseConfig 深拷贝的字段；仅用于 parseConfig 的返回值。
+pub fn freeConfig(alloc: std.mem.Allocator, cfg: DaemonConfig) void {
+    if (cfg.log_path.len > 0) alloc.free(cfg.log_path);
+    if (cfg.main_node_host.len > 0) alloc.free(cfg.main_node_host);
+    if (cfg.controller_host.len > 0) alloc.free(cfg.controller_host);
+    if (cfg.control_token) |token| {
+        if (token.len > 0) alloc.free(token);
+    }
+    if (cfg.web_cors_allowed_origins.len > 0) {
+        for (cfg.web_cors_allowed_origins) |origin| alloc.free(origin);
+        alloc.free(cfg.web_cors_allowed_origins);
+    }
 }
 
 /// 默认配置（用于无配置文件启动）

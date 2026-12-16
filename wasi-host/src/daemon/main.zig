@@ -48,6 +48,7 @@ pub fn main() !void {
     defer alloc.free(config_text);
 
     var config = try config_mod.parseConfig(alloc, config_text);
+    defer config_mod.freeConfig(alloc, config);
     std.debug.print("[main] 守护进程启动, config={s}\n", .{config_path});
 
     // ── 从配置中提取 wasi-host 监听端口（p2p.listen_port）──

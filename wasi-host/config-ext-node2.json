@@ -4,6 +4,9 @@
   "controller_host": "127.0.0.1",
   "web_api_enable": true,
   "web_api_port": 80,
+  "web_cors_allowed_origins": [
+    "https://37ptabi7d9agel958ag.traesite.cn"
+  ],
   "web_static_dir": "/root/web-dashboard",
   "supervise": true,
   "enable": true,
