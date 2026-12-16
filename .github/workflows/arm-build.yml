@@ -48,6 +48,9 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+        with:
+          # 历史遗留 third_party/wasmtime-src gitlink 没有 .gitmodules；构建使用下方官方 C API。
+          submodules: false
 
       - name: Install Zig ${{ env.ZIG_VERSION }}
         working-directory: ${{ github.workspace }}
