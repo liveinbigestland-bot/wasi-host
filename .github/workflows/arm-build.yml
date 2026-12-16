@@ -122,6 +122,8 @@ jobs:
           set -euo pipefail
           smoke="${RUNNER_TEMP}/arm-smoke"
           mkdir -p "$smoke/zig-out/plugins"
+          printf 'qemu smoke secret\n' > "$smoke/../secret"
+          test -s "$smoke/../secret"
           cp "${RUNNER_TEMP}/wasi-host-arm/plugins/core.wasm" "$smoke/zig-out/plugins/core.wasm"
           cat > "$smoke/config.json" <<'JSON'
           {"plugins":[],"p2p":{"enabled":false}}
@@ -141,7 +143,7 @@ jobs:
           grep -F "core_init(20B config) = 0" host-smoke.log
           grep -F "core_control('ping')" host-smoke.log | grep -F 'resp={"status":"ok"}'
           grep -F "core_control('content_hash','hello')" host-smoke.log | grep -F '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'
-          grep -F "core_control('fs_exists','../secret') = -1" host-smoke.log
+          grep -F "core_control('fs_exists','../secret')" host-smoke.log | grep -F 'resp={"exists":false}'
           grep -F "[core] core_tick() called" host-smoke.log
           if grep -Eq 'Segmentation fault|Illegal instruction|panic:|CoreInstance.init failed' host-smoke.log; then
             echo "::error::Unexpected runtime failure in QEMU host smoke"
