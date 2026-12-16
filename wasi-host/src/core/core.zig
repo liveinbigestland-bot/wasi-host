@@ -47,6 +47,7 @@ extern fn dht_sidecar_ready() i32;
 extern fn fs_read(path_off: i32, path_len: i32, buf_off: i32, buf_cap: i32) i32;
 extern fn fs_write(path_off: i32, path_len: i32, data_off: i32, data_len: i32) i32;
 extern fn fs_exists(path_off: i32, path_len: i32) i32;
+extern fn fs_delete(path_off: i32, path_len: i32) i32;
 extern fn fs_list_dir(path_off: i32, path_len: i32, buf_off: i32, buf_cap: i32) i32;
 
 extern fn content_hash(bytes_off: i32, bytes_len: i32, hex_off: i32) void;
@@ -69,6 +70,7 @@ const LOG_ERROR: i32 = 3;
 // ============================================================================
 
 var g_initialized: bool = false;
+var g_commands_ready: bool = false;
 var g_tick_count: u64 = 0;
 var g_last_tick_ms: i64 = 0;
 var g_hotreload_triggered: bool = false; // 防止重复触发热加载
@@ -102,6 +104,27 @@ var g_topology_poll_last_ms: i64 = 0;
 var g_last_metrics_emit_ms: i64 = 0;
 const METRICS_EMIT_INTERVAL_MS: i64 = 15000;
 
+// Phase 37: 原生控制面只入队，Core 统一执行 PM 写动作。
+const CORE_INBOX_DIR = "wasm-cache/inbox";
+const CORE_CMD_FILE_MAX = 1024;
+const CORE_CMD_BATCH = 4;
+const CORE_HASH_LEN = 64;
+const CORE_NAME_MAX = 96;
+const CORE_CFG_MAX = 192;
+const MAX_PENDING_UPDATES = 4;
+const UPDATE_WAIT_MS: i64 = 3000;
+
+const PendingUpdate = struct {
+    active: bool = false,
+    cmd_id: u64 = 0,
+    old_handle: u32 = 0,
+    hash: [CORE_HASH_LEN]u8 = [_]u8{0} ** CORE_HASH_LEN,
+    cfg: [CORE_CFG_MAX]u8 = [_]u8{0} ** CORE_CFG_MAX,
+    cfg_len: u16 = 0,
+    started_ms: i64 = 0,
+};
+var g_pending_updates: [MAX_PENDING_UPDATES]PendingUpdate = [_]PendingUpdate{.{}} ** MAX_PENDING_UPDATES;
+
 // respawn 计数器: handle → 已 respawn 次数 (超过 3 次就放弃)
 var g_respawn_counts: [64]u8 = undefined;
 var g_respawn_handles: [64]u32 = undefined;
@@ -111,7 +134,7 @@ var g_respawn_count: usize = 0;
 // Core 侧 emitCmd() 写入 JSON，Native 侧 core_poll_cmd() 读走
 // 每条命令格式: {"cmd":"xxx","payload":{...}}
 const MAX_CMD_LEN = 384; // Phase 36: metrics JSON 最坏 ~280B（原 256 不够）
-const MAX_CMD_COUNT = 8;
+const MAX_CMD_COUNT = 16;
 var g_cmd_buf: [MAX_CMD_COUNT][MAX_CMD_LEN]u8 = undefined;
 var g_cmd_len: [MAX_CMD_COUNT]u8 = undefined; // 每条命令实际长度
 var g_cmd_head: u8 = 0; // 下一个写入位置
@@ -455,6 +478,7 @@ export fn test_add() i32 {
 export fn core_init(config_ptr: [*]const u8, config_len: u32) i32 {
     g_scratch_offset = 0;
     g_initialized = true;
+    g_commands_ready = false;
     g_tick_count = 0;
     g_last_tick_ms = env_now_ms();
 
@@ -520,6 +544,11 @@ export fn core_control(
 
     if (std.mem.eql(u8, action, "ping")) {
         return writeResp(resp, "{\"status\":\"ok\"}");
+    }
+
+    if (std.mem.eql(u8, action, "commands_ready")) {
+        g_commands_ready = true;
+        return writeResp(resp, "{\"ready\":true}");
     }
 
     if (std.mem.eql(u8, action, "status")) {
@@ -900,12 +929,319 @@ fn extractNameAt(registry: []const u8, index: usize) ?[]const u8 {
     return null;
 }
 
+const ParsedCommand = struct {
+    cmd_id: u64 = 0,
+    handle: u32 = 0,
+    action: [24]u8 = undefined,
+    action_len: u8 = 0,
+    hash: [CORE_HASH_LEN]u8 = undefined,
+    hash_len: u8 = 0,
+    name: [CORE_NAME_MAX]u8 = undefined,
+    name_len: u8 = 0,
+    cfg: [CORE_CFG_MAX]u8 = undefined,
+    cfg_len: u16 = 0,
+};
+
+var g_inbox_poll_last_ms: i64 = 0;
+
+fn extractJsonStringInto(json: []const u8, field: []const u8, out: []u8) ?usize {
+    var key_buf: [48]u8 = undefined;
+    const key = std.fmt.bufPrint(&key_buf, "\"{s}\":\"", .{field}) catch return null;
+    const pos = std.mem.indexOf(u8, json, key) orelse return null;
+    const start = pos + key.len;
+    const rel_end = std.mem.indexOfScalar(u8, json[start..], '"') orelse return null;
+    if (rel_end > out.len) return null;
+    @memcpy(out[0..rel_end], json[start..][0..rel_end]);
+    return rel_end;
+}
+
+fn extractJsonConfigInto(json: []const u8, out: []u8) ?usize {
+    const key = "\"config\":";
+    const pos = std.mem.indexOf(u8, json, key) orelse return null;
+    var i = pos + key.len;
+    while (i < json.len and (json[i] == ' ' or json[i] == '\t')) : (i += 1) {}
+    if (i >= json.len or json[i] != '{') return null;
+
+    const start = i;
+    var depth: u32 = 0;
+    var in_string = false;
+    var escaped = false;
+    while (i < json.len) : (i += 1) {
+        const c = json[i];
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+        } else if (c == '{') {
+            depth += 1;
+        } else if (c == '}') {
+            if (depth == 0) return null;
+            depth -= 1;
+            if (depth == 0) {
+                const end = i + 1;
+                const len = end - start;
+                if (len > out.len) return null;
+                @memcpy(out[0..len], json[start..end]);
+                return len;
+            }
+        }
+    }
+    return null;
+}
+
+fn extractU64Field(json: []const u8, field: []const u8) ?u64 {
+    var key_buf: [48]u8 = undefined;
+    const key = std.fmt.bufPrint(&key_buf, "\"{s}\":", .{field}) catch return null;
+    const pos = std.mem.indexOf(u8, json, key) orelse return null;
+    var i = pos + key.len;
+    while (i < json.len and json[i] == ' ') : (i += 1) {}
+    const start = i;
+    var value: u64 = 0;
+    while (i < json.len and json[i] >= '0' and json[i] <= '9') : (i += 1) {
+        value = value * 10 + @as(u64, @intCast(json[i] - '0'));
+    }
+    if (i == start) return null;
+    return value;
+}
+
+fn parseCommand(json: []const u8) ParsedCommand {
+    var cmd = ParsedCommand{};
+    cmd.cmd_id = extractU64Field(json, "cmd_id") orelse 0;
+    if (extractIntField(json, "handle")) |h| {
+        if (h > 0) cmd.handle = @intCast(h);
+    }
+    if (extractJsonStringInto(json, "action", &cmd.action)) |n| {
+        cmd.action_len = @intCast(n);
+    }
+    if (extractJsonStringInto(json, "hash", &cmd.hash)) |n| {
+        if (n <= CORE_HASH_LEN) cmd.hash_len = @intCast(n);
+    }
+    if (extractJsonStringInto(json, "name", &cmd.name)) |n| {
+        cmd.name_len = @intCast(n);
+    }
+    if (extractJsonConfigInto(json, &cmd.cfg)) |n| {
+        cmd.cfg_len = @intCast(n);
+    }
+    return cmd;
+}
+
+fn emitControlResult(cmd_id: u64, action: []const u8, ok: bool, result: i32) void {
+    var buf: [MAX_CMD_LEN]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf,
+        \\{{"cmd":"cmd_result","cmd_id":{d},"action":"{s}","ok":{},"result":{d}}}
+    , .{ cmd_id, action, ok, result }) catch return;
+    emitCmd(text);
+}
+
+fn deleteInboxPath(path: []const u8) void {
+    resetScratch();
+    const path_off = scratchWrite(path) orelse return;
+    _ = fs_delete(path_off, @intCast(path.len));
+}
+
+fn startHashedPlugin(hash: []const u8, name: []const u8, cfg: []const u8) i32 {
+    if (hash.len != CORE_HASH_LEN) return -1;
+    const cached = content_cache_check(@intCast(@intFromPtr(hash.ptr)), @intCast(hash.len));
+    if (cached != 1) {
+        var key_buf: [80]u8 = undefined;
+        const key = std.fmt.bufPrint(&key_buf, "wasm/v1/{s}", .{hash}) catch return -1;
+        resetScratch();
+        const key_off = scratchWrite(key) orelse return -1;
+        const hash_off = scratchWrite(hash) orelse return -1;
+        if (content_fetch_save(key_off, @intCast(key.len), hash_off, @intCast(hash.len)) != 1) {
+            return -1;
+        }
+    }
+
+    const cfg_text = if (cfg.len == 0) "{}" else cfg;
+    resetScratch();
+    const name_off = scratchWrite(name) orelse return -1;
+    const cfg_off = scratchWrite(cfg_text) orelse return -1;
+    const hash_off = scratchWrite(hash) orelse return -1;
+    return plugin_spawn_from_hash(
+        name_off,
+        @intCast(name.len),
+        cfg_off,
+        @intCast(cfg_text.len),
+        hash_off,
+        @intCast(hash.len),
+    );
+}
+
+fn executeImmediateCommand(cmd: *ParsedCommand) i32 {
+    const action = cmd.action[0..cmd.action_len];
+    if (std.mem.eql(u8, action, "plugin_stop")) return plugin_cancel(@intCast(cmd.handle));
+    if (std.mem.eql(u8, action, "plugin_pause")) return plugin_pause(@intCast(cmd.handle));
+    if (std.mem.eql(u8, action, "plugin_resume")) return plugin_resume(@intCast(cmd.handle));
+    if (std.mem.eql(u8, action, "plugin_unload")) return plugin_unload(@intCast(cmd.handle));
+    if (std.mem.eql(u8, action, "plugin_load") or std.mem.eql(u8, action, "plugin_fetch")) {
+        const hash = cmd.hash[0..cmd.hash_len];
+        const supplied_name = cmd.name[0..cmd.name_len];
+        var name_buf: [CORE_NAME_MAX]u8 = undefined;
+        var name: []const u8 = supplied_name;
+        if (name.len == 0 and hash.len >= 16) {
+            name = std.fmt.bufPrint(&name_buf, "{s}.wasm", .{hash[0..16]}) catch "plugin.wasm";
+        }
+        return startHashedPlugin(hash, name, cmd.cfg[0..cmd.cfg_len]);
+    }
+    return -1;
+}
+
+fn storePendingUpdate(cmd: *ParsedCommand, now_ms: i64) bool {
+    var i: usize = 0;
+    while (i < MAX_PENDING_UPDATES) : (i += 1) {
+        if (g_pending_updates[i].active and g_pending_updates[i].cmd_id == cmd.cmd_id) return true;
+    }
+    i = 0;
+    while (i < MAX_PENDING_UPDATES) : (i += 1) {
+        const pending = &g_pending_updates[i];
+        if (pending.active) continue;
+        pending.* = .{
+            .active = true,
+            .cmd_id = cmd.cmd_id,
+            .old_handle = cmd.handle,
+            .hash = cmd.hash,
+            .cfg = cmd.cfg,
+            .cfg_len = cmd.cfg_len,
+            .started_ms = now_ms,
+        };
+        _ = plugin_cancel(@intCast(cmd.handle));
+        return true;
+    }
+    return false;
+}
+
+fn pollPendingUpdates(now_ms: i64) void {
+    var i: usize = 0;
+    while (i < MAX_PENDING_UPDATES) : (i += 1) {
+        const pending = &g_pending_updates[i];
+        if (!pending.active) continue;
+
+        resetScratch();
+        const info_cap: i32 = 256;
+        const info_off = scratchAlloc(@intCast(info_cap)) orelse continue;
+        const info_len = plugin_info(@intCast(pending.old_handle), info_off, info_cap);
+        var ready = info_len <= 0;
+        if (info_len > 0) {
+            const info_ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(info_off)));
+            const info_json = info_ptr[0..@intCast(info_len)];
+            var state_buf: [24]u8 = undefined;
+            if (extractJsonStringInto(info_json, "state", &state_buf)) |state_len| {
+                const state = state_buf[0..state_len];
+                const still_active = std.mem.eql(u8, state, "starting") or
+                    std.mem.eql(u8, state, "running") or
+                    std.mem.eql(u8, state, "paused");
+                ready = !still_active;
+            } else {
+                ready = true;
+            }
+        }
+        if (!ready and now_ms - pending.started_ms < UPDATE_WAIT_MS) continue;
+
+        const hash = pending.hash[0..CORE_HASH_LEN];
+        var name_buf: [CORE_NAME_MAX]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, "{s}.wasm", .{hash[0..16]}) catch "plugin.wasm";
+        const result = startHashedPlugin(hash, name, pending.cfg[0..pending.cfg_len]);
+        emitControlResult(pending.cmd_id, "plugin_update", result > 0, result);
+        pending.active = false;
+    }
+}
+
+fn drainInbox(now_ms: i64) void {
+    resetScratch();
+    const dir_off = scratchWrite(CORE_INBOX_DIR) orelse return;
+    const list_cap: i32 = 2048;
+    const list_off = scratchAlloc(@intCast(list_cap)) orelse return;
+    const list_len = fs_list_dir(dir_off, @intCast(CORE_INBOX_DIR.len), list_off, list_cap);
+    if (list_len <= 0) return;
+
+    const list_ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(list_off)));
+    const list_json = list_ptr[0..@intCast(list_len)];
+
+    var names: [CORE_CMD_BATCH][96]u8 = undefined;
+    var name_lens: [CORE_CMD_BATCH]usize = [_]usize{0} ** CORE_CMD_BATCH;
+    var name_count: usize = 0;
+    var scan: usize = 0;
+    while (name_count < CORE_CMD_BATCH) {
+        const q1_rel = std.mem.indexOfPos(u8, list_json, scan, "\"") orelse break;
+        const q1 = q1_rel + 1;
+        const q2_rel = std.mem.indexOfScalarPos(u8, list_json, q1, '"') orelse break;
+        const name_len = q2_rel - q1;
+        scan = q2_rel + 1;
+        if (name_len == 0 or name_len >= names[name_count].len) continue;
+        const name = list_json[q1..q2_rel];
+        if (!std.mem.endsWith(u8, name, ".json")) continue;
+        @memcpy(names[name_count][0..name_len], name);
+        name_lens[name_count] = name_len;
+        name_count += 1;
+    }
+
+    var name_index: usize = 0;
+    while (name_index < name_count) : (name_index += 1) {
+        const name = names[name_index][0..name_lens[name_index]];
+        var path_buf: [160]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ CORE_INBOX_DIR, name }) catch continue;
+
+        resetScratch();
+        const path_off = scratchWrite(path) orelse continue;
+        const file_cap: i32 = CORE_CMD_FILE_MAX;
+        const file_off = scratchAlloc(file_cap) orelse continue;
+        const file_len = fs_read(path_off, @intCast(path.len), file_off, file_cap);
+        if (file_len <= 0) {
+            deleteInboxPath(path);
+            emitControlResult(0, "read_command", false, -1);
+            continue;
+        }
+
+        const file_ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(file_off)));
+        const file_json = file_ptr[0..@intCast(file_len)];
+        var cmd = parseCommand(file_json);
+        const action = cmd.action[0..cmd.action_len];
+
+        if (cmd.action_len == 0) {
+            emitControlResult(cmd.cmd_id, "invalid_command", false, -1);
+            deleteInboxPath(path);
+            continue;
+        }
+
+        if (std.mem.eql(u8, action, "plugin_update")) {
+            if (storePendingUpdate(&cmd, now_ms)) {
+                // pending 已保存全部字段，立即删除 inbox 文件；结果在等待完成后回报。
+                deleteInboxPath(path);
+            }
+            // 队列满时保留文件，下轮继续尝试。
+            continue;
+        }
+
+        const result = executeImmediateCommand(&cmd);
+        emitControlResult(cmd.cmd_id, action, result > 0, result);
+        deleteInboxPath(path);
+    }
+}
+
 export fn core_tick() void {
     if (!g_initialized) return;
     g_tick_count += 1;
 
     const now_ms = env_now_ms();
     g_last_heartbeat_ms = now_ms; // 更新心跳！让原生壳知道 Core 活着
+
+    // Phase 37: PM 尚未由原生壳接好时不能消费遗留 inbox（启动 smoke tick 早于 PM）。
+    if (g_commands_ready) {
+        pollPendingUpdates(now_ms);
+        if (g_inbox_poll_last_ms == 0 or now_ms - g_inbox_poll_last_ms >= 100) {
+            g_inbox_poll_last_ms = now_ms;
+            drainInbox(now_ms);
+        }
+    }
 
     // 每秒打一条 alive log
     if (g_tick_count % 50 == 0) {
@@ -1504,6 +1840,7 @@ export fn core_poll_cmd() i32 {
     // 拷贝到 g_scratch 里让 Native 能读（用绝对偏移）
     const base: u32 = @intCast(@intFromPtr(&g_scratch[0]));
     @memcpy(g_scratch[0..len], g_cmd_buf[idx][0..len]);
+    if (len < g_scratch.len) g_scratch[len] = 0;
     return @intCast(base);
 }
 

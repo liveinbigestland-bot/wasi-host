@@ -292,10 +292,11 @@ pub const CoreInstance = struct {
         var trap: ?*h.Trap = null;
         const err = h.c.wasmtime_func_call(self.ctx, &func, null, 0, &results[0], 1, &trap);
         if (err != null or trap != null) return null;
-        const offset: u32 = @intCast(results[0].of.i32);
-        if (offset == 0xFFFFFFFF or results[0].of.i32 < 0) return null; // -1 表示空
-        // 读 g_scratch 里的命令字符串（最多 256 字节）
-        const slice = self.readMemory(offset, 256) orelse return null;
+        const result_len = results[0].of.i32;
+        if (result_len < 0) return null; // -1 表示空队列
+        const offset: u32 = @intCast(result_len);
+        // 读 g_scratch 里的命令字符串（与 Core MAX_CMD_LEN 一致）
+        const slice = self.readMemory(offset, 384) orelse return null;
         // 找实际长度（命令以 0 结尾或到达最大）
         var actual_len: usize = 0;
         while (actual_len < slice.len and slice[actual_len] != 0) : (actual_len += 1) {}

@@ -591,6 +591,14 @@ pub const ApiServer = struct {
             return;
         }
 
+        if (obj.get("queued")) |queued| {
+            if (queued == .bool and queued.bool) {
+                try w.print("queued\n", .{});
+                if (obj.get("cmd_id")) |id| try w.print("cmd_id: {d}\n", .{id.integer});
+                return;
+            }
+        }
+
         if (std.mem.eql(u8, sub, "load")) {
             try w.print("ok\n", .{});
             if (obj.get("handle")) |h| try w.print("handle: {d}\n", .{h.integer});

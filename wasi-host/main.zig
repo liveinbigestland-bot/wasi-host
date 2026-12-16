@@ -293,6 +293,67 @@ fn infoToJson(arena: std.mem.Allocator, info: anytype) !control_info_json {
     };
 }
 
+/// Core 初始化成功后，写操作先落到 inbox，由 Core 统一调度。
+/// 初始化失败或入队失败时保持 false，控制面继续走原有同步 PM 路径。
+var g_core_command_mode: bool = false;
+var g_core_cmd_next_id = std.atomic.Value(u64).init(1);
+const core_inbox_dir = "wasm-cache/inbox";
+
+fn tryEnqueueCoreCommand(
+    arena: std.mem.Allocator,
+    action: []const u8,
+    handle: u64,
+    hash: []const u8,
+    name: []const u8,
+    cfg: plugin_mod.ConfigSnapshot,
+) ?u64 {
+    if (!g_core_command_mode) return null;
+
+    // 运行期播种一次，避免快速重启后从 1 覆盖上次遗留的 inbox 文件。
+    if (g_core_cmd_next_id.load(.monotonic) == 1) {
+        const seed: u64 = @intCast(@max(1, std.time.milliTimestamp()));
+        _ = g_core_cmd_next_id.cmpxchgWeak(1, seed, .monotonic, .monotonic);
+    }
+    const cmd_id = g_core_cmd_next_id.fetchAdd(1, .monotonic);
+    const payload = std.json.stringifyAlloc(arena, .{
+        .cmd_id = cmd_id,
+        .action = action,
+        .handle = handle,
+        .hash = hash,
+        .name = name,
+        .config = cfg,
+    }, .{}) catch return null;
+
+    std.fs.cwd().makePath(core_inbox_dir) catch |err| {
+        if (err != error.PathAlreadyExists) {
+            std.debug.print("[core-cmd] make inbox failed: {}\n", .{err});
+            return null;
+        }
+    };
+    var path_buf: [160]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}/{d:0>16}.json", .{ core_inbox_dir, cmd_id }) catch return null;
+    var tmp_buf: [176]u8 = undefined;
+    const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path}) catch return null;
+    std.fs.cwd().writeFile(.{ .sub_path = tmp_path, .data = payload }) catch |err| {
+        std.debug.print("[core-cmd] write {s} failed: {}\n", .{ tmp_path, err });
+        return null;
+    };
+    std.fs.cwd().rename(tmp_path, path) catch |err| {
+        std.debug.print("[core-cmd] rename {s} failed: {}\n", .{ tmp_path, err });
+        std.fs.cwd().deleteFile(tmp_path) catch {};
+        return null;
+    };
+    return cmd_id;
+}
+
+fn queuedControlResponse(arena: std.mem.Allocator, cmd_id: u64) ?[]u8 {
+    return std.json.stringifyAlloc(arena, .{
+        .ok = true,
+        .queued = true,
+        .cmd_id = cmd_id,
+    }, .{}) catch null;
+}
+
 /// 控制通道处理器；所有临时分配都在 arena 中，由本地控制 server 释放。
 fn pluginControlHandler(
     action: []const u8,
@@ -380,6 +441,31 @@ fn pluginControlHandler(
             return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = "ref must be string" }, .{}) catch null;
         }
         const cfg = if (p.get("config")) |c| configFromControlJson(c) else plugin_mod.ConfigSnapshot{};
+
+        if (g_core_command_mode) {
+            // Core 不能读 plug/ 或任意路径；原生壳先把 ref 规范化到内容缓存。
+            if (readLocalPluginBytes(arena, ref.string)) |local_bytes| {
+                const hex = content_mod.hashHex(local_bytes);
+                var cache_ok = true;
+                content_mod.writeCache(&hex, local_bytes) catch |err| {
+                    cache_ok = false;
+                    std.debug.print("[core-cmd] cache load bytes failed: {}\n", .{err});
+                };
+                if (cache_ok) {
+                    const base = std.fs.path.basename(ref.string);
+                    const name = if (std.mem.endsWith(u8, base, ".wasm"))
+                        base
+                    else
+                        std.fmt.allocPrint(arena, "{s}.wasm", .{base}) catch "";
+                    if (tryEnqueueCoreCommand(arena, action, 0, &hex, name, cfg)) |cmd_id| {
+                        return queuedControlResponse(arena, cmd_id);
+                    }
+                }
+            } else |err| {
+                std.debug.print("[core-cmd] normalize plugin_load ref failed: {}\n", .{err});
+            }
+        }
+
         const handle = pm.startFromFile(ref.string, cfg) catch |err| {
             return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = @errorName(err) }, .{}) catch null;
         };
@@ -429,6 +515,13 @@ fn pluginControlHandler(
         };
         const want_load = if (p.get("load")) |v| (if (v == .bool) v.bool else true) else true;
         const cfg = if (p.get("config")) |c| configFromControlJson(c) else plugin_mod.ConfigSnapshot{};
+
+        if (want_load and g_core_command_mode) {
+            const display_name = std.fmt.allocPrint(arena, "{s}.wasm", .{hex[0..16]}) catch "";
+            if (tryEnqueueCoreCommand(arena, action, 0, &hex, display_name, cfg)) |cmd_id| {
+                return queuedControlResponse(arena, cmd_id);
+            }
+        }
 
         // 1. 本地缓存优先
         var source: []const u8 = "cache";
@@ -512,6 +605,12 @@ fn pluginControlHandler(
             return std.json.stringifyAlloc(arena, .{ .ok = true, .info = out }, .{}) catch null;
         }
 
+        if (!std.mem.eql(u8, action, "plugin_info") and g_core_command_mode) {
+            if (tryEnqueueCoreCommand(arena, action, handle, "", "", plugin_mod.ConfigSnapshot{})) |cmd_id| {
+                return queuedControlResponse(arena, cmd_id);
+            }
+        }
+
         const changed = if (std.mem.eql(u8, action, "plugin_stop"))
             pm.cancel(handle)
         else if (std.mem.eql(u8, action, "plugin_pause"))
@@ -526,6 +625,11 @@ fn pluginControlHandler(
         const handle = controlHandleParam(params) orelse {
             return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = "missing/invalid handle" }, .{}) catch null;
         };
+        if (g_core_command_mode) {
+            if (tryEnqueueCoreCommand(arena, action, handle, "", "", plugin_mod.ConfigSnapshot{})) |cmd_id| {
+                return queuedControlResponse(arena, cmd_id);
+            }
+        }
         const ok = pm.unload(handle);
         return std.json.stringifyAlloc(arena, .{ .ok = ok }, .{}) catch null;
     }
@@ -556,6 +660,12 @@ fn pluginControlHandler(
             return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = "handle not found" }, .{}) catch null;
         };
         const cfg = old_info.config;
+
+        if (g_core_command_mode) {
+            if (tryEnqueueCoreCommand(arena, action, handle, &hex, "", cfg)) |cmd_id| {
+                return queuedControlResponse(arena, cmd_id);
+            }
+        }
 
         // 取消旧实例并等待其结束
         _ = pm.cancel(handle);
@@ -976,26 +1086,43 @@ pub fn main() !void {
         .spawn_from_hash = struct {
             fn spawn_from_hash(name_: []const u8, cfg_: []const u8, hash_hex: []const u8) i32 {
                 const pm = g_plugin_manager orelse return -1;
-                if (!content_mod.isValidHash(hash_hex)) return -1;
+                if (!content_mod.isValidHash(hash_hex)) {
+                    std.debug.print("[core-cmd] invalid spawn hash len={d} value={s}\n", .{ hash_hex.len, hash_hex });
+                    return -1;
+                }
                 const path = std.fmt.allocPrint(g_alloc, "{s}/{s}.wasm", .{ content_mod.cache_dir, hash_hex }) catch return -1;
                 defer g_alloc.free(path);
-                const file = std.fs.cwd().openFile(path, .{}) catch return -1;
+                const file = std.fs.cwd().openFile(path, .{}) catch |err| {
+                    std.debug.print("[core-cmd] open spawn cache {s}: {}\n", .{ path, err });
+                    return -1;
+                };
                 defer file.close();
                 const bytes = file.readToEndAlloc(g_alloc, 1024 * 1024 * 10) catch return -1;
-                defer g_alloc.free(bytes);
+                // 成功启动后所有权移交 PM/worker；解析或启动失败仍由这里释放。
+                var release_bytes = true;
+                defer if (release_bytes) g_alloc.free(bytes);
 
                 // 解析 cfg JSON
                 var cfg_snap = plugin_mod.ConfigSnapshot{};
                 if (cfg_.len > 0) {
-                    var p = std.json.parseFromSlice(std.json.Value, g_alloc, cfg_, .{}) catch return -1;
+                    var p = std.json.parseFromSlice(std.json.Value, g_alloc, cfg_, .{}) catch |err| {
+                        std.debug.print("[core-cmd] spawn cfg parse failed len={d}: {}\n", .{ cfg_.len, err });
+                        return -1;
+                    };
                     defer p.deinit();
                     const root = p.value.object;
                     if (root.get("timeout_ms")) |v| cfg_snap.timeout_ms = @intCast(v.integer);
                     if (root.get("mem_kb")) |v| cfg_snap.mem_kb = @intCast(v.integer);
                     if (root.get("network")) |v| cfg_snap.network = v.bool;
                     if (root.get("write")) |v| cfg_snap.write = v.bool;
+                    if (root.get("allow_host_info")) |v| cfg_snap.allow_host_info = v.bool;
                 }
-                const handle = pm.startFromBytes(name_, bytes, cfg_snap) catch return -1;
+                // 从调用 startFromBytes 起所有权归 PM（失败路径也由 PM 释放）。
+                release_bytes = false;
+                const handle = pm.startFromBytes(name_, bytes, cfg_snap) catch |err| {
+                    std.debug.print("[core-cmd] spawn_from_hash {s} failed: {}\n", .{ hash_hex, err });
+                    return -1;
+                };
                 return @intCast(handle);
             }
         }.spawn_from_hash,
@@ -1248,6 +1375,7 @@ pub fn main() !void {
         // Core 只传 dht_key + hash，host 内部拉取 + 直接写磁盘，不碰 Core scratch
         .fetch_save = struct {
             fn fetch_save(a: std.mem.Allocator, dht_key: []const u8, hash_hex: []const u8) i32 {
+                _ = dht_key; // content.fetch 按同一约定构造 wasm/v1/<hash>
                 if (!content_mod.isValidHash(hash_hex)) return 0;
                 // 先检查 cache 已存在
                 const path = std.fmt.allocPrint(g_alloc, "{s}/{s}.wasm", .{ content_mod.cache_dir, hash_hex }) catch return 0;
@@ -1256,13 +1384,10 @@ pub fn main() !void {
                     f.close();
                     return 1; // 已存在 = 成功
                 } else |_| {}
-                // 从 DHT 拉
-                const disc = if (g_disc) |*d| d else return 0;
-                const entry = disc.dhtGet(a, dht_key) catch return 0;
-                const e = entry orelse return 0;
-                if (!e.found) return 0;
-                // 流式写磁盘 — host 内部持有 bytes，不碰 Core scratch
-                content_mod.writeCache(hash_hex, e.value) catch return 0;
+                // DHT 值是 Base64；fetch 负责解码并校验 SHA256，不能直接写缓存。
+                const bytes = content_mod.fetch(a, hash_hex) catch return 0;
+                defer a.free(bytes);
+                content_mod.writeCache(hash_hex, bytes) catch return 0;
                 return 1;
             }
         }.fetch_save,
@@ -1369,6 +1494,14 @@ pub fn main() !void {
             const config_json = "{\"log_level\":\"info\"}";
             const ret = core.coreInit(config_json);
             std.debug.print("[core] core_init({d}B config) = {d}\n", .{ config_json.len, ret });
+            g_core_command_mode = ret == 0;
+            if (g_core_command_mode) {
+                std.fs.cwd().makePath(core_inbox_dir) catch |err| {
+                    if (err != error.PathAlreadyExists) {
+                        std.debug.print("[core-cmd] precreate inbox failed: {}\n", .{err});
+                    }
+                };
+            }
 
             var resp_buf: [64]u8 = undefined;
             const ping = "ping";
@@ -1505,6 +1638,13 @@ pub fn main() !void {
     plugin_mod.global_manager = plugin_manager;
     defer plugin_mod.global_manager = null;
     plugin_manager.setLauncher(dynamicLaunch, null);
+
+    // PM/launcher 已就绪，允许 Core 消费上次异常退出遗留的 inbox 命令。
+    if (g_core_instance) |*core| {
+        var ready_resp: [32]u8 = undefined;
+        const ready_ret = core.coreControl("commands_ready", "", &ready_resp);
+        if (ready_ret <= 0) g_core_command_mode = false;
+    }
 
     // ── libp2p sidecar 与独立本地控制面 ─────────────────────
     var sidecar: sidecar_mod.SidecarDiscovery = undefined;

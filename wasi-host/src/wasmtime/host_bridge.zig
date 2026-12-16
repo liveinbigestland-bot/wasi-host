@@ -562,6 +562,17 @@ fn coreFsExists(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]const
     return null;
 }
 
+fn coreFsDelete(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]const h.c.wasmtime_val_t, _: usize, results: [*c]h.c.wasmtime_val_t, _: usize) callconv(.C) ?*h.Trap {
+    const path_ptr: u32 = @intCast(args[0].of.i32);
+    const path_len: u32 = @intCast(args[1].of.i32);
+    results[0].of.i32 = 0;
+    const path = readWasmMem(caller, path_ptr, path_len);
+    if (!fsPathSafe(path)) return null;
+    std.fs.cwd().deleteFile(path) catch return null;
+    results[0].of.i32 = 1;
+    return null;
+}
+
 fn coreFsListDir(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]const h.c.wasmtime_val_t, _: usize, results: [*c]h.c.wasmtime_val_t, _: usize) callconv(.C) ?*h.Trap {
     const path_ptr: u32 = @intCast(args[0].of.i32);
     const path_len: u32 = @intCast(args[1].of.i32);
@@ -571,7 +582,7 @@ fn coreFsListDir(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]cons
     const bridge = getBridgeCtx(caller) orelse return null;
     const path = readWasmMem(caller, path_ptr, path_len);
     if (!fsPathSafe(path)) return null;
-    var dir = std.fs.cwd().openDir(path, .{}) catch return null;
+    var dir = std.fs.cwd().openDir(path, .{ .iterate = true }) catch return null;
     defer dir.close();
     // 写入 JSON 数组格式: ["name1","name2",...]
     var out = safeWasmBuf(bridge, buf_ptr, buf_cap) orelse {
@@ -793,6 +804,7 @@ pub fn registerCoreHostFuncs(linker: *h.Linker) void {
     register1R(linker, "env", "fs_read", @ptrCast(&coreFsRead), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "fs_write", @ptrCast(&coreFsWrite), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "fs_exists", @ptrCast(&coreFsExists), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
+    register1R(linker, "env", "fs_delete", @ptrCast(&coreFsDelete), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "fs_list_dir", @ptrCast(&coreFsListDir), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
 
     // ── content namespace ──
