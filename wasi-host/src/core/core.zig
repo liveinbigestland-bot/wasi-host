@@ -11,7 +11,6 @@
 ///   core_tick      ()                                    → void
 ///   core_deinit    ()                                    → void
 ///   on_event       (event_type, data_ptr, data_len)      → void
-///   on_timer       (timer_id, cookie)                    → void
 ///   main           ()                                    → void
 ///
 /// Core 导入函数（Core 调用，全部 i32 offset）：
@@ -1768,11 +1767,4 @@ fn pollPM() void {
             }
         }
     }
-}
-
-export fn on_timer(timer_id: u32, cookie: u64) void {
-    if (!g_initialized) return;
-    _ = cookie;
-    log(LOG_INFO, "timer fired");
-    _ = timer_id;
 }

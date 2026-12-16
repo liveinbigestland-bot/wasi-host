@@ -50,7 +50,6 @@ pub const CoreInstance = struct {
     f_tick: ?h.Func,
     f_deinit: ?h.Func,
     f_on_event: ?h.Func,
-    f_on_timer: ?h.Func,
     f_poll_cmd: ?h.Func,
 
     // 约定的 scratch region：1MB，从 offset 0 开始
@@ -141,7 +140,6 @@ pub const CoreInstance = struct {
         var f_tick: ?h.Func = null;
         var f_deinit: ?h.Func = null;
         var f_on_event: ?h.Func = null;
-        var f_on_timer: ?h.Func = null;
         var f_poll_cmd: ?h.Func = null;
 
         inline for (.{
@@ -150,7 +148,6 @@ pub const CoreInstance = struct {
             .{ "core_tick", 9, &f_tick },
             .{ "core_deinit", 11, &f_deinit },
             .{ "on_event", 8, &f_on_event },
-            .{ "on_timer", 8, &f_on_timer },
             .{ "core_poll_cmd", 13, &f_poll_cmd },
         }) |exp| {
             var ex: h.Extern = undefined;
@@ -181,7 +178,6 @@ pub const CoreInstance = struct {
             .f_tick = f_tick,
             .f_deinit = f_deinit,
             .f_on_event = f_on_event,
-            .f_on_timer = f_on_timer,
             .f_poll_cmd = f_poll_cmd,
         };
     }
@@ -305,17 +301,6 @@ pub const CoreInstance = struct {
             args[2].kind = h.c.WASMTIME_I32;
             args[2].of.i32 = @intCast(data.len);
             _ = h.c.wasmtime_func_call(self.ctx, &func, &args[0], 3, null, 0, null);
-        }
-    }
-
-    pub fn onTimer(self: *CoreInstance, timer_id: u32, cookie: u64) void {
-        if (self.f_on_timer) |func| {
-            var args: [2]h.Val = undefined;
-            args[0].kind = h.c.WASMTIME_I32;
-            args[0].of.i32 = @intCast(timer_id);
-            args[1].kind = h.c.WASMTIME_I64;
-            args[1].of.i64 = @intCast(cookie);
-            _ = h.c.wasmtime_func_call(self.ctx, &func, &args[0], 2, null, 0, null);
         }
     }
 

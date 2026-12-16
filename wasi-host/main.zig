@@ -1601,7 +1601,6 @@ pub fn main() !void {
         std.debug.print("[p2p] sidecar 已就绪，保持运行 {d}s\n", .{run_duration});
         // 事件循环：每 20ms tick Core WASM，直到 run_duration_s 到期
         const start_ns = std.time.nanoTimestamp();
-        var last_timer_ns: i128 = start_ns;
         var last_metrics_ns: i128 = start_ns;
         var last_cmd_poll_ns: i128 = start_ns;
         var last_disc_state = g_disc != null;
@@ -1618,11 +1617,6 @@ pub fn main() !void {
                     }
                 }
 
-                // Timer 事件：每 5s 触发
-                if (now - last_timer_ns >= 5 * std.time.ns_per_s) {
-                    core.onTimer(1, @intCast(@as(u64, @intCast(now))));
-                    last_timer_ns = now;
-                }
                 // sidecar ready 事件：首次检测到 Discovery 就绪时触发
                 const disc_now = g_disc != null;
                 if (disc_now and !last_disc_state) {
