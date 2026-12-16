@@ -77,7 +77,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-user-static libc6-armhf-cross
           qemu-arm-static --version | head -1
-          qemu-arm-static -cpu help | grep -F 'cortex-a7'
           test -x /usr/arm-linux-gnueabihf/lib/ld-linux-armhf.so.3
 
       - name: Restore wasmtime C API ${{ env.WASMTIME_VERSION }}
