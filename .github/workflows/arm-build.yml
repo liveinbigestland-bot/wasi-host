@@ -77,6 +77,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-user-static libc6-armhf-cross
           qemu-arm-static --version | head -1
+          qemu-arm-static -cpu help | grep -F 'cortex-a7'
           test -x /usr/arm-linux-gnueabihf/lib/ld-linux-armhf.so.3
 
       - name: Restore wasmtime C API ${{ env.WASMTIME_VERSION }}
@@ -115,7 +116,9 @@ jobs:
           readelf -h "$host" | grep -E 'Class:.*ELF32|Machine:.*ARM'
           readelf -h "$sidecar" | grep -E 'Class:.*ELF32|Machine:.*ARM'
 
-      - name: Run host Core smoke under QEMU Cortex-A5
+      # QEMU user mode has no cortex-a5 model; cortex-a7 is an ARMv7-A execution
+      # model for the Cortex-A5-built binary, not cycle-accurate A5 validation.
+      - name: Run host Core smoke under QEMU ARMv7-A
         run: |
           set -euo pipefail
           smoke="${RUNNER_TEMP}/arm-smoke"
@@ -126,7 +129,7 @@ jobs:
           JSON
           cd "$smoke"
           set +e
-          timeout 120s qemu-arm-static -L /usr/arm-linux-gnueabihf -cpu cortex-a5 \
+          timeout 120s qemu-arm-static -L /usr/arm-linux-gnueabihf -cpu cortex-a7 \
             "${RUNNER_TEMP}/wasi-host-arm/bin/wasi-host" > host-smoke.log 2>&1
           status=$?
           set -e
@@ -161,7 +164,7 @@ jobs:
               -lc \
               --test-no-exec \
               -femit-bin="${tests}/${name}"
-            timeout 120s qemu-arm-static -L /usr/arm-linux-gnueabihf -cpu cortex-a5 \
+            timeout 120s qemu-arm-static -L /usr/arm-linux-gnueabihf -cpu cortex-a7 \
               "${tests}/${name}"
           }
           run_test src/p2p/crypto/hash.zig hash-tests
