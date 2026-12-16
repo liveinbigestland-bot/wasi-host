@@ -54,18 +54,19 @@ pub const WebServer = struct {
         const nonblock_flag: u32 = @as(u32, @bitCast(std.os.linux.O{ .NONBLOCK = true }));
         _ = try posix.fcntl(fd, posix.F.SETFL, @as(usize, @intCast(cur_flags | nonblock_flag)));
 
-        const addr = posix.sockaddr.in{
-            .family = posix.AF.INET,
-            .port = std.mem.nativeToBig(u16, self.backend.config.web_api_port),
-            .addr = std.mem.nativeToBig(u32, 0), // 0.0.0.0
-            .zero = .{0} ** 8,
-        };
+        const addr = try std.net.Address.parseIp4(
+            self.backend.config.web_api_host,
+            self.backend.config.web_api_port,
+        );
 
-        try posix.bind(fd, @as(*const posix.sockaddr, @ptrCast(&addr)), @sizeOf(posix.sockaddr.in));
+        try posix.bind(fd, @ptrCast(&addr.any), addr.getOsSockLen());
         try posix.listen(fd, 10);
 
         self.running = true;
-        std.debug.print("[web] HTTP 服务器启动: 端口 {d}\n", .{self.backend.config.web_api_port});
+        std.debug.print("[web] HTTP 服务器启动: {s}:{d}\n", .{
+            self.backend.config.web_api_host,
+            self.backend.config.web_api_port,
+        });
     }
 
     pub fn stop(self: *WebServer) void {
@@ -118,17 +119,20 @@ pub const WebServer = struct {
         var response = std.ArrayList(u8).init(self.alloc);
         defer response.deinit();
 
-        self.route(method, path, request, &response) catch {
-            response.clearAndFree();
-            buildJsonError(&response, 500, "internal error") catch {};
-            // wrap in HTTP 500
-            var wrapped = std.ArrayList(u8).init(self.alloc);
-            defer wrapped.deinit();
-            buildHttpResponse(&wrapped, 500, "application/json", response.items) catch {};
-            _ = posix.write(client_fd, wrapped.items) catch {};
-            return;
-        };
+        const cors = CorsPolicy.resolve(request, self.backend.config.web_cors_allowed_origins);
+        const is_api_path = std.mem.startsWith(u8, path, "/api/");
+        const is_preflight = std.mem.eql(u8, method, "OPTIONS") and is_api_path;
+        if (is_preflight) {
+            // 非允许来源的预检不带许可头，由浏览器阻止实际请求。
+            buildHttpResponse(&response, 204, "text/plain", "") catch {};
+        } else {
+            self.route(method, path, request, &response) catch {
+                response.clearAndFree();
+                buildJsonError(&response, 500, "internal error") catch {};
+            };
+        }
 
+        appendCorsHeaders(self.alloc, &response, cors, is_preflight) catch {};
         _ = posix.write(client_fd, response.items) catch {};
     }
 
@@ -397,16 +401,107 @@ pub const WebServer = struct {
 // HTTP 工具函数
 // ═══════════════════════════════════════════════════════════════
 
-/// 构建 HTTP 响应（含状态行 + 头部）
-fn buildHttpResponse(buf: *std.ArrayList(u8), status: u16, content_type: []const u8, body: []const u8) !void {
-    const status_text = if (status == 200) "OK" else if (status == 404) "Not Found" else "Internal Server Error";
+/// 构建 HTTP 响应（含状态行 + 头部）。CORS 头由 acceptAndHandle 统一追加。
+pub fn buildHttpResponse(buf: *std.ArrayList(u8), status: u16, content_type: []const u8, body: []const u8) !void {
+    const status_text = switch (status) {
+        200 => "OK",
+        204 => "No Content",
+        403 => "Forbidden",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        else => "Unknown",
+    };
     try buf.writer().print("HTTP/1.1 {d} {s}\r\n", .{ status, status_text });
     try buf.writer().print("Content-Type: {s}\r\n", .{content_type});
     try buf.writer().print("Content-Length: {d}\r\n", .{body.len});
     try buf.writer().print("Connection: close\r\n", .{});
-    try buf.writer().writeAll("Access-Control-Allow-Origin: *\r\n");
     try buf.writer().writeAll("\r\n");
     try buf.writer().writeAll(body);
+}
+
+pub const CorsPolicy = struct {
+    origin: ?[]const u8,
+    allowed: bool,
+    wildcard: bool,
+    vary_origin: bool,
+
+    pub fn resolve(request: []const u8, allowed_origins: []const []const u8) CorsPolicy {
+        const origin = headerValue(request, "Origin");
+        var wildcard = false;
+        for (allowed_origins) |candidate| {
+            if (std.mem.eql(u8, candidate, "*")) {
+                wildcard = true;
+                break;
+            }
+        }
+        if (origin == null) return .{
+            .origin = null,
+            .allowed = true,
+            .wildcard = wildcard,
+            .vary_origin = !wildcard,
+        };
+        if (wildcard) return .{ .origin = origin, .allowed = true, .wildcard = true, .vary_origin = false };
+
+        for (allowed_origins) |candidate| {
+            if (std.mem.eql(u8, candidate, origin.?)) {
+                return .{ .origin = origin, .allowed = true, .wildcard = false, .vary_origin = true };
+            }
+        }
+        return .{ .origin = origin, .allowed = false, .wildcard = false, .vary_origin = true };
+    }
+};
+
+/// 在已有响应的头部终止符前插入 CORS 字段，避免各 API 分支重复处理。
+pub fn appendCorsHeaders(
+    alloc: std.mem.Allocator,
+    response: *std.ArrayList(u8),
+    policy: CorsPolicy,
+    preflight: bool,
+) !void {
+    var headers = std.ArrayList(u8).init(alloc);
+    defer headers.deinit();
+    const writer = headers.writer();
+
+    if (policy.vary_origin) {
+        try writer.writeAll("Vary: Origin\r\n");
+    }
+    if (policy.allowed and policy.origin != null) {
+        if (policy.wildcard) {
+            try writer.writeAll("Access-Control-Allow-Origin: *\r\n");
+        } else {
+            try writer.print("Access-Control-Allow-Origin: {s}\r\n", .{policy.origin.?});
+        }
+        if (preflight) {
+            try writer.writeAll("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
+            try writer.writeAll("Access-Control-Allow-Headers: Content-Type\r\n");
+            try writer.writeAll("Access-Control-Max-Age: 600\r\n");
+        }
+    }
+
+    const header_end = std.mem.indexOf(u8, response.items, "\r\n\r\n") orelse return error.InvalidHttpResponse;
+    // 跳过最后一个现有头部后的 CRLF，在空行之前插入完整的新头部行。
+    try response.insertSlice(header_end + 2, headers.items);
+}
+
+/// 读取 HTTP 请求头值；请求总长度受 acceptAndHandle 的缓冲区限制。
+fn headerValue(request: []const u8, wanted: []const u8) ?[]const u8 {
+    const first_line_end = std.mem.indexOf(u8, request, "\r\n") orelse return null;
+    const header_end = std.mem.indexOf(u8, request[first_line_end + 2 ..], "\r\n\r\n") orelse return null;
+    var pos: usize = first_line_end + 2;
+    const limit = first_line_end + 2 + header_end;
+
+    while (pos < limit) {
+        const line_end = std.mem.indexOfPos(u8, request, pos, "\r\n") orelse limit;
+        const line = request[pos..line_end];
+        if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
+            const name = std.mem.trim(u8, line[0..colon], " \t");
+            if (std.ascii.eqlIgnoreCase(name, wanted)) {
+                return std.mem.trim(u8, line[colon + 1 ..], " \t");
+            }
+        }
+        pos = @min(line_end + 2, limit);
+    }
+    return null;
 }
 
 /// 构建 JSON 响应（200 OK）
@@ -415,7 +510,7 @@ fn buildJsonResponse(buf: *std.ArrayList(u8), json_body: []const u8) !void {
 }
 
 /// 构建 JSON 错误响应
-fn buildJsonError(buf: *std.ArrayList(u8), status: u16, message: []const u8) !void {
+pub fn buildJsonError(buf: *std.ArrayList(u8), status: u16, message: []const u8) !void {
     var body = std.ArrayList(u8).init(buf.allocator);
     defer body.deinit();
     try body.writer().print("{{\"error\": \"{s}\", \"status\": {d}}}\n", .{ message, status });
