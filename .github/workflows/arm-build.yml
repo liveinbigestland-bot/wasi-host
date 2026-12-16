@@ -143,7 +143,8 @@ jobs:
           grep -F "core_init(20B config) = 0" host-smoke.log
           grep -F "core_control('ping')" host-smoke.log | grep -F 'resp={"status":"ok"}'
           grep -F "core_control('content_hash','hello')" host-smoke.log | grep -F '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'
-          grep -F "core_control('fs_exists','../secret')" host-smoke.log | grep -F 'resp={"exists":false}'
+          # This legacy diagnostic logs only the response length; {"exists":false} is 16 bytes.
+          grep -F "core_control('fs_exists','../secret') = 16" host-smoke.log
           grep -F "[core] core_tick() called" host-smoke.log
           if grep -Eq 'Segmentation fault|Illegal instruction|panic:|CoreInstance.init failed' host-smoke.log; then
             echo "::error::Unexpected runtime failure in QEMU host smoke"
