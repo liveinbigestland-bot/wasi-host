@@ -1,0 +1,115 @@
+name: ARM build
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/arm-build.yml'
+      - 'wasi-host/build.zig'
+      - 'wasi-host/main.zig'
+      - 'wasi-host/src/**'
+      - 'wasi-host/tests/**'
+      - 'wasi-host/plugins/**'
+      - 'wasi-host/sidecar/**'
+  pull_request:
+    paths:
+      - '.github/workflows/arm-build.yml'
+      - 'wasi-host/build.zig'
+      - 'wasi-host/main.zig'
+      - 'wasi-host/src/**'
+      - 'wasi-host/tests/**'
+      - 'wasi-host/plugins/**'
+      - 'wasi-host/sidecar/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arm-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIG_VERSION: 0.14.0
+  ZIG_SHA256: 473ec26806133cf4d1918caf1a410f8403a13d979726a9045b421b685031a982
+  WASMTIME_VERSION: 31.0.0
+  WASMTIME_ARM_SHA256: 62a8ebf799bae8569ec0f1062fb905638ad64e25bda9f886d58d667a23a64c74
+  CARGO_ZIGBUILD_VERSION: 0.25.0
+
+jobs:
+  armv7-gnueabihf:
+    name: Cortex-A5 / armv7-unknown-linux-gnueabihf
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: wasi-host
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          archive="zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
+          curl -fL --retry 3 -o "$archive" "https://ziglang.org/download/${ZIG_VERSION}/${archive}"
+          echo "${ZIG_SHA256}  ${archive}" | sha256sum -c -
+          tar -xJf "$archive"
+          echo "${PWD}/zig-linux-x86_64-${ZIG_VERSION}" >> "$GITHUB_PATH"
+
+      - name: Install Rust and ARM target
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.95.0 --profile minimal --target armv7-unknown-linux-gnueabihf
+          rustup default 1.95.0
+          rustup target add armv7-unknown-linux-gnueabihf
+          cargo install cargo-zigbuild --version "${CARGO_ZIGBUILD_VERSION}" --locked
+
+      - name: Restore wasmtime C API ${{ env.WASMTIME_VERSION }}
+        run: |
+          set -euo pipefail
+          archive="wasmtime-v${WASMTIME_VERSION}-armv7-linux-c-api.tar.xz"
+          curl -fL --retry 3 -o "${RUNNER_TEMP}/${archive}" \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/v${WASMTIME_VERSION}/${archive}"
+          echo "${WASMTIME_ARM_SHA256}  ${RUNNER_TEMP}/${archive}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/wasmtime-arm"
+          tar -xJf "${RUNNER_TEMP}/${archive}" -C "${RUNNER_TEMP}/wasmtime-arm"
+          api="${RUNNER_TEMP}/wasmtime-arm/wasmtime-v${WASMTIME_VERSION}-armv7-linux-c-api"
+          mkdir -p third_party/wasmtime/lib/armv7-linux-gnueabihf
+          cp -a "${api}/include/." third_party/wasmtime/include/
+          cp "${api}/lib/libwasmtime.a" third_party/wasmtime/lib/armv7-linux-gnueabihf/libwasmtime.a
+
+      - name: Build host, daemon, plugins and sidecar
+        run: |
+          set -euo pipefail
+          zig build \
+            -Dtarget=arm-linux-gnueabihf \
+            -Dcpu=cortex_a5 \
+            -Doptimize=ReleaseFast \
+            -p "${RUNNER_TEMP}/wasi-host-arm"
+
+      - name: Verify ARM ELF artifacts
+        run: |
+          set -euo pipefail
+          host="${RUNNER_TEMP}/wasi-host-arm/bin/wasi-host"
+          sidecar="${RUNNER_TEMP}/wasi-host-arm/bin/wasi-host-p2pd"
+          test -x "$host"
+          test -x "$sidecar"
+          file "$host" "$sidecar"
+          file "$host" | grep -E 'ELF 32-bit.*ARM.*(EABI5|hard-float)'
+          file "$sidecar" | grep -E 'ELF 32-bit.*ARM.*(EABI5|hard-float)'
+          readelf -h "$host" | grep -E 'Class:.*ELF32|Machine:.*ARM'
+          readelf -h "$sidecar" | grep -E 'Class:.*ELF32|Machine:.*ARM'
+
+      - name: Upload ARM binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasi-host-cortex-a5-gnueabihf
+          path: |
+            ${{ runner.temp }}/wasi-host-arm/bin/wasi-host
+            ${{ runner.temp }}/wasi-host-arm/bin/wasi-hostd
+            ${{ runner.temp }}/wasi-host-arm/bin/wasi-host-p2pd
+          if-no-files-found: error
+          retention-days: 14
