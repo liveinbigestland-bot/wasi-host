@@ -19,6 +19,7 @@ pub struct HostRequest {
     pub id: u64,
     pub method: String,
     pub params: Value,
+    /// Relative operation budget in milliseconds, not an absolute timestamp.
     pub deadline_ms: u64,
 }
 

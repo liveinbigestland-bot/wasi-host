@@ -8,6 +8,8 @@ const posix = std.posix;
 
 pub const protocol_version = 1;
 pub const network_protocol = "/wasi-host/1.0.0";
+/// 给 sidecar 到期轮询和 IPC 回传预留时间（最多 250ms），避免两端同期限竞态。
+const sidecar_deadline_grace_ms: u64 = 250;
 
 pub const Options = struct {
     sidecar_path: []const u8,
@@ -397,7 +399,7 @@ const Core = struct {
             .request_timeout_ms = options.request_timeout_ms,
             .max_frame_bytes = options.max_frame_bytes,
             .pending = std.AutoHashMap(RequestKey, *Pending).init(allocator),
-            .next_id = std.crypto.random.int(u64),
+            .next_id = 1,
         };
         return self;
     }
@@ -816,6 +818,15 @@ fn writeFrameDeadline(stream: std.net.Stream, payload: []const u8, max_frame_byt
     }
 }
 
+fn jsonU64(value: std.json.Value) ?u64 {
+    return switch (value) {
+        .integer => |signed| if (signed >= 0) @as(u64, @intCast(signed)) else null,
+        // std.json.Value 将超出 i64 的整数保留为 number_string；Rust 端 ID 是 u64。
+        .number_string => |text| std.fmt.parseInt(u64, text, 10) catch null,
+        else => null,
+    };
+}
+
 fn routeFrame(core: *Core, connection_epoch: u64, frame: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(core.allocator);
     defer arena.deinit();
@@ -838,9 +849,9 @@ fn routeFrame(core: *Core, connection_epoch: u64, frame: []const u8) !void {
         }
         return;
     };
-    if (id_value != .integer or id_value.integer < 0) return error.ProtocolError;
+    const response_id = jsonU64(id_value) orelse return error.ProtocolError;
     if (epoch_value == null) return error.ProtocolError;
-    const key = RequestKey{ .epoch = connection_epoch, .id = @intCast(id_value.integer) };
+    const key = RequestKey{ .epoch = connection_epoch, .id = response_id };
 
     core.mutex.lock();
     const pending = core.pending.get(key) orelse {
@@ -1154,7 +1165,17 @@ fn call(core: *Core, method: []const u8, params_json: []const u8, timeout_ms: u6
             core.mutex.unlock();
             return error.OutOfMemory;
         };
-        writer.print(",\"params\":{s},\"deadline_ms\":{d}}}", .{ params_json, @as(u64, @intCast(@max(deadline, 0))) }) catch {
+        // 线上 deadline_ms 是相对超时；deadline 仅用于本地 socket/poll。
+        const remaining_ms = remainingMs(deadline) catch {
+            core.writer_mutex.unlock();
+            _ = core.pending.remove(request_key);
+            key = null;
+            core.mutex.unlock();
+            return error.Timeout;
+        };
+        const grace_ms = @min(sidecar_deadline_grace_ms, @max(1, remaining_ms / 10));
+        const sidecar_budget_ms = if (remaining_ms > grace_ms) remaining_ms - grace_ms else 1;
+        writer.print(",\"params\":{s},\"deadline_ms\":{d}}}", .{ params_json, sidecar_budget_ms }) catch {
             core.writer_mutex.unlock();
             core.mutex.unlock();
             return error.OutOfMemory;
@@ -1610,6 +1631,26 @@ test "real mock sidecar lifecycle and IPC" {
     const ignore_shutdown = try testConfig(allocator, directory, "ignore-shutdown.cfg", "ignore_shutdown");
     defer allocator.free(ignore_shutdown);
     try testForcedShutdownMock(executable, ignore_shutdown);
+}
+
+test "JSON u64 request IDs cover full Rust protocol range" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct {
+        text: []const u8,
+        expected: ?u64,
+    }{
+        .{ .text = "1", .expected = 1 },
+        .{ .text = "9223372036854775807", .expected = std.math.maxInt(i64) },
+        .{ .text = "12719889201586097578", .expected = 12719889201586097578 },
+        .{ .text = "18446744073709551615", .expected = std.math.maxInt(u64) },
+        .{ .text = "18446744073709551616", .expected = null },
+        .{ .text = "-1", .expected = null },
+    };
+    for (cases) |case| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, case.text, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(case.expected, jsonU64(parsed.value));
+    }
 }
 
 test "default sidecar path is beside the host executable" {

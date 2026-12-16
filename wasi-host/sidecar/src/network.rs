@@ -328,7 +328,7 @@ impl Node {
                 Some(Ok(json!({"ok": true})))
             }
             "state" => Some(Ok(self.state())),
-            "get" => self.handle_get_host(id, &request),
+            "get" => self.handle_get_host(id, &request, request.deadline_ms),
             "put" => Some(self.handle_put_host(id, &request)),
             other => Some(Err(RpcError::invalid(format!("unknown method {other}")))),
         };
@@ -339,7 +339,7 @@ impl Node {
     }
 
     /// 返回 Some(result) 表示同步完成；返回 None 表示已建立 pending，稍后 async 完成。
-    fn handle_get_host(&mut self, host_id: u64, request: &HostRequest) -> Option<Result<Value, RpcError>> {
+    fn handle_get_host(&mut self, host_id: u64, request: &HostRequest, request_deadline_ms: u64) -> Option<Result<Value, RpcError>> {
         let key = match request.params.get("key").and_then(|v| v.as_str()) {
             Some(k) => k.to_string(),
             None => return Some(Err(RpcError::invalid("missing key"))),
@@ -353,9 +353,15 @@ impl Node {
 
         // 本地 miss / 不可见 → 查找远端 peer 发 DhtRequest
         let h = key_hash(&key);
+        // 顶层 deadline_ms 是现行协议；保留 params 覆盖以兼容旧调用方。
         let deadline_ms = request.params.get("deadline_ms")
             .and_then(|v| v.as_u64())
-            .unwrap_or(self.config.request_timeout_ms);
+            .filter(|ms| *ms > 0)
+            .unwrap_or(if request_deadline_ms > 0 {
+                request_deadline_ms
+            } else {
+                self.config.request_timeout_ms
+            });
         let num_copies = 3;
 
         // 优先用同步的本地 routing table peers
