@@ -27,12 +27,15 @@ const Outcome = enum {
     waiting,
     response,
     remote_error,
+    remote_timeout,
+    remote_unavailable,
     unavailable,
 };
 
 const Pending = struct {
     outcome: Outcome = .waiting,
     payload: ?[]u8 = null,
+    error_message: ?[]u8 = null,
 };
 
 const Hello = struct {
@@ -887,9 +890,23 @@ fn routeFrame(core: *Core, connection_epoch: u64, frame: []const u8) !void {
         const code = rpc_error.object.get("code") orelse return error.ProtocolError;
         const message = rpc_error.object.get("message") orelse return error.ProtocolError;
         if ((code != .string and code != .integer) or message != .string) return error.ProtocolError;
+        const outcome: Outcome = if (code == .string and std.mem.eql(u8, code.string, "timeout"))
+            .remote_timeout
+        else if (code == .string and std.mem.eql(u8, code.string, "unavailable"))
+            .remote_unavailable
+        else
+            .remote_error;
+        const message_copy = core.allocator.dupe(u8, message.string) catch null;
         core.mutex.lock();
         if (core.pending.get(key)) |current| {
-            if (current == pending and current.outcome == .waiting) current.outcome = .remote_error;
+            if (current == pending and current.outcome == .waiting) {
+                current.outcome = outcome;
+                current.error_message = message_copy;
+            } else if (message_copy) |text| {
+                core.allocator.free(text);
+            }
+        } else if (message_copy) |text| {
+            core.allocator.free(text);
         }
         core.condition.broadcast();
         core.mutex.unlock();
@@ -1124,6 +1141,7 @@ fn call(core: *Core, method: []const u8, params_json: []const u8, timeout_ms: u6
             core.mutex.unlock();
         }
         if (pending.payload) |payload| core.allocator.free(payload);
+        if (pending.error_message) |message| core.allocator.free(message);
     }
 
     while (true) {
@@ -1209,9 +1227,20 @@ fn call(core: *Core, method: []const u8, params_json: []const u8, timeout_ms: u6
                 core.mutex.unlock();
                 return payload;
             },
-            .remote_error => {
+            .remote_error, .remote_timeout, .remote_unavailable => {
+                const message = pending.error_message orelse "sidecar RPC failed";
+                std.debug.print("[CALL] {s} remote {s}: {s}\n", .{ method, @tagName(pending.outcome), message });
+                if (pending.error_message) |owned| {
+                    pending.error_message = null;
+                    core.allocator.free(owned);
+                }
+                const outcome = pending.outcome;
                 core.mutex.unlock();
-                return error.RemoteError;
+                return switch (outcome) {
+                    .remote_timeout => error.Timeout,
+                    .remote_unavailable => error.RemoteUnavailable,
+                    else => error.RemoteError,
+                };
             },
             .unavailable => {
                 core.mutex.unlock();
@@ -1536,6 +1565,8 @@ fn testBasicMock(executable: []const u8, config: []const u8) !void {
     try std.testing.expectEqualStrings("value:slow", slow.value);
     try std.testing.expect(try iface.dhtPut("key", "value", "owner", 2));
     try std.testing.expectError(error.RemoteError, iface.dhtGet(std.testing.allocator, "reject"));
+    try std.testing.expectError(error.RemoteUnavailable, iface.dhtGet(std.testing.allocator, "unavailable"));
+    try std.testing.expectError(error.Timeout, iface.dhtGet(std.testing.allocator, "rpc-timeout"));
 
     sidecar.deinit();
     running = false;

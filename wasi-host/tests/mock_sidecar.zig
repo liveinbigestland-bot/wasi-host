@@ -116,7 +116,8 @@ pub fn main() !void {
     defer config_file.close();
     const mode_text = try config_file.readToEndAlloc(allocator, 1024);
     defer allocator.free(mode_text);
-    const mode = std.mem.trim(u8, mode_text, " \r\n\t");
+    const trimmed_mode = std.mem.trim(u8, mode_text, " \r\n\t");
+    const mode = if (std.mem.startsWith(u8, trimmed_mode, "{")) "normal" else trimmed_mode;
     const fragmented = std.mem.eql(u8, mode, "concurrent") or std.mem.eql(u8, mode, "late");
     const crash_first = try shouldCrashFirstRun(allocator, config_path, mode);
 
@@ -205,12 +206,13 @@ pub fn main() !void {
             std.process.exit(23);
         }
         if (std.mem.eql(u8, mode, "late")) std.time.sleep(250 * std.time.ns_per_ms);
-        if (std.mem.eql(u8, key, "reject")) {
+        if (std.mem.eql(u8, key, "reject") or std.mem.eql(u8, key, "unavailable") or std.mem.eql(u8, key, "rpc-timeout")) {
+            const code = if (std.mem.eql(u8, key, "unavailable")) "unavailable" else if (std.mem.eql(u8, key, "rpc-timeout")) "timeout" else "denied";
             const json = try std.json.stringifyAlloc(allocator, .{
                 .v = 1,
                 .epoch = epoch,
                 .id = request.value.id,
-                .@"error" = .{ .code = "denied", .message = "mock rejection" },
+                .@"error" = .{ .code = code, .message = "mock RPC failure" },
             }, .{});
             defer allocator.free(json);
             try writeFrame(allocator, stream, json, fragmented);

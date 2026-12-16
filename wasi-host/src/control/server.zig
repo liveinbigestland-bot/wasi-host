@@ -9,6 +9,10 @@ const UNAUTHORIZED = "{\"ok\":false,\"error\":\"unauthorized\"}";
 const HANDLER_FAILED = "{\"ok\":false,\"error\":\"handler failed\"}";
 const REQUEST_TOO_LARGE = "{\"ok\":false,\"error\":\"request too large\"}";
 const RESPONSE_TOO_LARGE = "{\"ok\":false,\"error\":\"response too large\"}";
+const CONTROL_BUSY = "{\"ok\":false,\"error\":\"control read queue full\"}";
+const READ_WORKER_COUNT = 3;
+const MAX_READ_QUEUE = 64;
+const MAX_RESPONSE_QUEUE = 2 * MAX_READ_QUEUE;
 
 pub const ControlHandlerFn = *const fn (
     action: []const u8,
@@ -22,7 +26,58 @@ pub const Config = struct {
     token: ?[]const u8 = null,
 };
 
-/// 独立 UDP 控制通道。所有请求由同一个后台线程串行处理。
+const ReadTask = struct {
+    action: []u8,
+    request_json: []u8,
+    from: std.net.Address,
+};
+
+const OutboundResponse = struct {
+    bytes: []u8,
+    to: std.net.Address,
+};
+
+const ReadQueue = struct {
+    mutex: std.Thread.Mutex = .{},
+    condition: std.Thread.Condition = .{},
+    tasks: [MAX_READ_QUEUE]?ReadTask = [_]?ReadTask{null} ** MAX_READ_QUEUE,
+    head: usize = 0,
+    tail: usize = 0,
+    len: usize = 0,
+    accepting: bool = true,
+
+    fn push(self: *ReadQueue, task: ReadTask) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!self.accepting or self.len == self.tasks.len) return false;
+        self.tasks[self.tail] = task;
+        self.tail = (self.tail + 1) % self.tasks.len;
+        self.len += 1;
+        self.condition.signal();
+        return true;
+    }
+
+    fn pop(self: *ReadQueue) ?ReadTask {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        while (self.len == 0 and self.accepting) self.condition.wait(&self.mutex);
+        if (!self.accepting or self.len == 0) return null;
+        const task = self.tasks[self.head].?;
+        self.tasks[self.head] = null;
+        self.head = (self.head + 1) % self.tasks.len;
+        self.len -= 1;
+        return task;
+    }
+
+    fn close(self: *ReadQueue) void {
+        self.mutex.lock();
+        self.accepting = false;
+        self.mutex.unlock();
+        self.condition.broadcast();
+    }
+};
+
+/// 独立 UDP 控制通道。慢只读 DHT 请求由有界 worker 池处理，其余命令串行执行。
 pub const Server = struct {
     alloc: std.mem.Allocator,
     config: Config,
@@ -32,6 +87,12 @@ pub const Server = struct {
     actual_port: u16,
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     thread: ?std.Thread = null,
+    read_queue: ReadQueue = .{},
+    status_queue: ReadQueue = .{},
+    response_mutex: std.Thread.Mutex = .{},
+    response_queue: std.ArrayList(OutboundResponse),
+    read_threads: [READ_WORKER_COUNT]?std.Thread = [_]?std.Thread{null} ** READ_WORKER_COUNT,
+    status_thread: ?std.Thread = null,
     closed: bool = false,
 
     pub fn init(alloc: std.mem.Allocator, cfg: Config, handler: ControlHandlerFn) !Server {
@@ -49,11 +110,16 @@ pub const Server = struct {
         var addr_len: posix.socklen_t = @sizeOf(std.net.Address);
         try posix.getsockname(fd, &bound_addr.any, &addr_len);
 
+        var response_queue = std.ArrayList(OutboundResponse).init(alloc);
+        errdefer response_queue.deinit();
+        try response_queue.ensureTotalCapacity(MAX_RESPONSE_QUEUE);
+
         return .{
             .alloc = alloc,
             .config = cfg,
             .handler = handler,
             .socket = fd,
+            .response_queue = response_queue,
             .bind_addr = bound_addr,
             .actual_port = bound_addr.getPort(),
         };
@@ -64,8 +130,27 @@ pub const Server = struct {
         if (self.thread != null) return error.AlreadyStarted;
 
         self.running.store(true, .release);
+        errdefer {
+            self.running.store(false, .release);
+            self.read_queue.close();
+            self.status_queue.close();
+            for (&self.read_threads) |*maybe_thread| {
+                if (maybe_thread.*) |thread| thread.join();
+                maybe_thread.* = null;
+            }
+            if (self.status_thread) |thread| {
+                thread.join();
+                self.status_thread = null;
+            }
+        }
+        for (&self.read_threads) |*maybe_thread| {
+            maybe_thread.* = try std.Thread.spawn(.{}, readWorker, .{self});
+        }
+        self.status_thread = try std.Thread.spawn(.{}, statusWorker, .{self});
         self.thread = std.Thread.spawn(.{}, receiveLoop, .{self}) catch |err| {
             self.running.store(false, .release);
+            self.read_queue.close();
+            self.status_queue.close();
             return err;
         };
     }
@@ -86,12 +171,90 @@ pub const Server = struct {
             thread.join();
             self.thread = null;
         }
+        self.read_queue.close();
+        self.status_queue.close();
+        for (&self.read_threads) |*maybe_thread| {
+            if (maybe_thread.*) |thread| {
+                thread.join();
+                maybe_thread.* = null;
+            }
+        }
+        if (self.status_thread) |thread| {
+            thread.join();
+            self.status_thread = null;
+        }
+        self.discardQueuedReads(&self.read_queue);
+        self.discardQueuedReads(&self.status_queue);
+        self.discardResponses();
         safeClose(self.socket);
         self.closed = true;
     }
 
     pub fn deinit(self: *Server) void {
         self.stop();
+        self.response_queue.deinit();
+    }
+
+    fn discardQueuedReads(self: *Server, queue: *ReadQueue) void {
+        while (true) {
+            queue.mutex.lock();
+            if (queue.len == 0) {
+                queue.mutex.unlock();
+                break;
+            }
+            const task = queue.tasks[queue.head].?;
+            queue.tasks[queue.head] = null;
+            queue.head = (queue.head + 1) % queue.tasks.len;
+            queue.len -= 1;
+            queue.mutex.unlock();
+            self.freeReadTask(task);
+        }
+    }
+
+    fn freeReadTask(self: *Server, task: ReadTask) void {
+        self.alloc.free(task.action);
+        self.alloc.free(task.request_json);
+    }
+
+    fn sendReadResponse(self: *Server, to: std.net.Address, response: []const u8) void {
+        const owned = self.alloc.dupe(u8, response) catch return;
+        self.response_mutex.lock();
+        if (self.response_queue.items.len == MAX_RESPONSE_QUEUE) {
+            self.response_mutex.unlock();
+            self.alloc.free(owned);
+            std.debug.print("[control] read response queue full; dropping response\n", .{});
+            return;
+        }
+        self.response_queue.appendAssumeCapacity(.{ .bytes = owned, .to = to });
+        self.response_mutex.unlock();
+        self.wakeReceive();
+    }
+
+    fn flushResponses(self: *Server) void {
+        while (true) {
+            self.response_mutex.lock();
+            if (self.response_queue.items.len == 0) {
+                self.response_mutex.unlock();
+                return;
+            }
+            const response = self.response_queue.orderedRemove(0);
+            self.response_mutex.unlock();
+            defer self.alloc.free(response.bytes);
+            self.sendNow(response.to, response.bytes);
+        }
+    }
+
+    fn discardResponses(self: *Server) void {
+        while (true) {
+            self.response_mutex.lock();
+            if (self.response_queue.items.len == 0) {
+                self.response_mutex.unlock();
+                return;
+            }
+            const response = self.response_queue.orderedRemove(0);
+            self.response_mutex.unlock();
+            self.alloc.free(response.bytes);
+        }
     }
 
     fn wakeReceive(self: *Server) void {
@@ -104,6 +267,7 @@ pub const Server = struct {
         var buf: [MAX_PACKET_SIZE + 1]u8 = undefined;
 
         while (self.running.load(.acquire)) {
+            self.flushResponses();
             var from: std.net.Address = undefined;
             var from_len: posix.socklen_t = @sizeOf(std.net.Address);
             const n = posix.recvfrom(self.socket, &buf, 0, &from.any, &from_len) catch |err| {
@@ -123,12 +287,53 @@ pub const Server = struct {
             };
 
             if (!self.running.load(.acquire)) break;
+            if (n == 0) continue; // worker 入队后的自唤醒包；下一轮 flush 响应。
             if (!isLoopback(from)) continue;
             if (n > MAX_PACKET_SIZE) {
                 self.sendTo(from, REQUEST_TOO_LARGE);
                 continue;
             }
             self.processDatagram(buf[0..n], from);
+        }
+    }
+
+    fn statusWorker(self: *Server) void {
+        while (self.status_queue.pop()) |task| self.runReadTask(task);
+    }
+
+    fn readWorker(self: *Server) void {
+        while (self.read_queue.pop()) |task| self.runReadTask(task);
+    }
+
+    fn runReadTask(self: *Server, task: ReadTask) void {
+        defer self.freeReadTask(task);
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const root = std.json.parseFromSliceLeaky(std.json.Value, a, task.request_json, .{}) catch {
+            self.sendReadResponse(task.from, BAD_REQUEST);
+            return;
+        };
+        const control_value = root.object.get("control") orelse {
+            self.sendReadResponse(task.from, BAD_REQUEST);
+            return;
+        };
+        var it = control_value.object.iterator();
+        const entry = it.next() orelse {
+            self.sendReadResponse(task.from, BAD_REQUEST);
+            return;
+        };
+        const maybe_response = self.handler(task.action, entry.value_ptr.*, a);
+        if (maybe_response) |response| {
+            if (response.len == 0) {
+                self.sendReadResponse(task.from, HANDLER_FAILED);
+            } else if (response.len > MAX_PACKET_SIZE) {
+                self.sendReadResponse(task.from, RESPONSE_TOO_LARGE);
+            } else {
+                self.sendReadResponse(task.from, response);
+            }
+        } else {
+            self.sendReadResponse(task.from, HANDLER_FAILED);
         }
     }
 
@@ -181,8 +386,27 @@ pub const Server = struct {
             return;
         }
 
+        const action = entry.key_ptr.*;
+        if (std.mem.eql(u8, action, "node_status") or std.mem.eql(u8, action, "dht_get")) {
+            const queue = if (std.mem.eql(u8, action, "node_status")) &self.status_queue else &self.read_queue;
+            const owned_action = self.alloc.dupe(u8, action) catch {
+                self.sendTo(from, HANDLER_FAILED);
+                return;
+            };
+            const owned_json = self.alloc.dupe(u8, data) catch {
+                self.alloc.free(owned_action);
+                self.sendTo(from, HANDLER_FAILED);
+                return;
+            };
+            if (queue.push(.{ .action = owned_action, .request_json = owned_json, .from = from })) return;
+            self.alloc.free(owned_json);
+            self.alloc.free(owned_action);
+            self.sendTo(from, CONTROL_BUSY);
+            return;
+        }
+
         // 未知 action 由 handler（例如 main.zig）返回结构化 unknown action。
-        if (self.handler(entry.key_ptr.*, entry.value_ptr.*, a)) |response| {
+        if (self.handler(action, entry.value_ptr.*, a)) |response| {
             if (response.len == 0) {
                 self.sendTo(from, HANDLER_FAILED);
             } else if (response.len > MAX_PACKET_SIZE) {
@@ -196,6 +420,10 @@ pub const Server = struct {
     }
 
     fn sendTo(self: *Server, to: std.net.Address, response: []const u8) void {
+        self.sendNow(to, response);
+    }
+
+    fn sendNow(self: *Server, to: std.net.Address, response: []const u8) void {
         _ = posix.sendto(self.socket, response, 0, &to.any, to.getOsSockLen()) catch |err| {
             std.debug.print("[control] UDP 响应发送失败: {}\n", .{err});
         };
@@ -238,6 +466,10 @@ fn safeClose(fd: posix.socket_t) void {
 }
 
 var test_handler_calls = std.atomic.Value(u32).init(0);
+var test_active_writes = std.atomic.Value(u32).init(0);
+var test_max_active_writes = std.atomic.Value(u32).init(0);
+var test_write_calls = std.atomic.Value(u32).init(0);
+var test_active_gets = std.atomic.Value(u32).init(0);
 
 fn testHandler(action: []const u8, params: std.json.Value, arena: std.mem.Allocator) ?[]u8 {
     _ = test_handler_calls.fetchAdd(1, .monotonic);
@@ -248,6 +480,25 @@ fn testHandler(action: []const u8, params: std.json.Value, arena: std.mem.Alloca
             .param_count = params.object.count(),
         }, .{}) catch null;
     }
+    if (std.mem.eql(u8, action, "dht_get") and params.object.get("key") != null and
+        std.mem.startsWith(u8, params.object.get("key").?.string, "slow"))
+    {
+        _ = test_active_gets.fetchAdd(1, .monotonic);
+        defer _ = test_active_gets.fetchSub(1, .monotonic);
+        std.time.sleep(1200 * std.time.ns_per_ms);
+        return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = "Timeout" }, .{}) catch null;
+    }
+    if (std.mem.eql(u8, action, "node_status")) {
+        return std.json.stringifyAlloc(arena, .{ .ok = true, .status = "alive" }, .{}) catch null;
+    }
+    if (std.mem.eql(u8, action, "plugin_update")) {
+        const previous = test_active_writes.fetchAdd(1, .monotonic);
+        _ = test_max_active_writes.fetchMax(previous + 1, .monotonic);
+        std.time.sleep(250 * std.time.ns_per_ms);
+        _ = test_active_writes.fetchSub(1, .monotonic);
+        _ = test_write_calls.fetchAdd(1, .monotonic);
+        return std.json.stringifyAlloc(arena, .{ .ok = true }, .{}) catch null;
+    }
     if (std.mem.eql(u8, action, "null_response")) return null;
     return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = "unknown action" }, .{}) catch null;
 }
@@ -255,6 +506,8 @@ fn testHandler(action: []const u8, params: std.json.Value, arena: std.mem.Alloca
 fn roundTrip(server_port: u16, request: []const u8, response_buf: []u8) ![]const u8 {
     const fd = try posix.socket(posix.AF.INET, posix.SOCK.DGRAM, posix.IPPROTO.UDP);
     defer safeClose(fd);
+    const client_addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    try posix.bind(fd, &client_addr.any, client_addr.getOsSockLen());
     try setRecvTimeout(fd, 2000);
 
     const server_addr = try std.net.Address.parseIp("127.0.0.1", server_port);
@@ -345,6 +598,61 @@ test "control server returns structured errors for malformed requests and empty 
     try expectErrorResponse(response, "unknown action");
     response = try roundTrip(server.port(), "{\"control\":{\"null_response\":{}}}", &response_buf);
     try expectErrorResponse(response, "handler failed");
+}
+
+test "three slow dht gets do not block node status" {
+    test_active_gets.store(0, .monotonic);
+    var server = try Server.init(std.testing.allocator, .{ .port = 0 }, testHandler);
+    defer server.deinit();
+    try server.start();
+
+    const port = server.port();
+    var slow_threads: [READ_WORKER_COUNT]std.Thread = undefined;
+    for (&slow_threads, 0..) |*thread, i| {
+        thread.* = try std.Thread.spawn(.{}, struct {
+            fn run(p: u16, index: usize) void {
+                var request_buf: [128]u8 = undefined;
+                const request = std.fmt.bufPrint(&request_buf, "{{\"control\":{{\"dht_get\":{{\"key\":\"slow-{d}\"}}}}}}", .{index}) catch return;
+                var buf: [256]u8 = undefined;
+                _ = roundTrip(p, request, &buf) catch {};
+            }
+        }.run, .{ port, i });
+    }
+    while (test_active_gets.load(.acquire) < READ_WORKER_COUNT) std.time.sleep(10 * std.time.ns_per_ms);
+
+    var timer = try std.time.Timer.start();
+    var response_buf: [256]u8 = undefined;
+    const response = try roundTrip(port, "{\"control\":{\"node_status\":{}}}", &response_buf);
+    const elapsed_ms = timer.read() / std.time.ns_per_ms;
+    try std.testing.expect(elapsed_ms < 500);
+    try std.testing.expect(std.mem.indexOf(u8, response, "\"status\":\"alive\"") != null);
+    for (slow_threads) |thread| thread.join();
+}
+
+test "plugin write commands remain serial while reads run on worker pool" {
+    test_max_active_writes.store(0, .monotonic);
+    test_write_calls.store(0, .monotonic);
+    var server = try Server.init(std.testing.allocator, .{ .port = 0 }, testHandler);
+    defer server.deinit();
+    try server.start();
+
+    const port = server.port();
+    const first = try std.Thread.spawn(.{}, struct {
+        fn run(p: u16) void {
+            var buf: [256]u8 = undefined;
+            _ = roundTrip(p, "{\"control\":{\"plugin_update\":{}}}", &buf) catch {};
+        }
+    }.run, .{port});
+    const second = try std.Thread.spawn(.{}, struct {
+        fn run(p: u16) void {
+            var buf: [256]u8 = undefined;
+            _ = roundTrip(p, "{\"control\":{\"plugin_update\":{}}}", &buf) catch {};
+        }
+    }.run, .{port});
+    first.join();
+    second.join();
+    try std.testing.expectEqual(@as(u32, 2), test_write_calls.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 1), test_max_active_writes.load(.monotonic));
 }
 
 test "control server stop wakes an idle receive loop and is idempotent" {

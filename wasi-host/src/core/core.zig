@@ -1755,7 +1755,7 @@ fn runHotreloadDemo() void {
         registry_cap,
     );
     if (registry_len <= 0) {
-        log(LOG_WARN, "hotreload: registry not found");
+        log(LOG_WARN, "hotreload: registry get returned no data (not found, timeout, or fetch error); see host [dht] log");
         return;
     }
     const reg_ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(registry_buf_off)));

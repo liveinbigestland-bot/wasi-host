@@ -957,8 +957,14 @@ pub fn main() !void {
     bridge_ctx.dht = .{
         .get = struct {
             fn get(_a: std.mem.Allocator, key: []const u8, resp_buf: []u8) i32 {
-                const disc = if (g_disc) |*d| d else return -1;
-                const entry = disc.dhtGet(_a, key) catch return -1;
+                const disc = if (g_disc) |*d| d else {
+                    std.debug.print("[dht] WASM get key={s}: discovery unavailable\n", .{key});
+                    return -1;
+                };
+                const entry = disc.dhtGet(_a, key) catch |err| {
+                    std.debug.print("[dht] WASM get key={s} failed: {s}\n", .{ key, @errorName(err) });
+                    return -1;
+                };
                 const e = entry orelse return -1;
                 if (!e.found) return -1;
                 const n = @min(e.value.len, resp_buf.len);
@@ -1364,8 +1370,14 @@ pub fn main() !void {
         // Core 用完整 DHT key（如 "wasm/v1/<hex>"）拉取
         .fetch = struct {
             fn fetch(a: std.mem.Allocator, key: []const u8, resp_buf: []u8) i32 {
-                const disc = if (g_disc) |*d| d else return -1;
-                const entry = disc.dhtGet(a, key) catch return -1;
+                const disc = if (g_disc) |*d| d else {
+                    std.debug.print("[dht] content get key={s}: discovery unavailable\n", .{key});
+                    return -1;
+                };
+                const entry = disc.dhtGet(a, key) catch |err| {
+                    std.debug.print("[dht] content get key={s} failed: {s}\n", .{ key, @errorName(err) });
+                    return -1;
+                };
                 const e = entry orelse return -1;
                 if (!e.found) return -1;
                 const n = @min(e.value.len, resp_buf.len);
@@ -1386,9 +1398,15 @@ pub fn main() !void {
                     return 1; // 已存在 = 成功
                 } else |_| {}
                 // DHT 值是 Base64；fetch 负责解码并校验 SHA256，不能直接写缓存。
-                const bytes = content_mod.fetch(a, hash_hex) catch return 0;
+                const bytes = content_mod.fetch(a, hash_hex) catch |err| {
+                    std.debug.print("[content] fetch_save hash={s} failed: {s}\n", .{ hash_hex, @errorName(err) });
+                    return 0;
+                };
                 defer a.free(bytes);
-                content_mod.writeCache(hash_hex, bytes) catch return 0;
+                content_mod.writeCache(hash_hex, bytes) catch |err| {
+                    std.debug.print("[content] cache write hash={s} failed: {s}\n", .{ hash_hex, @errorName(err) });
+                    return 0;
+                };
                 return 1;
             }
         }.fetch_save,

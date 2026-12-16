@@ -4,10 +4,11 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
-use std::sync::Arc;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use futures::StreamExt;
-use libp2p::core::transport::OrTransport;
+use libp2p::core::transport::{DialOpts, ListenerId, OrTransport, TransportError, TransportEvent};
 use libp2p::core::Transport;
 use libp2p::{
     PeerId, Swarm,
@@ -99,6 +100,7 @@ struct PendingRequest {
     deadline_ms: u64,
     sent: HashSet<PeerId>,
     results: Vec<(PeerId, Result<DhtResponse, String>)>,
+    first_found_at: Option<std::time::Instant>,
     kind: PendingKind,
 }
 
@@ -131,6 +133,7 @@ pub struct Node {
     pending_requests: HashMap<u64, PendingRequest>,
     outstanding_queries: HashMap<kad::QueryId, (u64, QueryStage)>,
     outgoing_rpcs: HashMap<request_response::OutboundRequestId, (u64, PeerId)>,
+    local_interface_ips: HashSet<std::net::IpAddr>,
 }
 
 // ——— Swarm 构造 ———
@@ -178,6 +181,18 @@ pub fn build_swarm(
     }
 
     let combined = OrTransport::new(ws_transport, tcp_transport);
+    let local_interface_ips = local_interface_ips();
+    let explicitly_trusted = config.bootstrap.iter()
+        .flat_map(|peer| [peer.address.clone(), peer.full_address.clone()])
+        .chain(config.relay_addresses.iter().flat_map(|peer| {
+            [peer.address.clone(), peer.full_address.clone()]
+        }))
+        .collect::<HashSet<_>>();
+    let combined = DiscoveredAddressFilter::new(
+        combined,
+        explicitly_trusted,
+        local_interface_ips.clone(),
+    );
 
     let transport = combined
         .upgrade(libp2p::core::upgrade::Version::V1Lazy)
@@ -248,6 +263,103 @@ pub fn build_swarm(
     Ok(swarm)
 }
 
+/// Blocks non-routable addresses learned through identify/Kademlia before they
+/// reach TCP or DNS. Explicitly configured bootstrap and relay addresses bypass
+/// this filter because operators may intentionally run a loopback/Docker peer.
+struct DiscoveredAddressFilter<T> {
+    inner: T,
+    explicitly_trusted: HashSet<Multiaddr>,
+    local_interface_ips: HashSet<std::net::IpAddr>,
+}
+
+impl<T> DiscoveredAddressFilter<T> {
+    fn new(
+        inner: T,
+        explicitly_trusted: HashSet<Multiaddr>,
+        local_interface_ips: HashSet<std::net::IpAddr>,
+    ) -> Self {
+        Self { inner, explicitly_trusted, local_interface_ips }
+    }
+
+    fn is_permitted(&self, addr: &Multiaddr) -> bool {
+        self.explicitly_trusted.contains(addr)
+            || !is_undesirable_discovered_address(addr, &self.local_interface_ips)
+    }
+
+    #[cfg(test)]
+    fn permits_for_test(&self, addr: &Multiaddr) -> bool {
+        self.is_permitted(addr)
+    }
+}
+
+impl<T: Transport + Unpin> Transport for DiscoveredAddressFilter<T> {
+    type Output = T::Output;
+    type Error = T::Error;
+    type ListenerUpgrade = T::ListenerUpgrade;
+    type Dial = T::Dial;
+
+    fn listen_on(
+        &mut self,
+        id: ListenerId,
+        addr: Multiaddr,
+    ) -> Result<(), TransportError<Self::Error>> {
+        self.inner.listen_on(id, addr)
+    }
+
+    fn remove_listener(&mut self, id: ListenerId) -> bool {
+        self.inner.remove_listener(id)
+    }
+
+    fn dial(
+        &mut self,
+        addr: Multiaddr,
+        opts: DialOpts,
+    ) -> Result<Self::Dial, TransportError<Self::Error>> {
+        if !self.is_permitted(&addr) {
+            tracing::warn!(%addr, "swarm: rejected non-routable discovered dial address");
+            return Err(TransportError::MultiaddrNotSupported(addr));
+        }
+        self.inner.dial(addr, opts)
+    }
+
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<TransportEvent<Self::ListenerUpgrade, Self::Error>> {
+        Pin::new(&mut self.get_mut().inner).poll(cx)
+    }
+}
+
+fn is_undesirable_discovered_address(
+    addr: &Multiaddr,
+    local_interface_ips: &HashSet<std::net::IpAddr>,
+) -> bool {
+    addr.iter().any(|protocol| match protocol {
+        libp2p::multiaddr::Protocol::Ip4(ip) => {
+            let ip = std::net::IpAddr::V4(ip);
+            ip.is_loopback() || ip.is_unspecified() || local_interface_ips.contains(&ip)
+        }
+        libp2p::multiaddr::Protocol::Ip6(ip) => {
+            let ip = std::net::IpAddr::V6(ip);
+            ip.is_loopback() || ip.is_unspecified() || local_interface_ips.contains(&ip)
+        }
+        libp2p::multiaddr::Protocol::Dns(host)
+        | libp2p::multiaddr::Protocol::Dns4(host)
+        | libp2p::multiaddr::Protocol::Dns6(host)
+        | libp2p::multiaddr::Protocol::Dnsaddr(host) => {
+            let host = host.trim_end_matches('.');
+            host.eq_ignore_ascii_case("localhost")
+        }
+        _ => false,
+    })
+}
+
+fn local_interface_ips() -> HashSet<std::net::IpAddr> {
+    if_addrs::get_if_addrs()
+        .map(|interfaces| interfaces.into_iter().map(|interface| interface.ip()).collect())
+        .unwrap_or_default()
+}
+
 /// 让 swarm 用 tokio executor。
 ///
 /// libp2p swarm::Executor trait 有 blanket impl `impl<F: Fn(Pin<Box<...>>)> Executor for F`，
@@ -302,6 +414,7 @@ impl Node {
             pending_requests: HashMap::new(),
             outstanding_queries: HashMap::new(),
             outgoing_rpcs: HashMap::new(),
+            local_interface_ips: local_interface_ips(),
         };
         // 立即用 swarm 当前 listeners 生成 Ready effect，不等第一个 swarm 事件
         node.update_listeners();
@@ -309,6 +422,13 @@ impl Node {
     }
 
     pub fn config(&self) -> &Config { &self.config }
+
+    fn is_explicit_bootstrap_address(&self, peer_id: &PeerId, addr: &Multiaddr) -> bool {
+        self.config.bootstrap.iter().chain(self.config.relay_addresses.iter()).any(|peer| {
+            peer.peer_id == *peer_id && (peer.address == *addr || peer.full_address == *addr)
+        })
+    }
+
     pub fn identity(&self) -> &Identity { &self.identity }
     pub fn store(&self) -> &Store { &self.store }
     pub fn store_mut(&mut self) -> &mut Store { &mut self.store }
@@ -380,6 +500,7 @@ impl Node {
                 deadline_ms,
                 sent: HashSet::new(),
                 results: Vec::new(),
+                first_found_at: None,
                 kind: PendingKind::Get { key: key.clone(), local: local.clone() },
             };
             for peer_id in &peers {
@@ -392,7 +513,8 @@ impl Node {
             return None;
         }
 
-        // 本地无 peers → fallback 到 Kademlia 异步查询
+        // 本地无 peers → fallback 到 Kademlia 异步查询。查询返回空集合时
+        // 立即完成本地查询，避免拖到 request deadline。
         let query_id = self.swarm.behaviour_mut().kademlia.get_closest_peers(h.to_vec());
         self.pending_requests.insert(host_id, PendingRequest {
             host_id,
@@ -400,6 +522,7 @@ impl Node {
             deadline_ms,
             sent: HashSet::new(),
             results: Vec::new(),
+            first_found_at: None,
             kind: PendingKind::Get { key: key.clone(), local: local.clone() },
         });
         self.outstanding_queries.insert(query_id, (host_id, QueryStage::WaitingForPeers));
@@ -436,6 +559,7 @@ impl Node {
             deadline_ms: self.config.request_timeout_ms,
             sent: HashSet::new(),
             results: Vec::new(),
+            first_found_at: None,
             kind: PendingKind::Put { record: record.clone() },
         });
 
@@ -531,10 +655,19 @@ impl Node {
                     }
                 }
                 if !addrs.is_empty() {
-                    for addr in &addrs {
+                    let accepted: Vec<Multiaddr> = addrs
+                        .into_iter()
+                        .filter(|addr| {
+                            !is_undesirable_discovered_address(addr, &self.local_interface_ips)
+                                || self.is_explicit_bootstrap_address(&peer_id, addr)
+                        })
+                        .collect();
+                    for addr in &accepted {
                         let _ = self.swarm.behaviour_mut().kademlia.add_address(&peer_id, addr.clone());
                     }
-                    let _ = self.swarm.behaviour_mut().kademlia.bootstrap();
+                    if !accepted.is_empty() {
+                        let _ = self.swarm.behaviour_mut().kademlia.bootstrap();
+                    }
                 }
                 self.state.routing_peers = self.swarm.connected_peers().count() as u32;
                 self.effects.push_back(Effect::StateChanged);
@@ -579,6 +712,9 @@ impl Node {
                     self.outgoing_rpcs.insert(rpc_id, (host_id, *peer_id));
                     pending.sent.insert(*peer_id);
                 }
+                if peers.is_empty() {
+                    self.try_complete_pending(host_id);
+                }
             }
             kad::QueryResult::GetClosestPeers(Err(_e)) => {
                 self.pending_requests.remove(&host_id);
@@ -592,7 +728,7 @@ impl Node {
     }
 
     fn on_dht(&mut self, event: DhtEvent) {
-        use request_response::{Event, Message, OutboundFailure};
+        use request_response::{Event, Message};
         match event {
             Event::Message { peer, message, .. } => match message {
                 Message::Request { request, channel, .. } => {
@@ -604,25 +740,20 @@ impl Node {
                         Some(p) => p,
                         None => return,
                     };
+                    if matches!(response, DhtResponse::Found { .. }) && pending.first_found_at.is_none() {
+                        pending.first_found_at = Some(std::time::Instant::now());
+                    }
                     pending.results.push((remote, Ok(response)));
                     self.try_complete_pending(host_id);
                 }
             },
-            Event::OutboundFailure { request_id, error, .. } => {
-                let Some((host_id, _remote)) = self.outgoing_rpcs.remove(&request_id) else { return };
+            Event::OutboundFailure { request_id, error, peer, .. } => {
+                let Some((host_id, _registered_peer)) = self.outgoing_rpcs.remove(&request_id) else { return };
                 let pending = match self.pending_requests.get_mut(&host_id) {
                     Some(p) => p,
                     None => return,
                 };
-                let msg = match error {
-                    OutboundFailure::DialFailure => "dial failure",
-                    OutboundFailure::ConnectionClosed => "connection closed",
-                    OutboundFailure::UnsupportedProtocols => "unsupported protocol",
-                    OutboundFailure::Timeout => "timeout",
-                    _ => "other",
-                };
-                let last_peer = pending.sent.iter().last().copied().unwrap_or(PeerId::random());
-                pending.results.push((last_peer, Err(msg.to_string())));
+                push_outbound_failure(&mut pending.results, peer, &error);
                 self.try_complete_pending(host_id);
             }
             _ => {}
@@ -684,32 +815,39 @@ impl Node {
         let deadline_hit = std::time::Instant::now()
             .duration_since(pending.started_at)
             .as_millis() as u64 >= pending.deadline_ms;
+        let lookup_pending = self.outstanding_queries.values()
+            .any(|(pending_host_id, _)| *pending_host_id == host_id);
 
-        if !deadline_hit && num_done < num_sent { return; }
+        if matches!(pending.kind, PendingKind::Get { .. }) {
+            let found_settled_after_ms = pending.first_found_at
+                .map(|at| at.elapsed().as_millis() as u64 >= FOUND_SETTLE_WINDOW_MS);
+            if !should_finish_get(num_sent, num_done, found_settled_after_ms, deadline_hit, lookup_pending) { return; }
+        } else if !deadline_hit && num_done < num_sent {
+            return;
+        }
 
         let result = match &pending.kind {
             PendingKind::Get { key, local } => {
-                let mut found: Option<crate::store::Record> = None;
-                let mut forbidden = false;
-                for (_peer_id, res) in &pending.results {
-                    match res {
-                        Ok(DhtResponse::Found { record }) => {
-                            if found.is_none() || record.version > found.as_ref().unwrap().version {
-                                found = Some(record.clone());
-                            }
-                        }
-                        Ok(DhtResponse::Forbidden) => { forbidden = true; }
-                        _ => {}
-                    }
+                let evaluation = evaluate_get_results(
+                    key,
+                    local.as_ref(),
+                    &pending.results,
+                    pending.sent.len(),
+                    num_done,
+                    deadline_hit,
+                    lookup_pending,
+                );
+                if let GetEvaluation::Incomplete { reason } = &evaluation {
+                    tracing::warn!(
+                        host_request_id = host_id,
+                        sent = pending.sent.len(),
+                        completed = num_done,
+                        deadline_hit,
+                        reason = %reason,
+                        "DHT get finished without a conclusive result"
+                    );
                 }
-                match (found, local) {
-                    (Some(f), Some(l)) if l.version >= f.version && l.visible_to_host() =>
-                        Ok(build_get_response(key, Some(l))),
-                    (Some(f), _) => Ok(build_get_response(key, Some(&f))),
-                    (None, Some(l)) if l.visible_to_host() => Ok(build_get_response(key, Some(l))),
-                    (None, _) if forbidden => Err(RpcError::unavailable("permission denied")),
-                    (None, _) => Ok(build_get_response(key, None)),
-                }
+                evaluation.into_result()
             }
             PendingKind::Put { .. } => {
                 let any_ok = pending.results.iter().any(|(_, r)| matches!(r, Ok(DhtResponse::Accepted { .. })));
@@ -724,6 +862,8 @@ impl Node {
         };
 
         self.pending_requests.remove(&host_id);
+        self.outgoing_rpcs.retain(|_, (rpc_host_id, _)| *rpc_host_id != host_id);
+        self.outstanding_queries.retain(|_, (query_host_id, _)| *query_host_id != host_id);
         self.effects.push_back(Effect::Respond { id: host_id, result });
     }
 
@@ -732,7 +872,10 @@ impl Node {
         for (host_id, pending) in &self.pending_requests {
             let elapsed = std::time::Instant::now()
                 .duration_since(pending.started_at).as_millis() as u64;
-            if elapsed >= pending.deadline_ms {
+            let found_settled = pending.first_found_at.is_some_and(|at| {
+                at.elapsed().as_millis() as u64 >= FOUND_SETTLE_WINDOW_MS
+            });
+            if elapsed >= pending.deadline_ms || found_settled {
                 expired.push(*host_id);
             }
         }
@@ -782,15 +925,158 @@ impl Node {
             _ => {}
         }
         match ev {
-            Some(SwarmEvent::Behaviour(e)) => Some(e),
-            _ => None,
+            Some(SwarmEvent::OutgoingConnectionError { peer_id: Some(peer_id), error, .. }) => {
+                match error {
+                    libp2p::swarm::DialError::WrongPeerId { address, .. }
+                    | libp2p::swarm::DialError::LocalPeerId { address } => {
+                        if !self.is_explicit_bootstrap_address(&peer_id, &address) {
+                            self.swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
+                            tracing::warn!(%peer_id, %address, "swarm: removed wrong-peer address from Kademlia");
+                        }
+                    }
+                    libp2p::swarm::DialError::Transport(addresses) => {
+                        for (address, _) in addresses {
+                            if is_undesirable_discovered_address(&address, &self.local_interface_ips)
+                                && !self.is_explicit_bootstrap_address(&peer_id, &address)
+                            {
+                                self.swarm.behaviour_mut().kademlia.remove_address(&peer_id, &address);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(SwarmEvent::Behaviour(e)) => return Some(e),
+            _ => {}
         }
+        None
     }
 }
 
 // ═══════════════════════════════════════════════════════════════
 // helpers
 // ═══════════════════════════════════════════════════════════════
+
+enum GetEvaluation {
+    Response(Value),
+    Incomplete { reason: String },
+}
+
+impl GetEvaluation {
+    fn into_result(self) -> Result<Value, RpcError> {
+        match self {
+            Self::Response(value) => Ok(value),
+            Self::Incomplete { reason } => Err(RpcError::unavailable(reason)),
+        }
+    }
+}
+
+const FOUND_SETTLE_WINDOW_MS: u64 = 250;
+
+fn push_outbound_failure(
+    results: &mut Vec<(PeerId, Result<DhtResponse, String>)>,
+    peer: PeerId,
+    error: &request_response::OutboundFailure,
+) {
+    use request_response::OutboundFailure;
+    let message = match error {
+        OutboundFailure::DialFailure => "dial failure",
+        OutboundFailure::ConnectionClosed => "connection closed",
+        OutboundFailure::UnsupportedProtocols => "unsupported protocol",
+        OutboundFailure::Timeout => "timeout",
+        OutboundFailure::Io(_) => "io error",
+    };
+    results.push((peer, Err(message.to_string())));
+}
+
+fn should_finish_get(
+    sent: usize,
+    completed: usize,
+    found_settled: Option<bool>,
+    deadline_hit: bool,
+    lookup_pending: bool,
+) -> bool {
+    deadline_hit
+        || (!lookup_pending && completed >= sent)
+        || found_settled == Some(true)
+}
+
+fn evaluate_get_results(
+    key: &str,
+    local: Option<&crate::store::Record>,
+    results: &[(PeerId, Result<DhtResponse, String>)],
+    sent: usize,
+    completed: usize,
+    deadline_hit: bool,
+    lookup_pending: bool,
+) -> GetEvaluation {
+    let mut found: Option<crate::store::Record> = None;
+    let mut forbidden = false;
+    let mut failed = 0_usize;
+    let mut not_found = 0_usize;
+    let mut internal_errors = Vec::new();
+
+    for (_peer, result) in results {
+        match result {
+            Ok(DhtResponse::Found { record }) => {
+                if found.as_ref().is_none_or(|current| record.version > current.version) {
+                    found = Some(record.clone());
+                }
+            }
+            Ok(DhtResponse::Forbidden) => forbidden = true,
+            Ok(DhtResponse::NotFound) => not_found += 1,
+            Ok(DhtResponse::Internal { message }) => {
+                failed += 1;
+                internal_errors.push(message.clone());
+            }
+            Ok(_) => failed += 1,
+            Err(_) => failed += 1,
+        }
+    }
+
+    if let Some(remote) = found {
+        return match local {
+            Some(local) if local.visible_to_host() && local.version >= remote.version => {
+                GetEvaluation::Response(build_get_response(key, Some(local)))
+            }
+            _ => GetEvaluation::Response(build_get_response(key, Some(&remote))),
+        };
+    }
+    if let Some(local) = local.filter(|record| record.visible_to_host()) {
+        return GetEvaluation::Response(build_get_response(key, Some(local)));
+    }
+    if forbidden {
+        return GetEvaluation::Incomplete { reason: "permission denied".to_string() };
+    }
+
+    let pending = sent.saturating_sub(completed);
+    if sent == 0 {
+        if lookup_pending {
+            return GetEvaluation::Incomplete {
+                reason: format!(
+                    "DHT peer lookup did not finish before deadline: sent=0, completed=0, deadline_hit={deadline_hit}"
+                ),
+            };
+        }
+        // The lookup completed with no usable peers, or this is a single-node
+        // query. The local visible store was checked above and missed.
+        return GetEvaluation::Response(build_get_response(key, None));
+    }
+    if pending > 0 || failed > 0 || not_found != sent {
+        let detail = if internal_errors.is_empty() {
+            String::new()
+        } else {
+            format!("; remote error: {}", internal_errors.join("; "))
+        };
+        return GetEvaluation::Incomplete {
+            reason: format!(
+                "DHT get inconclusive: sent={sent}, completed={completed}, not_found={not_found}, failed={failed}, pending={pending}, deadline_hit={deadline_hit}{detail}"
+            ),
+        };
+    }
+
+    GetEvaluation::Response(build_get_response(key, None))
+}
 
 fn build_get_response(key: &str, record: Option<&crate::store::Record>) -> Value {
     match record {
@@ -815,6 +1101,369 @@ fn dht_request_from_kind(kind: &PendingKind) -> DhtRequest {
         PendingKind::Put { record } => {
             DhtRequest::Put { record: record.clone(), replicated: true }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libp2p::request_response::{Event, Message};
+
+    fn test_node() -> Node {
+        let config = crate::config::Config::from_p2p(
+            crate::config::P2PConfig {
+                enabled: true,
+                listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+                data_dir: String::new(),
+                ..Default::default()
+            },
+            std::path::Path::new("."),
+        ).expect("test config");
+        let identity = Identity::from_seed(&[7_u8; 32]).expect("test identity");
+        Node::new(config, identity, 1).expect("test node")
+    }
+
+    fn test_node_with_timeout(seed: u8, timeout_ms: u64) -> Node {
+        test_node_with_bootstrap(seed, timeout_ms, Vec::new())
+    }
+
+    fn test_node_with_bootstrap(seed: u8, timeout_ms: u64, bootstrap: Vec<String>) -> Node {
+        let config = crate::config::Config::from_p2p(
+            crate::config::P2PConfig {
+                enabled: true,
+                listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".to_string()],
+                data_dir: String::new(),
+                request_timeout_ms: timeout_ms,
+                bootstrap,
+                ..Default::default()
+            },
+            std::path::Path::new("."),
+        ).expect("test config");
+        let identity = Identity::from_seed(&[seed; 32]).expect("test identity");
+        Node::new(config, identity, 1).expect("test node")
+    }
+
+    fn addr(value: &str) -> Multiaddr {
+        value.parse().expect("valid multiaddr")
+    }
+
+    fn record(key: &str, version: u64, permission: u8) -> crate::store::Record {
+        crate::store::Record {
+            key: key.to_string(),
+            value: format!("value-{version}"),
+            owner: "owner".to_string(),
+            permission,
+            version,
+            timestamp: 0,
+        }
+    }
+
+    fn result(
+        response: DhtResponse,
+    ) -> Vec<(PeerId, Result<DhtResponse, String>)> {
+        vec![(PeerId::random(), Ok(response))]
+    }
+
+    #[test]
+    fn discovered_address_filter_rejects_local_and_self_referential_addresses() {
+        let local_ip = "172.17.0.1".parse::<std::net::IpAddr>().unwrap();
+        let filter = DiscoveredAddressFilter::new((), HashSet::new(), HashSet::from([local_ip]));
+        for value in [
+            "/ip4/127.0.0.1/tcp/20808",
+            "/ip4/0.0.0.0/tcp/20808",
+            "/ip4/172.17.0.1/tcp/20808",
+            "/ip6/::1/tcp/20808",
+            "/dns/localhost/tcp/20808",
+            "/dns4/localhost./tcp/20808",
+        ] {
+            let address = addr(value);
+            assert!(!filter.permits_for_test(&address), "should reject {value}");
+        }
+
+        for value in [
+            "/ip4/192.168.2.57/tcp/20808",
+            "/ip4/10.4.0.8/tcp/20808",
+            "/ip4/170.106.170.85/tcp/20808",
+            "/ip4/172.31.255.254/tcp/20808",
+            "/dns4/node59.example/tcp/20808",
+        ] {
+            let address = addr(value);
+            assert!(filter.permits_for_test(&address), "should permit {value}");
+        }
+    }
+
+    #[test]
+    fn explicit_bootstrap_address_bypasses_discovered_filter() {
+        let bootstrap = addr("/ip4/127.0.0.1/tcp/20808/p2p/12D3KooWJG6XGh2irYMubmPRCaJ3CHHxAykBRib8eA3Xco3p5u7n");
+        let base = addr("/ip4/127.0.0.1/tcp/20808");
+        let filter = DiscoveredAddressFilter::new(
+            (),
+            HashSet::from([bootstrap.clone(), base.clone()]),
+            HashSet::new(),
+        );
+        assert!(filter.permits_for_test(&bootstrap));
+        assert!(filter.permits_for_test(&base));
+        assert!(!filter.permits_for_test(&addr("/ip4/127.0.0.1/tcp/20809")));
+    }
+
+    #[test]
+    fn get_returns_not_found_only_after_all_peers_explicitly_answer() {
+        let evaluation = evaluate_get_results(
+            "missing",
+            None,
+            &result(DhtResponse::NotFound),
+            1,
+            1,
+            false,
+            false,
+        );
+        let response = evaluation.into_result().expect("conclusive not-found");
+        assert_eq!(response, json!({"found": false}));
+    }
+
+    #[test]
+    fn get_timeout_is_not_reported_as_not_found() {
+        let evaluation = evaluate_get_results(
+            "key",
+            None,
+            &[(PeerId::random(), Err("timeout".to_string()))],
+            1,
+            1,
+            true,
+            false,
+        );
+        let error = evaluation.into_result().expect_err("timeout is inconclusive");
+        assert_eq!(error.code, "unavailable");
+        assert!(error.message.contains("failed=1"));
+    }
+
+    #[test]
+    fn get_found_with_pending_peers_settles_after_short_version_window() {
+        assert!(!should_finish_get(3, 1, Some(false), false, false));
+        assert!(should_finish_get(3, 1, Some(true), false, false));
+        assert!(should_finish_get(3, 1, None, true, false));
+        assert!(should_finish_get(3, 3, None, false, false));
+        assert!(!should_finish_get(0, 0, None, false, true));
+        assert!(should_finish_get(0, 0, None, true, true));
+        assert!(should_finish_get(0, 0, None, false, false));
+    }
+
+    #[tokio::test]
+    async fn found_record_finishes_pending_node_during_settle_window_maintenance() {
+        let mut node = test_node();
+        let host_id = 42;
+        let peer = PeerId::random();
+        let pending = PendingRequest {
+            host_id,
+            started_at: std::time::Instant::now(),
+            deadline_ms: 10_000,
+            sent: HashSet::from([peer, PeerId::random(), PeerId::random()]),
+            results: vec![(peer, Ok(DhtResponse::Found { record: record("key", 3, 2) }))],
+            first_found_at: Some(std::time::Instant::now() - std::time::Duration::from_millis(FOUND_SETTLE_WINDOW_MS + 10)),
+            kind: PendingKind::Get { key: "key".into(), local: None },
+        };
+        node.pending_requests.insert(host_id, pending);
+        node.expire_requests();
+        assert!(!node.pending_requests.contains_key(&host_id));
+        let response = node.effects.iter().find_map(|effect| match effect {
+            Effect::Respond { id, result: Ok(value) } if *id == host_id => Some(value),
+            _ => None,
+        }).expect("successful response effect");
+        assert_eq!(response["found"], true);
+    }
+
+    #[tokio::test]
+    async fn pending_peer_lookup_deadline_returns_rpc_error_not_found_false() {
+        let mut node = test_node();
+        let request = crate::ipc::HostRequest {
+            v: 1,
+            epoch: 1,
+            id: 77,
+            method: "get".into(),
+            params: json!({"key": "missing-key"}),
+            deadline_ms: 10_000,
+        };
+        node.handle_host_request(request);
+        assert_eq!(node.outstanding_queries.len(), 1);
+        let pending = node.pending_requests.get_mut(&77).expect("pending get");
+        pending.started_at -= std::time::Duration::from_secs(11);
+        node.expire_requests();
+        let error = node.effects.iter().find_map(|effect| match effect {
+            Effect::Respond { id, result: Err(error) } if *id == 77 => Some(error),
+            _ => None,
+        }).expect("unavailable response");
+        assert_eq!(error.code, "unavailable");
+        assert!(error.message.contains("peer lookup did not finish"));
+    }
+
+    #[tokio::test]
+    async fn live_blackhole_peer_get_hits_rpc_deadline() {
+        let mut blackhole = test_node_with_timeout(12, 700);
+        let bh_peer = blackhole.peer_id;
+        for _ in 0..20 {
+            if blackhole.swarm.listeners().next().is_some() { break; }
+            let _ = blackhole.next_swarm_event().await;
+        }
+        let bh_addr = blackhole.swarm.listeners().next()
+            .expect("blackhole listener").clone().with_p2p(bh_peer).unwrap();
+        let mut requester = test_node_with_bootstrap(11, 700, vec![bh_addr.to_string()]);
+        tokio::spawn(async move {
+            let mut held_channels = Vec::new();
+            loop {
+                if let Some(event) = blackhole.next_swarm_event().await {
+                    if let NodeEvent::Dht(Event::Message { message: Message::Request { channel, .. }, .. }) = event {
+                        held_channels.push(channel);
+                    }
+                }
+            }
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut connected = false;
+        while !connected && std::time::Instant::now() < deadline {
+            tokio::select! {
+                maybe = requester.next_swarm_event() => {
+                    if let Some(event) = maybe { requester.handle_swarm_event(event); }
+                    connected = requester.swarm.is_connected(&bh_peer);
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            }
+        }
+        assert!(connected, "requester did not connect to blackhole");
+
+        let started = std::time::Instant::now();
+        let request = DhtRequest::Get { key: "blackhole-key".into(), key_hash: key_hash("blackhole-key") };
+        let rpc_id = requester.swarm.behaviour_mut().dht.send_request(&bh_peer, request);
+        requester.outgoing_rpcs.insert(rpc_id, (88, bh_peer));
+        requester.pending_requests.insert(88, PendingRequest {
+            host_id: 88,
+            started_at: std::time::Instant::now(),
+            deadline_ms: 700,
+            sent: HashSet::from([bh_peer]),
+            results: Vec::new(),
+            first_found_at: None,
+            kind: PendingKind::Get { key: "blackhole-key".into(), local: None },
+        });
+        let mut responded = None;
+        let mut sent = false;
+        while started.elapsed() < std::time::Duration::from_secs(6) {
+            requester.expire_requests();
+            while let Some(effect) = requester.drain_effects().next() {
+                if let Effect::Respond { id: 88, result } = effect { responded = Some(result); }
+            }
+            tokio::select! {
+                maybe = requester.next_swarm_event() => {
+                    if let Some(event) = maybe {
+                        requester.handle_swarm_event(event);
+                        if requester.pending_requests.get(&88).is_some_and(|p| !p.sent.is_empty()) { sent = true; }
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            }
+            if responded.is_some() { break; }
+        }
+        assert!(sent, "request was not registered with the blackhole peer");
+        let elapsed = started.elapsed();
+        let result = responded.expect("no response before test timeout");
+        assert!(elapsed >= std::time::Duration::from_millis(550));
+        assert!(elapsed < std::time::Duration::from_millis(3000));
+        let error = result.expect_err("blackhole get must be inconclusive");
+        assert!(error.code == "unavailable" || error.code == "timeout", "unexpected error: {error:?}");
+        assert!(!requester.outgoing_rpcs.values().any(|(host_id, _)| *host_id == 88));
+    }
+
+    #[test]
+    fn outbound_failure_is_attributed_to_the_event_peer() {
+        let sent_peer = PeerId::random();
+        let failed_peer = PeerId::random();
+        let mut results = vec![(sent_peer, Ok(DhtResponse::NotFound))];
+        push_outbound_failure(
+            &mut results,
+            failed_peer,
+            &request_response::OutboundFailure::Timeout,
+        );
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[1].0, failed_peer);
+        assert_ne!(results[1].0, sent_peer);
+        assert_eq!(results[1].1.as_ref().expect_err("failure"), "timeout");
+    }
+
+    #[test]
+    fn get_pending_responses_are_inconclusive_at_deadline() {
+        let evaluation = evaluate_get_results("key", None, &[], 2, 0, true, false);
+        let error = evaluation.into_result().expect_err("pending responses");
+        assert!(error.message.contains("pending=2"));
+    }
+
+    #[test]
+    fn get_deadline_with_zero_sent_requests_is_not_conclusive_not_found() {
+        let evaluation = evaluate_get_results("key", None, &[], 0, 0, true, true);
+        let error = evaluation.into_result().expect_err("an unfinished peer lookup is inconclusive");
+        assert_eq!(error.code, "unavailable");
+    }
+
+    #[test]
+    fn get_without_peers_preserves_single_node_not_found() {
+        let evaluation = evaluate_get_results("key", None, &[], 0, 0, false, false);
+        let response = evaluation.into_result().expect("local-store miss");
+        assert_eq!(response, json!({"found": false}));
+
+        let completed_empty_lookup = evaluate_get_results("key", None, &[], 0, 0, true, false);
+        assert_eq!(completed_empty_lookup.into_result().expect("empty completed lookup"), json!({"found": false}));
+    }
+
+    #[test]
+    fn get_prefers_newest_remote_record_over_failures() {
+        let responses = vec![
+            (PeerId::random(), Ok(DhtResponse::Found { record: record("key", 3, 2) })),
+            (PeerId::random(), Err("timeout".to_string())),
+        ];
+        let evaluation = evaluate_get_results("key", None, &responses, 2, 2, true, false);
+        let response = evaluation.into_result().expect("found record despite one timeout");
+        assert_eq!(response["found"], true);
+        assert_eq!(response["entry"]["version"], 3);
+    }
+
+    #[test]
+    fn get_prefers_newer_visible_local_record() {
+        let local = record("key", 5, 2);
+        let evaluation = evaluate_get_results(
+            "key",
+            Some(&local),
+            &result(DhtResponse::Found { record: record("key", 4, 2) }),
+            1,
+            1,
+            false,
+            false,
+        );
+        let response = evaluation.into_result().expect("local record");
+        assert_eq!(response["entry"]["version"], 5);
+    }
+
+    #[test]
+    fn get_permission_denied_is_not_not_found() {
+        let evaluation = evaluate_get_results(
+            "key",
+            None,
+            &result(DhtResponse::Forbidden),
+            1,
+            1,
+            false,
+            false,
+        );
+        let error = evaluation.into_result().expect_err("forbidden");
+        assert!(error.message.contains("permission denied"));
+    }
+
+    #[test]
+    fn ipv6_wildcard_and_loopback_are_rejected_without_blocking_global_addresses() {
+        let local_ips = HashSet::new();
+        assert!(is_undesirable_discovered_address(&addr("/ip6/::/tcp/1"), &local_ips));
+        assert!(is_undesirable_discovered_address(&addr("/ip6/::1/tcp/1"), &local_ips));
+        assert!(!is_undesirable_discovered_address(
+            &addr("/ip6/2001:db8::1/tcp/1"),
+            &local_ips,
+        ));
     }
 }
 

@@ -3406,6 +3406,7 @@ dependencies = [
  "base64",
  "futures",
  "hex",
+ "if-addrs",
  "libp2p",
  "rcgen",
  "serde",
