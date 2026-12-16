@@ -52,8 +52,6 @@ pub const ContentVTable = struct {
     fetch_save: ?*const fn (alloc: std.mem.Allocator, dht_key: []const u8, hash_hex: []const u8) i32 = null,
     /// content_cache_check: 本地缓存里是否有这个 hash
     cache_check: ?*const fn (hash_hex: []const u8) i32 = null,
-    /// content_cache_save: 把 bytes 写入本地缓存 wasm-cache/<hex>.wasm。返回 1=成功
-    cache_save: ?*const fn (hash_hex: []const u8, bytes: []const u8) i32 = null,
     /// content_cache_list: 列出 wasm-cache 目录下所有 .wasm 文件，写入 buf 为 JSON 数组。返回写入字节数
     cache_list: ?*const fn (buf: []u8) i32 = null,
     /// content_cache_clear: 清空 wasm-cache 目录。返回 1=成功

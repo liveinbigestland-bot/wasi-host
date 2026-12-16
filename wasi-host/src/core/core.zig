@@ -25,7 +25,6 @@ const std = @import("std");
 // ============================================================================
 
 extern fn env_now_ms() i64;
-extern fn env_sleep_ms(ms: i32) void;
 extern fn env_log(level: i32, msg_off: i32, msg_len: i32) void;
 
 extern fn plugin_spawn(name_off: i32, name_len: i32, cfg_off: i32, cfg_len: i32, bytes_off: i32, bytes_len: i32) i32;
@@ -55,7 +54,6 @@ extern fn content_publish(key_off: i32, key_len: i32, val_off: i32, val_len: i32
 extern fn content_fetch(key_off: i32, key_len: i32, buf_off: i32, buf_cap: i32) i32;
 extern fn content_fetch_save(key_off: i32, key_len: i32, hex_off: i32, hex_len: i32) i32;
 extern fn content_cache_check(hex_off: i32, hex_len: i32) i32;
-extern fn content_cache_save(hex_off: i32, hex_len: i32, bytes_off: i32, bytes_len: i32) i32;
 extern fn content_cache_list(buf_off: i32, buf_cap: i32) i32;
 extern fn content_cache_clear() i32;
 
@@ -75,7 +73,7 @@ var g_tick_count: u64 = 0;
 var g_last_tick_ms: i64 = 0;
 var g_hotreload_triggered: bool = false; // 防止重复触发热加载
 var g_reload_hex_index: u32 = 0; // registry 遍历下标
-var g_event_count: u64 = 0; // pollPM 检测到的状态变化总数（Phase 35 起；原 on_event 计数）
+var g_state_change_count: u64 = 0; // pollPM 检测到的状态变化总数；metrics 沿用 "events" 键保持兼容
 var g_respawn_total: u32 = 0; // 累计 respawn 次数
 var g_unload_total: u32 = 0; // 累计 unload 次数
 var g_last_heartbeat_ms: i64 = 0; // Core 更新的心跳时间戳（原生壳可以读）
@@ -309,9 +307,9 @@ fn emitCmd(cmd_json: []const u8) void {
 fn formatMetrics(buf: []u8) i32 {
     const now_ms = env_now_ms();
     const n = std.fmt.bufPrint(buf, "{{\"tick_count\":{d},\"events\":{d},\"respawns\":{d},\"unloads\":{d},\"last_heartbeat\":{d},\"now\":{d},\"local_plugins\":{d},\"publish_plugins\":{d},\"peer_ids\":{d},\"discover_running\":{},\"hotreload_done\":{}}}", .{
-        g_tick_count,        g_event_count,      g_respawn_total,       g_unload_total,
-        g_last_heartbeat_ms, now_ms,             g_local_plugin_count,  g_publish_count,
-        g_peer_id_count,     g_discover_running, g_hotreload_triggered,
+        g_tick_count,        g_state_change_count, g_respawn_total,       g_unload_total,
+        g_last_heartbeat_ms, now_ms,               g_local_plugin_count,  g_publish_count,
+        g_peer_id_count,     g_discover_running,   g_hotreload_triggered,
     }) catch return -1;
     return @intCast(n.len);
 }
@@ -2062,7 +2060,7 @@ fn pollPM() void {
 
         if (is_new or changed) {
             g_seen_states[handle] = state_code;
-            if (changed) g_event_count += 1; // Phase 35: 统计 pollPM 检测到的状态变化（原 on_event 计数）
+            if (changed) g_state_change_count += 1; // Phase 35: 统计 pollPM 检测到的状态变化（原 on_event 计数）
             if (state_code >= 4) {
                 // 构造简化 payload — autoUnload/smartHandleEvent 接受
                 var payload: [128]u8 = undefined;

@@ -4,9 +4,8 @@ const std = @import("std");
 ///
 /// 设计要点：
 /// - 每个插件分配一个句柄和 ControlBlock，记录常驻注册表直至进程退出。
-/// - worker 线程在 m3_Call 前后绑定 tls_control；wasm3 的 m3_Yield
-///   （函数调用边界）与 m3_ControlCheck（向后跳转边）在指令边界检查信号，
-///   因此纯 CPU 死循环也可在回边被即时拦下，无需 detach/泄漏。
+/// - 当前启动路径为 launcher → main.zig dynamicLaunch/launchPlugin → wasmtime。
+///   控制块记录取消/暂停请求，fuel 做粗粒度熔断；阻塞调用返回后按信号回写状态。
 /// - 一个看门狗线程统一执行所有插件的 timeout_ms。
 pub const State = enum {
     starting,
@@ -411,7 +410,7 @@ pub const Manager = struct {
     }
 };
 
-// ── wasm3 解释器控制钩子 ─────────────────────────────────────────
+// ── 旧 wasm3 控制钩子（兼容保留；当前 wasmtime 路径不调用） ────────
 
 /// 当前线程正在执行的插件控制块（worker 进入 m3_Call 前设置）
 pub threadlocal var tls_control: ?*ControlBlock = null;

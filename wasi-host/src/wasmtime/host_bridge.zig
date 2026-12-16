@@ -283,12 +283,6 @@ fn coreEnvNowMs(_: ?*anyopaque, _: ?*h.c.wasmtime_caller_t, _: [*c]const h.c.was
     return null;
 }
 
-fn coreEnvSleepMs(_: ?*anyopaque, _: ?*h.c.wasmtime_caller_t, args: [*c]const h.c.wasmtime_val_t, _: usize, _: [*c]h.c.wasmtime_val_t, _: usize) callconv(.C) ?*h.Trap {
-    const ms: u64 = @intCast(@as(u32, @intCast(args[0].of.i32)));
-    std.time.sleep(ms * 1_000_000);
-    return null;
-}
-
 fn coreEnvLog(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]const h.c.wasmtime_val_t, _: usize, _: [*c]h.c.wasmtime_val_t, _: usize) callconv(.C) ?*h.Trap {
     const level: u32 = @intCast(@as(i32, @intCast(args[0].of.i32)));
     const msg_ptr: u32 = @intCast(@as(i32, @intCast(args[1].of.i32)));
@@ -684,21 +678,6 @@ fn coreContentCacheCheck(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: 
     return null;
 }
 
-fn coreContentCacheSave(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]const h.c.wasmtime_val_t, _: usize, results: [*c]h.c.wasmtime_val_t, _: usize) callconv(.C) ?*h.Trap {
-    const hash_ptr: u32 = @intCast(args[0].of.i32);
-    const hash_len: u32 = @intCast(args[1].of.i32);
-    const bytes_ptr: u32 = @intCast(args[2].of.i32);
-    const bytes_len: u32 = @intCast(args[3].of.i32);
-    const bridge = getBridgeCtx(caller) orelse {
-        results[0].of.i32 = 0;
-        return null;
-    };
-    const hash = readWasmMem(caller, hash_ptr, hash_len);
-    const bytes = readWasmMem(caller, bytes_ptr, bytes_len);
-    results[0].of.i32 = if (bridge.content.cache_save) |cb| cb(hash, bytes) else 0;
-    return null;
-}
-
 fn coreContentFetchSave(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]const h.c.wasmtime_val_t, _: usize, results: [*c]h.c.wasmtime_val_t, _: usize) callconv(.C) ?*h.Trap {
     const key_ptr: u32 = @intCast(args[0].of.i32);
     const key_len: u32 = @intCast(args[1].of.i32);
@@ -754,18 +733,6 @@ pub fn registerCoreHostFuncs(linker: *h.Linker) void {
         _ = h.c.wasmtime_linker_define_func(linker, "env", 3, "env_now_ms", 10, ty, @ptrCast(&coreEnvNowMs), null, null);
         h.c.wasm_functype_delete(ty);
     }
-    // env_sleep_ms(ms: u32) → void
-    {
-        var p: h.c.wasm_valtype_vec_t = undefined;
-        var r: h.c.wasm_valtype_vec_t = undefined;
-        const vt = h.c.wasm_valtype_new(h.c.WASMTIME_I32) orelse @panic("vt");
-        const arr = [_]*h.c.wasm_valtype_t{vt};
-        h.c.wasm_valtype_vec_new(&p, 1, &arr[0]);
-        h.c.wasm_valtype_vec_new_empty(&r);
-        const ty = h.c.wasm_functype_new(&p, &r) orelse @panic("ft");
-        _ = h.c.wasmtime_linker_define_func(linker, "env", 3, "env_sleep_ms", 13, ty, @ptrCast(&coreEnvSleepMs), null, null);
-        h.c.wasm_functype_delete(ty);
-    }
     // env_log(level: u32, msg_ptr: i32, msg_len: u32) → void
     {
         var p: h.c.wasm_valtype_vec_t = undefined;
@@ -813,7 +780,6 @@ pub fn registerCoreHostFuncs(linker: *h.Linker) void {
     register1R(linker, "env", "content_fetch", @ptrCast(&coreContentFetch), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "content_fetch_save", @ptrCast(&coreContentFetchSave), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "content_cache_check", @ptrCast(&coreContentCacheCheck), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
-    register1R(linker, "env", "content_cache_save", @ptrCast(&coreContentCacheSave), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "content_cache_list", @ptrCast(&coreContentCacheList), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "content_cache_clear", @ptrCast(&coreContentCacheClear), &.{}, h.c.WASMTIME_I32);
 }
