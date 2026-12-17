@@ -1,6 +1,6 @@
 ---
 name: wasi-host-safe-rollout
-description: Deploy wasi-host, p2pd, and core.wasm with backup, health checks, and rollback. Use for staged Linux node rollout or DHT Get verification. Do not use for unrelated SSH tasks.
+description: Deploy wasi-host, run one-click DHT network health checks, and roll back safely. Use for staged Linux rollout, real Get verification, or full-ring connectivity tests. Do not use for unrelated SSH tasks.
 ---
 
 # WASI Host Safe Rollout
@@ -61,6 +61,20 @@ Confirm these paths and the process command line before changing anything. Prese
 11. On failure, capture recent logs, stop the new processes, restore all three backups, start the previous version, and verify its status. Do not continue to another node.
 
 Use `scripts/remote_rollout.py` for the remote stop/install/start/health/rollback sequence. Run it once per node with explicit artifact paths and expected hashes. The helper defaults to a dry run; `--apply` authorizes replacement and restart.
+
+## One-click network health check
+
+Run from `D:\claudework\wasi-host` so the script can reuse `deploy.py` without copying credentials:
+
+```powershell
+python D:\claudework\.trae\skills\wasi-host-safe-rollout\scripts\network_health.py
+```
+
+The default check is read-only and covers node59, node60, 外2, and the local seed: TCP 20808, UDP `node_status`, routing count, three concurrent missing-key Gets, and a status request 150 ms later. It also reports new fatal log lines and new inconclusive Get warnings. Use `--json` for machine-readable output, `--nodes "node59,node60"` to limit scope, or `--no-seed` to exclude the local process. Fewer than two routing peers is a warning by default; adjust this with `--min-routing-peers`.
+
+For real bidirectional content verification, add `--write-test`. This writes two fresh `netcheck-health-write-*` records through node60 and 外2 when available, then reads each record from every selected node and requires the exact value. These records cannot currently be deleted through a control command; warn the user before running this mode and retain the keys in the report.
+
+Exit codes: `0` pass, `2` degraded such as `RemoteUnavailable`, slow Gets, or low routing count, and `1` hard failure such as unreachable TCP, sidecar not ready, RPC/transport failure, value mismatch, or new fatal logs. Do not interpret exit 2 as a conclusive missing record. The seed is reached through a local UDP control socket and `--seed-host` only for its external TCP probe.
 
 ## Real Get verification
 
