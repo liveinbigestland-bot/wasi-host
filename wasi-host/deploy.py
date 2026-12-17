@@ -28,7 +28,22 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import paramiko
 
+import json
+
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# ── 敏感凭据：从 deploy_secrets.json 加载（gitignored） ────────────────
+def _load_secrets():
+    """外部注入凭据，避免明文进 git。找不到就静默跳过（CI/只读环境）。"""
+    secrets_path = os.path.join(PROJECT_DIR, "deploy_secrets.json")
+    try:
+        with open(secrets_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+    return {k: v for k, v in data.items() if not k.startswith("_")}
+
+_SECRETS = _load_secrets()
 
 BINARIES = {
     "arm": os.path.join(PROJECT_DIR, "zig-out-arm", "bin", "wasi-host"),
@@ -50,7 +65,7 @@ MACHINES = [
         "host": "170.106.170.85",
         "port": 22,
         "user": "ubuntu",
-        "password": "A?G|4Ed7a#3sHPb",
+        "password": _SECRETS.get("外2"),
         "arch": "x86_64",
         "remote_bin": "/home/ubuntu/wasi-host",
         "config": os.path.join(PROJECT_DIR, "config-ext-node2.json"),
@@ -62,7 +77,7 @@ MACHINES = [
         "host": "ssh-metaai.alwaysdata.net",
         "port": 22,
         "user": "metaai",
-        "password": "1qaz@WSXasdfasdf",
+        "password": _SECRETS.get("ext"),
         "arch": "x86_64",
         "remote_bin": "/home/metaai/wasi-host",
         "config": os.path.join(PROJECT_DIR, "config-ext-server.json"),
@@ -74,7 +89,7 @@ MACHINES = [
         "host": "192.168.2.57",
         "port": 22,
         "user": "root",
-        "password": "ecoo1234",
+        "password": _SECRETS.get("node59"),
         "arch": "arm",
         "remote_bin": "/root/wasi-host",
         "config": os.path.join(PROJECT_DIR, "config-lan-node59.json"),
@@ -86,7 +101,7 @@ MACHINES = [
         "host": "192.168.2.58",
         "port": 22,
         "user": "root",
-        "password": "ecoo1234",
+        "password": _SECRETS.get("node60"),
         "arch": "arm",
         "remote_bin": "/root/wasi-host",
         "config": os.path.join(PROJECT_DIR, "config-lan-node60.json"),

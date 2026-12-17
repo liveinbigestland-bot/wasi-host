@@ -34,6 +34,9 @@ wasi-host/plug/*.wasm
 # Key material (sensitive)
 p2p_key*.bin
 
+# Deployment secrets (never commit SSH passwords / API keys)
+deploy_secrets.json
+
 # Planning files (development only)
 .planning/
 
