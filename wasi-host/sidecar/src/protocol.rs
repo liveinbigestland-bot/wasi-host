@@ -70,4 +70,40 @@ mod tests {
         let back: DhtRequest = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(req, back);
     }
+
+    #[test]
+    fn put_record_json_supports_legacy_and_preserves_signature_fields() {
+        let legacy_json = serde_json::json!({
+            "method": "Put",
+            "params": {
+                "record": {
+                    "key": "old", "value": "v", "owner": "lan-test",
+                    "permission": 2, "version": 1, "timestamp": 1
+                },
+                "replicated": true
+            }
+        });
+        let request: DhtRequest = serde_json::from_value(legacy_json).unwrap();
+        let DhtRequest::Put { record, .. } = request else {
+            panic!("expected Put");
+        };
+        assert!(record.is_legacy());
+
+        let identity = crate::identity::Identity::from_seed(&[7; 32]).unwrap();
+        let mut signed = record;
+        signed.key = "new".into();
+        signed.sign(&identity).unwrap();
+        let request = DhtRequest::Put { record: signed.clone(), replicated: true };
+        let bytes = serde_json::to_vec(&request).unwrap();
+        let back: DhtRequest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(request, back);
+        assert!(!back_record_signature(&back).is_empty());
+    }
+
+    fn back_record_signature(request: &DhtRequest) -> &str {
+        match request {
+            DhtRequest::Put { record, .. } => &record.signature,
+            DhtRequest::Get { .. } => panic!("expected Put"),
+        }
+    }
 }

@@ -27,7 +27,8 @@ impl Identity {
                 // Simplest: generate a new keypair and use its raw secret key bytes.
                 let kp = Keypair::generate_ed25519();
                 // ed25519 keypair stores 32-byte secret seed + 32-byte public key
-                let seed_bytes: [u8; 32] = kp.try_into_ed25519()
+                let seed_bytes: [u8; 32] = kp
+                    .try_into_ed25519()
                     .expect("generated Ed25519 keypair")
                     .to_bytes()[..32] // first 32 bytes = raw seed
                     .try_into()
@@ -43,7 +44,10 @@ impl Identity {
                 tracing::info!(path = %path.display(), "generated new Ed25519 identity");
                 seed_bytes.to_vec()
             }
-            Err(e) => return Err(e).with_context(|| format!("read Ed25519 identity {}", path.display()))?,
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("read Ed25519 identity {}", path.display()))?;
+            }
         };
         Self::from_seed(&bytes)
     }
@@ -54,20 +58,24 @@ impl Identity {
         }
         let mut seed = [0_u8; 32];
         seed.copy_from_slice(bytes);
-        let keypair = Keypair::ed25519_from_bytes(&mut seed)
-            .context("invalid Ed25519 secret seed")?;
+        let keypair =
+            Keypair::ed25519_from_bytes(&mut seed).context("invalid Ed25519 secret seed")?;
         let public = keypair
             .public()
             .try_into_ed25519()
             .expect("Ed25519 keypair has an Ed25519 public key");
         let public_bytes = public.to_bytes();
-        let digest = Sha256::digest(public_bytes);
         Ok(Self {
             keypair,
             public_key_hex: hex::encode(public_bytes),
-            management_id: hex::encode(&digest[..20]),
+            management_id: management_id_from_public_bytes(&public_bytes),
         })
     }
+}
+
+pub fn management_id_from_public_bytes(public_key: &[u8; 32]) -> String {
+    let digest = Sha256::digest(public_key);
+    hex::encode(&digest[..20])
 }
 
 #[cfg(test)]

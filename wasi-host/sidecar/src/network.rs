@@ -546,13 +546,12 @@ impl Node {
         let value = request.params.get("value").and_then(|v| v.as_str())
             .ok_or_else(|| RpcError::invalid("missing value"))?
             .to_string();
-        let owner = request.params.get("owner").and_then(|v| v.as_str())
-            .unwrap_or(self.identity.management_id.as_str())
-            .to_string();
+        // `owner` from the host/Core is not an identity assertion. Every
+        // local write is owned by this sidecar and signed with its key.
         let permission = request.params.get("permission").and_then(|v| v.as_u64())
             .map(|v| v as u8).unwrap_or(0);
 
-        let record = match self.store.put_local(key.clone(), value, owner, permission) {
+        let record = match self.store.put_local(&self.identity, key.clone(), value, permission) {
             Ok(r) => r,
             Err(e) => return Err(RpcError::internal(e.to_string())),
         };
@@ -747,6 +746,7 @@ impl Node {
                 }
                 Message::Response { request_id, response } => {
                     let Some((host_id, remote)) = self.outgoing_rpcs.remove(&request_id) else { return };
+                    let response = self.authorize_remote_found(host_id, &remote, response);
                     let pending = match self.pending_requests.get_mut(&host_id) {
                         Some(p) => p,
                         None => return,
@@ -771,13 +771,49 @@ impl Node {
         }
     }
 
+    fn authorize_remote_found(
+        &self,
+        host_id: u64,
+        remote: &PeerId,
+        response: DhtResponse,
+    ) -> DhtResponse {
+        let expected_key = match self.pending_requests.get(&host_id).map(|pending| &pending.kind) {
+            Some(PendingKind::Get { key, .. }) => Some(key.clone()),
+            _ => None,
+        };
+        let Some(expected_key) = expected_key else {
+            return response;
+        };
+        let DhtResponse::Found { record } = &response else {
+            return response;
+        };
+        match self.store.validate_found(record, &expected_key) {
+            Ok(()) => response,
+            Err(error) => {
+                tracing::warn!(
+                    host_request_id = host_id,
+                    peer = %remote,
+                    key = %expected_key,
+                    %error,
+                    "rejected invalid remote Found record"
+                );
+                DhtResponse::Internal { message: "invalid signed record".into() }
+            }
+        }
+    }
+
     fn handle_inbound_dht(
         &mut self,
         peer: PeerId,
         request: DhtRequest,
         channel: request_response::ResponseChannel<DhtResponse>,
     ) {
-        let response = match request {
+        let response = self.classify_inbound_dht(peer, request);
+        let _ = self.swarm.behaviour_mut().dht.send_response(channel, response);
+    }
+
+    fn classify_inbound_dht(&mut self, peer: PeerId, request: DhtRequest) -> DhtResponse {
+        match request {
             DhtRequest::Get { key, key_hash: received_hash } => {
                 let local_hash = protocol::key_hash(&key);
                 if local_hash != received_hash {
@@ -795,28 +831,29 @@ impl Node {
                     }
                 }
             }
-            DhtRequest::Put { record, replicated } => {
-                if !replicated {
-                    if record.owner != self.identity.management_id {
+            DhtRequest::Put { record, replicated: _ } => {
+                // `replicated` is only a compatibility marker, never an
+                // authorization bit. Every Put must carry a valid signature
+                // and preserve the owner of an existing key.
+                let key = record.key.clone();
+                match self.store.apply_replica(record) {
+                    Ok(crate::store::ApplyOutcome::Inserted) => DhtResponse::Accepted { outcome: "inserted".into(), new_version: None },
+                    Ok(crate::store::ApplyOutcome::Updated) => DhtResponse::Accepted { outcome: "updated".into(), new_version: None },
+                    Ok(crate::store::ApplyOutcome::Duplicate) => DhtResponse::Accepted { outcome: "duplicate".into(), new_version: None },
+                    Ok(crate::store::ApplyOutcome::Stale) => DhtResponse::Accepted { outcome: "stale".into(), new_version: None },
+                    Err(error @ (crate::store::StoreError::InvalidSignature
+                    | crate::store::StoreError::InvalidPublicKey
+                    | crate::store::StoreError::OwnerMismatch
+                    | crate::store::StoreError::OwnerConflict
+                    | crate::store::StoreError::LegacyRecord
+                    | crate::store::StoreError::LegacyConflict)) => {
+                        tracing::warn!(peer = %peer, key = %key, %error, "rejected unauthorized DHT Put");
                         DhtResponse::Forbidden
-                    } else {
-                        match self.store.put_local(record.key.clone(), record.value.clone(), record.owner.clone(), record.permission) {
-                            Ok(r) => DhtResponse::Accepted { outcome: "inserted".into(), new_version: Some(r.version) },
-                            Err(e) => DhtResponse::Internal { message: e.to_string() },
-                        }
                     }
-                } else {
-                    match self.store.apply_replica(record) {
-                        Ok(crate::store::ApplyOutcome::Inserted) => DhtResponse::Accepted { outcome: "inserted".into(), new_version: None },
-                        Ok(crate::store::ApplyOutcome::Updated) => DhtResponse::Accepted { outcome: "updated".into(), new_version: None },
-                        Ok(crate::store::ApplyOutcome::Duplicate) => DhtResponse::Accepted { outcome: "duplicate".into(), new_version: None },
-                        Ok(crate::store::ApplyOutcome::Stale) => DhtResponse::Accepted { outcome: "stale".into(), new_version: None },
-                        Err(e) => DhtResponse::Internal { message: e.to_string() },
-                    }
+                    Err(e) => DhtResponse::Internal { message: e.to_string() },
                 }
             }
-        };
-        let _ = self.swarm.behaviour_mut().dht.send_response(channel, response);
+        }
     }
 
     fn try_complete_pending(&mut self, host_id: u64) {
@@ -1111,6 +1148,7 @@ fn evaluate_get_results(
     lookup_pending: bool,
 ) -> GetEvaluation {
     let mut found: Option<crate::store::Record> = None;
+    let mut found_owners = HashSet::new();
     let mut forbidden = false;
     let mut failed = 0_usize;
     let mut not_found = 0_usize;
@@ -1119,6 +1157,7 @@ fn evaluate_get_results(
     for (_peer, result) in results {
         match result {
             Ok(DhtResponse::Found { record }) => {
+                found_owners.insert(record.owner.as_str());
                 if found.as_ref().is_none_or(|current| record.version > current.version) {
                     found = Some(record.clone());
                 }
@@ -1132,6 +1171,15 @@ fn evaluate_get_results(
             Ok(_) => failed += 1,
             Err(_) => failed += 1,
         }
+    }
+
+    if let Some(local_record) = local {
+        found_owners.insert(local_record.owner.as_str());
+    }
+    if found_owners.len() > 1 {
+        return GetEvaluation::Incomplete {
+            reason: "conflicting signed owners for the same key; no version selected".to_string(),
+        };
     }
 
     if let Some(remote) = found {
@@ -1219,6 +1267,8 @@ mod tests {
             },
             std::path::Path::new("."),
         ).expect("test config");
+        let mut config = config;
+        config.data_dir = std::path::PathBuf::new();
         let identity = Identity::from_seed(&[7_u8; 32]).expect("test identity");
         Node::new(config, identity, 1).expect("test node")
     }
@@ -1239,6 +1289,8 @@ mod tests {
             },
             std::path::Path::new("."),
         ).expect("test config");
+        let mut config = config;
+        config.data_dir = std::path::PathBuf::new();
         let identity = Identity::from_seed(&[seed; 32]).expect("test identity");
         Node::new(config, identity, 1).expect("test node")
     }
@@ -1255,6 +1307,8 @@ mod tests {
             permission,
             version,
             timestamp: 0,
+            public_key: String::new(),
+            signature: String::new(),
         }
     }
 
@@ -1262,6 +1316,145 @@ mod tests {
         response: DhtResponse,
     ) -> Vec<(PeerId, Result<DhtResponse, String>)> {
         vec![(PeerId::random(), Ok(response))]
+    }
+
+    fn signed_record(node: &Node, key: &str, value: &str, version: u64, timestamp: i64) -> crate::store::Record {
+        let mut record = crate::store::Record {
+            key: key.into(),
+            value: value.into(),
+            owner: String::new(),
+            permission: 2,
+            version,
+            timestamp,
+            public_key: String::new(),
+            signature: String::new(),
+        };
+        record.sign(&node.identity).unwrap();
+        record
+    }
+
+    fn insert_get_pending(node: &mut Node, host_id: u64, key: &str) {
+        node.pending_requests.insert(host_id, PendingRequest {
+            host_id,
+            started_at: std::time::Instant::now(),
+            deadline_ms: 10_000,
+            sent: HashSet::new(),
+            results: Vec::new(),
+            first_found_at: None,
+            partial_not_found: None,
+            kind: PendingKind::Get { key: key.into(), local: None },
+        });
+    }
+
+    #[tokio::test]
+    async fn inbound_put_never_trusts_replicated_flag_or_host_owner() {
+        let mut node = test_node();
+        let peer = PeerId::random();
+        let identity = node.identity.clone();
+        let mut forged = signed_record(&node, "k", "v1", 1, 1);
+        forged.owner = "lan-test".into();
+        let response = node.classify_inbound_dht(peer, DhtRequest::Put {
+            record: forged.clone(), replicated: true,
+        });
+        assert!(matches!(response, DhtResponse::Forbidden));
+        assert!(node.store.get("k").is_none());
+
+        forged.owner = identity.management_id.clone();
+        forged.sign(&identity).unwrap();
+        let response = node.classify_inbound_dht(peer, DhtRequest::Put {
+            record: forged, replicated: true,
+        });
+        assert!(matches!(response, DhtResponse::Accepted { .. }));
+        assert_eq!(node.store.get("k").unwrap().owner, identity.management_id);
+
+        let other = Identity::from_seed(&[99; 32]).unwrap();
+        let mut owner_conflict = signed_record(&node, "k", "attacker", 100, 100);
+        owner_conflict.sign(&other).unwrap();
+        let response = node.classify_inbound_dht(peer, DhtRequest::Put {
+            record: owner_conflict, replicated: true,
+        });
+        assert!(matches!(response, DhtResponse::Forbidden));
+        assert_eq!(node.store.get("k").unwrap().value, "v1");
+    }
+
+    #[tokio::test]
+    async fn host_put_ignores_self_asserted_owner() {
+        let mut node = test_node();
+        let request = HostRequest {
+            v: 1,
+            epoch: 1,
+            id: 77,
+            method: "put".into(),
+            params: serde_json::json!({
+                "key": "host-key", "value": "v", "owner": "lan-test", "permission": 2
+            }),
+            deadline_ms: 10_000,
+        };
+        let response = node.handle_put_host(77, &request).unwrap();
+        assert_eq!(response["accepted"], true);
+        let record = node.store.get("host-key").unwrap();
+        assert_eq!(record.owner, node.identity.management_id);
+        assert_ne!(record.owner, "lan-test");
+        record.authenticate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_found_requires_signature_and_matching_key() {
+        let mut node = test_node();
+        insert_get_pending(&mut node, 5, "wanted");
+        let peer = PeerId::random();
+
+        let unsigned = record("wanted", 1, 2);
+        let response = node.authorize_remote_found(
+            5, &peer, DhtResponse::Found { record: unsigned },
+        );
+        assert!(matches!(response, DhtResponse::Internal { .. }));
+
+        let wrong_key = signed_record(&node, "other", "v", 1, 1);
+        let response = node.authorize_remote_found(
+            5, &peer, DhtResponse::Found { record: wrong_key },
+        );
+        assert!(matches!(response, DhtResponse::Internal { .. }));
+
+        let valid = signed_record(&node, "wanted", "v", 1, 1);
+        let response = node.authorize_remote_found(
+            5, &peer, DhtResponse::Found { record: valid.clone() },
+        );
+        assert_eq!(response, DhtResponse::Found { record: valid });
+
+        node.store.put_local(
+            &node.identity, "wanted".into(), "local".into(), 2,
+        ).unwrap();
+        let local = node.store.get("wanted").unwrap();
+        let other = Identity::from_seed(&[88; 32]).unwrap();
+        let mut conflicting = signed_record(&node, "wanted", "other-owner", 100, 100);
+        conflicting.sign(&other).unwrap();
+        let evaluation = evaluate_get_results(
+            "wanted", Some(local), &result(DhtResponse::Found { record: conflicting }),
+            1, 1, false, false,
+        );
+        assert!(matches!(evaluation, GetEvaluation::Incomplete { .. }));
+    }
+
+    #[tokio::test]
+    async fn get_with_conflicting_signed_owners_does_not_pick_highest_version() {
+        let alice = Identity::from_seed(&[7; 32]).unwrap();
+        let bob = Identity::from_seed(&[8; 32]).unwrap();
+        let mut a = signed_record(&test_node(), "k", "alice", 1, 1);
+        a.sign(&alice).unwrap();
+        let mut b = signed_record(&test_node(), "k", "bob", 100, 100);
+        b.sign(&bob).unwrap();
+        a.authenticate().unwrap();
+        b.authenticate().unwrap();
+        let evaluation = evaluate_get_results(
+            "k", None,
+            &[
+                (PeerId::random(), Ok(DhtResponse::Found { record: a })),
+                (PeerId::random(), Ok(DhtResponse::Found { record: b })),
+            ],
+            2, 2, false, false,
+        );
+        assert!(matches!(evaluation, GetEvaluation::Incomplete { .. }));
     }
 
     #[test]
