@@ -65,6 +65,9 @@ pub const CoreInstance = struct {
         const store = h.c.wasmtime_store_new(engine, @ptrCast(bridge_ctx), null) orelse return error.StoreNew;
         const ctx = h.c.wasmtime_store_context(store) orelse unreachable;
 
+        // Core 宿主实例内存上限：256 MiB（Core 是控制平面，需要足够的 scratch + heap）
+        h.c.wasmtime_store_limiter(store, 256 * 1024 * 1024, -1, -1, -1, -1);
+
         const fuel_err = h.c.wasmtime_context_set_fuel(ctx, 1_000_000_000);
         _ = fuel_err;
 

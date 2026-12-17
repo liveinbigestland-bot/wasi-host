@@ -1,8 +1,7 @@
 /// Chord 后端对 Discovery 接口的实现（Phase 1 适配器）。
 ///
 /// 不持有资源、不改变行为：所有方法委托给现有 ChordNode。
-/// dhtGet / dhtPut 的本地快路径逻辑逐字复刻自 p2p_bindings.zig，
-/// 以保证迁移后行为完全一致。
+/// dhtGet / dhtPut 的本地快路径逻辑内联实现 —— 查权限、本地写 store、入复制队列。
 ///
 /// 用法（main.zig 组合根）：
 ///   var disc = Discovery{ .ctx = @ptrCast(&chord), .vtable = &vtable };
@@ -54,8 +53,8 @@ fn locateKeyFn(ctx: *anyopaque, key_id: NodeId) anyerror!NodeAddr {
     return cast(ctx).locateKey(key_id);
 }
 
-/// 复刻 p2p_bindings.host_dht_get：本地命中查权限（public_read/group 才可见），
-/// 否则远程 RPC。返回切片由 alloc 拥有，调用方释放。
+/// 本地命中查权限（public_read/group 才可见），否则远程 RPC。
+/// 返回切片由 alloc 拥有，调用方释放。
 fn dhtGetFn(ctx: *anyopaque, alloc: std.mem.Allocator, key_id: NodeId, key: []const u8) anyerror!?DhtEntry {
     const node = cast(ctx);
     const target = node.routing.findSuccessor(key_id);
@@ -97,7 +96,7 @@ fn dhtGetFn(ctx: *anyopaque, alloc: std.mem.Allocator, key_id: NodeId, key: []co
     };
 }
 
-/// 复刻 p2p_bindings.host_dht_put：本地命中写 store + 入复制队列，否则远程 RPC。
+/// 本地命中写 store + 入复制队列，否则远程 RPC。
 fn dhtPutFn(
     ctx: *anyopaque,
     key_id: NodeId,

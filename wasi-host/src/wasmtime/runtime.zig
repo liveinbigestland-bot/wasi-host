@@ -6,7 +6,7 @@
 /// 每个插件实例独占一个 Store + Context，拥有独立的：
 ///   - WASI 文件系统视图（preopen dir 白名单）
 ///   - Fuel 配额（超时熔断）
-///   - 内存上限（通过 wasmtime config）
+///   - 内存上限（wasmtime_store_limiter）
 const std = @import("std");
 const builtin = @import("builtin");
 const h = @import("headers.zig");
@@ -92,6 +92,8 @@ pub const PluginInstance = struct {
         timeout_ms: u64 = 10_000,
         /// 显式 fuel 覆盖（0 = 按 timeout_ms 自动计算）
         fuel_override: u64 = 0,
+        /// 线性内存上限（KB），0 表示无限制。wasmtime_store_limiter 底层强制
+        memory_kb: u64 = 512,
         /// WASI preopen 目录（沙箱文件系统白名单）
         preopen_dirs: []const []const u8 = &.{},
         /// 继承宿主 stdin/stdout/stderr
@@ -106,6 +108,11 @@ pub const PluginInstance = struct {
         // Store + Context（注入 userdata）
         const store = h.c.wasmtime_store_new(engine, opts.store_userdata, null) orelse return error.StoreNew;
         const ctx = h.c.wasmtime_store_context(store) orelse return error.StoreNew;
+
+        // 内存上限 — store_limiter：limit 每个 Store 的线性内存增长
+        // 负数 = 保留默认（不限制），0 = 视为不限制（用 -1）
+        const mem_limit: i64 = if (opts.memory_kb > 0) @as(i64, @intCast(opts.memory_kb)) * 1024 else -1;
+        h.c.wasmtime_store_limiter(store, mem_limit, -1, -1, -1, -1);
 
         // Fuel — 根据 timeout_ms 自动计算，或显式覆盖
         const fuel: u64 = if (opts.fuel_override > 0) opts.fuel_override

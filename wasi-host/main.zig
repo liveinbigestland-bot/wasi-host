@@ -9,7 +9,6 @@ const wasmtime_rt = @import("wasmtime");
 // wasm3 @cImport 已移除 —— Phase 1 用 wasmtime runtime 替代
 
 const p2p_config_mod = @import("src/p2p/config.zig");
-const p2p_bindings = @import("src/host/p2p_bindings.zig");
 const plugin_mod = @import("src/plugin/manager.zig");
 const content_mod = @import("src/plugin/content.zig");
 const discovery_mod = @import("src/p2p/discovery.zig");
@@ -826,6 +825,7 @@ fn launchPlugin(
     // Phase 2: store_userdata 注入 Discovery 指针，让 host func 能 DHT 访问
     const instance_opts = wasmtime_rt.PluginInstance.Options{
         .timeout_ms = cfg.timeout_ms,
+        .memory_kb = cfg.mem_kb,
         .inherit_stdio = true,
         .inherit_host = false,
         .store_userdata = if (g_disc) |*disc| @ptrCast(disc) else null,
