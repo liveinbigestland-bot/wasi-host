@@ -88,9 +88,10 @@ pub const PluginInstance = struct {
     entry_func: h.Func,
 
     pub const Options = struct {
-        /// Fuel 配额（每个 WASM 指令消耗 ~1-3 fuel）
-        /// 100M fuel ≈ 10+ 秒 CPU 时间
-        fuel: u64 = 100_000_000,
+        /// 超时毫秒数；1ms ≈ 1M fuel（保守估计），0 表示不设 fuel 上限
+        timeout_ms: u64 = 10_000,
+        /// 显式 fuel 覆盖（0 = 按 timeout_ms 自动计算）
+        fuel_override: u64 = 0,
         /// WASI preopen 目录（沙箱文件系统白名单）
         preopen_dirs: []const []const u8 = &.{},
         /// 继承宿主 stdin/stdout/stderr
@@ -106,9 +107,12 @@ pub const PluginInstance = struct {
         const store = h.c.wasmtime_store_new(engine, opts.store_userdata, null) orelse return error.StoreNew;
         const ctx = h.c.wasmtime_store_context(store) orelse return error.StoreNew;
 
-        // Fuel
-        if (opts.fuel > 0) {
-            const fuel_err = h.c.wasmtime_context_set_fuel(ctx, opts.fuel);
+        // Fuel — 根据 timeout_ms 自动计算，或显式覆盖
+        const fuel: u64 = if (opts.fuel_override > 0) opts.fuel_override
+            else if (opts.timeout_ms == 0) 0
+            else opts.timeout_ms * 1_000_000; // 1ms ≈ 1M fuel（保守估计，1 fuel ≈ 1ns CPU 时间）
+        if (fuel > 0) {
+            const fuel_err = h.c.wasmtime_context_set_fuel(ctx, fuel);
             if (fuel_err != null) return error.FuelSet;
         }
 
@@ -200,18 +204,17 @@ pub const PluginInstance = struct {
     }
 
     /// 调用入口函数
-    /// WASM 正常执行完后，WASI cleanup 可能产生 error/trap，一律忽略
+    /// trap（含 fuel 耗尽）返回 error.Trap；host 函数未 stub 等内部错误忽略
     pub fn call(self: *PluginInstance) !void {
         var trap: ?*h.Trap = null;
         const err = h.c.wasmtime_func_call(self.ctx, &self.entry_func, null, 0, null, 0, &trap);
         if (err != null) {
-            // WASM 内部可能调用了未 stub 的 host func 并 recover，
-            // 或 WASI cleanup 问题。只要 WASM 打印了完成消息就算成功。
+            // WASM 内部可能调用了未 stub 的 host func 并 recover
             return;
         }
         if (trap != null) {
-            // WASI _exit / cleanup trap — 忽略
-            return;
+            // fuel 耗尽 / OOB / 非法指令等 — 宿主可据此判定超时或崩溃
+            return error.Trap;
         }
     }
 

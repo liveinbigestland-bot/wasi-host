@@ -573,7 +573,7 @@ impl Node {
             kind: PendingKind::Put { record: record.clone() },
         });
 
-        Ok(json!({"accepted": true, "version": record.version, "owner": record.owner, "permission": record.permission}))
+        Ok(json!({"accepted_local": true, "version": record.version, "owner": record.owner, "permission": record.permission}))
     }
 
     pub fn store_count(&self) -> usize { self.store.count() }
@@ -920,14 +920,17 @@ impl Node {
                 evaluation.into_result()
             }
             PendingKind::Put { .. } => {
-                let any_ok = pending.results.iter().any(|(_, r)| matches!(r, Ok(DhtResponse::Accepted { .. })));
-                if any_ok {
-                    Ok(json!({"accepted": true, "replicated": true}))
-                } else if pending.results.is_empty() {
-                    Err(RpcError::timeout())
-                } else {
-                    Ok(json!({"accepted": false, "replicated": false}))
-                }
+                let replicated_count = pending.results.iter()
+                    .filter(|(_, r)| matches!(r, Ok(DhtResponse::Accepted { .. })))
+                    .count();
+                let total_sent = pending.sent.len();
+                let replicated = replicated_count > 0 && replicated_count >= total_sent.saturating_sub(1);
+                Ok(json!({
+                    "replicated_count": replicated_count,
+                    "total_sent": total_sent,
+                    "replicated": replicated,
+                    "diagnostic": if pending.results.is_empty() { "timeout" } else { "completed" },
+                }))
             }
         };
 
@@ -1391,7 +1394,7 @@ mod tests {
             deadline_ms: 10_000,
         };
         let response = node.handle_put_host(77, &request).unwrap();
-        assert_eq!(response["accepted"], true);
+        assert_eq!(response["accepted_local"], true);
         let record = node.store.get("host-key").unwrap();
         assert_eq!(record.owner, node.identity.management_id);
         assert_ne!(record.owner, "lan-test");

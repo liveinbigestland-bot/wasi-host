@@ -39,7 +39,7 @@ extern fn plugin_info(handle: i32, buf_off: i32, buf_cap: i32) i32;
 extern fn plugin_list_active(buf_off: i32, buf_cap: i32) i32;
 
 extern fn dht_get(key_off: i32, key_len: i32, buf_off: i32, buf_cap: i32) i32;
-extern fn dht_put(key_off: i32, key_len: i32, val_off: i32, val_len: i32, perm: i32) i32;
+extern fn dht_put(key_off: i32, key_len: i32, val_off: i32, val_len: i32, owner_off: i32, owner_len: i32, perm: i32) i32;
 extern fn dht_node_info(buf_off: i32, buf_cap: i32) i32;
 extern fn dht_sidecar_ready() i32;
 
@@ -591,7 +591,9 @@ export fn core_control(
             @intCast(key.len),
             @intCast(@intFromPtr(val.ptr)),
             @intCast(val.len),
-            3,
+            0,
+            0,
+            2,
         );
         return if (ok == 1) writeResp(resp, "{\"status\":\"ok\"}") else writeResp(resp, "{\"error\":\"put failed\"}");
     }
@@ -1631,7 +1633,7 @@ fn publishMyRegistry() u32 {
     const reg_json = reg_slice[0..reg_pos];
 
     // 3. 构建 registry key: registry/<peer_id>/plugins 或 fallback registry/plugins
-    var key_buf: [64]u8 = undefined;
+    var key_buf: [128]u8 = undefined;
     var key_pos: usize = 0;
     if (peer_id.len > 0 and "registry/".len + peer_id.len + "/plugins".len <= key_buf.len) {
         @memcpy(key_buf[key_pos..][0.."registry/".len], "registry/");
@@ -1649,7 +1651,7 @@ fn publishMyRegistry() u32 {
     // 4. publish per-peer key
     const key_off = scratchWrite(key_s) orelse return 0;
     const reg_off = scratchWrite(reg_json) orelse return 0;
-    const ok_per = dht_put(key_off, @intCast(key_s.len), reg_off, @intCast(reg_json.len), 3);
+    const ok_per = dht_put(key_off, @intCast(key_s.len), reg_off, @intCast(reg_json.len), 0, 0, 2);
     var msg: [80]u8 = undefined;
     if (ok_per == 1) {
         const m = std.fmt.bufPrint(&msg, "publish registry → {s} ({d}B, {d} plugins)", .{ key_s, reg_json.len, g_publish_count }) catch "";
@@ -1662,7 +1664,7 @@ fn publishMyRegistry() u32 {
     // 5. 兼容 fallback: 同时 publish 全局 registry/plugins
     if (key_pos != "registry/plugins".len or !std.mem.eql(u8, key_s, "registry/plugins")) {
         const key_fb_off = scratchWrite("registry/plugins") orelse return 0;
-        const ok_fb = dht_put(key_fb_off, @intCast("registry/plugins".len), reg_off, @intCast(reg_json.len), 3);
+        const ok_fb = dht_put(key_fb_off, @intCast("registry/plugins".len), reg_off, @intCast(reg_json.len), 0, 0, 2);
         if (ok_fb == 1) {
             log(LOG_INFO, "publish registry → registry/plugins (global fallback)");
         }

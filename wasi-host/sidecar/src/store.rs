@@ -154,6 +154,8 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("persistent store JSON failed: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("store quota exceeded: {0}")]
+    QuotaExceeded(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +181,10 @@ pub struct Store {
 }
 
 impl Store {
+    /// 最大记录条数（签名不可变记录，拒绝自动驱逐）
+    const MAX_RECORDS: usize = 1024;
+    /// 所有记录 key+value+owner+public_key 总字节数上限
+    const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
     pub fn load(data_dir: impl Into<PathBuf>, max_record_bytes: usize) -> Result<Self, StoreError> {
         let data_dir = data_dir.into();
         let mut store = Self {
@@ -253,6 +259,29 @@ impl Store {
         value: String,
         permission: u8,
     ) -> Result<Record, StoreError> {
+        // 配额检查（仅对新增记录；同 key 更新不额外占配额）
+        let is_new = !self.records.contains_key(&key);
+        if is_new {
+            if self.records.len() >= Self::MAX_RECORDS {
+                return Err(StoreError::QuotaExceeded(format!(
+                    "store at {} records (limit {})", self.records.len(), Self::MAX_RECORDS
+                )));
+            }
+        }
+        let new_bytes = key.len() + value.len() + identity.management_id.len() + identity.public_key_hex.len();
+        let current_total: usize = self.records.values()
+            .map(|r| r.key.len() + r.value.len() + r.owner.len() + r.public_key.len())
+            .sum();
+        let existing_bytes = self.records.get(&key)
+            .map(|r| r.key.len() + r.value.len() + r.owner.len() + r.public_key.len())
+            .unwrap_or(0);
+        if current_total - existing_bytes + new_bytes > Self::MAX_TOTAL_BYTES {
+            return Err(StoreError::QuotaExceeded(format!(
+                "store at {} bytes (limit {})",
+                current_total - existing_bytes + new_bytes,
+                Self::MAX_TOTAL_BYTES
+            )));
+        }
         if let Some(existing) = self.records.get(&key) {
             if existing.is_legacy() {
                 return Err(StoreError::LegacyConflict);
@@ -320,6 +349,26 @@ impl Store {
 
         let old_next = self.next_version;
         let had_previous = self.records.contains_key(&record.key);
+        // 配额检查
+        if !had_previous && self.records.len() >= Self::MAX_RECORDS {
+            return Err(StoreError::QuotaExceeded(format!(
+                "store at {} records (limit {})", self.records.len(), Self::MAX_RECORDS
+            )));
+        }
+        let new_bytes = record.key.len() + record.value.len() + record.owner.len() + record.public_key.len();
+        let current_total: usize = self.records.values()
+            .map(|r| r.key.len() + r.value.len() + r.owner.len() + r.public_key.len())
+            .sum();
+        let existing_bytes = self.records.get(&record.key)
+            .map(|r| r.key.len() + r.value.len() + r.owner.len() + r.public_key.len())
+            .unwrap_or(0);
+        if current_total - existing_bytes + new_bytes > Self::MAX_TOTAL_BYTES {
+            return Err(StoreError::QuotaExceeded(format!(
+                "store at {} bytes (limit {})",
+                current_total - existing_bytes + new_bytes,
+                Self::MAX_TOTAL_BYTES
+            )));
+        }
         let previous = self.records.insert(record.key.clone(), record.clone());
         self.next_version = self.next_version.max(record.version.saturating_add(1));
         if let Err(error) = self.flush() {

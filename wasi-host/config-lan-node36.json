@@ -1,0 +1,29 @@
+{
+  "p2p": {
+    "enabled": true,
+    "listen_addrs": [
+      "/ip4/0.0.0.0/tcp/20808"
+    ],
+    "external_addrs": [],
+    "bootstrap": [
+      "/ip4/170.106.170.85/tcp/20808/p2p/12D3KooWRWiM6RqzhbmSDrWdhKAHJqHZvsvGTrtKeYc76xGendbA"
+    ],
+    "key_file": "p2p_key_36_139_203_108.bin",
+    "data_dir": "p2p_data",
+    "run_duration_s": 2592000,
+    "control_host": "127.0.0.1",
+    "control_port": 20810,
+    "sidecar_path": "/root/wasi-host-p2pd",
+    "request_timeout_ms": 15000,
+    "max_frame_bytes": 1048576,
+    "max_record_bytes": 1048576,
+    "relay": {
+      "client": true,
+      "server": false,
+      "addresses": [
+        "/ip4/170.106.170.85/tcp/20808/p2p/12D3KooWRWiM6RqzhbmSDrWdhKAHJqHZvsvGTrtKeYc76xGendbA"
+      ]
+    }
+  },
+  "plugins": []
+}

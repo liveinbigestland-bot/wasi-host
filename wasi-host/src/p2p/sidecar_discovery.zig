@@ -89,7 +89,12 @@ const GetResult = struct {
 };
 
 const AcceptedResult = struct {
-    accepted: bool,
+    accepted: bool = false,
+    accepted_local: bool = false,
+    /// 最终本地落盘状态：优先 accepted_local（新版 sidecar），fallback 旧版 accepted 字段
+    pub fn localOk(self: @This()) bool {
+        return self.accepted_local or self.accepted;
+    }
 };
 
 const OkResult = struct {
@@ -1364,7 +1369,7 @@ fn dhtPutFn(ctx: *anyopaque, key: []const u8, value: []const u8, owner: []const 
     var arena = std.heap.ArenaAllocator.init(core.allocator);
     defer arena.deinit();
     const parsed = std.json.parseFromSlice(AcceptedResult, arena.allocator(), payload, .{ .ignore_unknown_fields = true }) catch return error.ProtocolError;
-    return parsed.value.accepted;
+    return parsed.value.localOk();
 }
 
 fn deinitFn(ctx: *anyopaque) void {

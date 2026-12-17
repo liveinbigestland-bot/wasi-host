@@ -825,7 +825,7 @@ fn launchPlugin(
     // ── wasmtime: Instantiate ──
     // Phase 2: store_userdata 注入 Discovery 指针，让 host func 能 DHT 访问
     const instance_opts = wasmtime_rt.PluginInstance.Options{
-        .fuel = 100_000_000,
+        .timeout_ms = cfg.timeout_ms,
         .inherit_stdio = true,
         .inherit_host = false,
         .store_userdata = if (g_disc) |*disc| @ptrCast(disc) else null,

@@ -763,7 +763,7 @@ pub fn registerCoreHostFuncs(linker: *h.Linker) void {
 
     // ── DHT namespace ──
     register1R(linker, "env", "dht_get", @ptrCast(&coreDhtGet), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
-    register1R(linker, "env", "dht_put", @ptrCast(&coreDhtPut), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
+    register1R(linker, "env", "dht_put", @ptrCast(&coreDhtPut), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register1R(linker, "env", "dht_node_info", @ptrCast(&coreDhtNodeInfo), &.{ h.c.WASMTIME_I32, h.c.WASMTIME_I32 }, h.c.WASMTIME_I32);
     register0R(linker, "env", "dht_sidecar_ready", @ptrCast(&coreDhtSidecarReady), h.c.WASMTIME_I32);
 

@@ -93,6 +93,18 @@ MACHINES = [
         "remote_config": "/root/config-lan-node60.json",
         "remote_log": "/root/test-remote-node60.log",
     },
+    {
+        "name": "node36",
+        "host": "36.139.203.108",
+        "port": 22,
+        "user": "root",
+        "key_filename": r"C:\Users\yello\.ssh\id_ed25519_36_139_203_108",
+        "arch": "x86_64",
+        "remote_bin": "/root/wasi-host",
+        "config": os.path.join(PROJECT_DIR, "config-lan-node36.json"),
+        "remote_config": "/root/config-lan-node36.json",
+        "remote_log": "/root/test-node36.log",
+    },
 ]
 
 
@@ -111,13 +123,17 @@ class RemoteNode:
     def connect(self, timeout=10):
         self.client = paramiko.SSHClient()
         self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        self.client.connect(
-            self.m["host"],
+        connect_kwargs = dict(
+            hostname=self.m["host"],
             port=self.m["port"],
             username=self.m["user"],
-            password=self.m["password"],
             timeout=timeout,
         )
+        if self.m.get("password"):
+            connect_kwargs["password"] = self.m["password"]
+        if self.m.get("key_filename"):
+            connect_kwargs["key_filename"] = self.m["key_filename"]
+        self.client.connect(**connect_kwargs)
 
     def close(self):
         if self.client:
