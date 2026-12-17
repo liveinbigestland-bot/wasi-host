@@ -53,6 +53,11 @@ pub struct P2PConfig {
     pub max_frame_bytes: u32,
     pub max_record_bytes: u32,
     pub relay: RelayConfig,
+    /// SOCKS5 proxy for outbound libp2p connections (dial).
+    /// Example: "socks5://127.0.0.1:1080"
+    /// None = direct TCP (default). Inbound listen_on is NOT affected.
+    #[serde(default)]
+    pub proxy_url: Option<String>,
 }
 
 impl Default for P2PConfig {
@@ -73,6 +78,7 @@ impl Default for P2PConfig {
             max_frame_bytes: MAX_IPC_FRAME_BYTES as u32,
             max_record_bytes: MAX_IPC_FRAME_BYTES as u32,
             relay: RelayConfig::default(),
+            proxy_url: None,
         }
     }
 }
@@ -96,6 +102,7 @@ pub struct Config {
     pub relay: RelayConfig,
     pub relay_addresses: Vec<PeerAddress>,
     pub get_partial_not_found_settle_ms: u64,
+    pub proxy_url: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +174,7 @@ impl Config {
             relay: raw.relay,
             relay_addresses,
             get_partial_not_found_settle_ms: raw.get_partial_not_found_settle_ms,
+            proxy_url: raw.proxy_url,
         })
     }
 }

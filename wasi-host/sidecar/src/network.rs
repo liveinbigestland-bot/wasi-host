@@ -4,23 +4,26 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
+use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use futures::StreamExt;
-use libp2p::core::transport::{DialOpts, ListenerId, OrTransport, TransportError, TransportEvent};
+use futures::{FutureExt, StreamExt};
+use libp2p::core::transport::{DialOpts, ListenerId, TransportError, TransportEvent};
 use libp2p::core::Transport;
 use libp2p::{
     PeerId, Swarm,
     autonat, dcutr, identify, kad, noise, ping,
     request_response, relay, tcp, websocket, yamux,
-    multiaddr::Multiaddr,
+    multiaddr::{Multiaddr, Protocol},
     identity::Keypair,
     swarm::{NetworkBehaviour, SwarmEvent},
 };
 use libp2p::swarm::Config as SwarmConfig;
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::config::Config;
 use crate::identity::Identity;
@@ -144,6 +147,164 @@ pub struct Node {
     local_interface_ips: HashSet<std::net::IpAddr>,
 }
 
+// —──── SOCKS5 Proxy TCP Transport ───────────────────────────────────────
+//
+// Outbound dial() goes through a configurable SOCKS5 proxy (e.g. sing-box
+// running locally on the same host). Inbound listen_on() is completely
+// unaffected — LAN nodes reserve relay on node36's EIP normally.
+
+use futures::io::{AsyncRead as FutAsyncRead, AsyncWrite as FutAsyncWrite};
+
+/// Composed futures-0.3 read+write trait, dyn-compatible.
+trait FutRW: FutAsyncRead + FutAsyncWrite {}
+impl<T: FutAsyncRead + FutAsyncWrite> FutRW for T {}
+
+/// Boxed trait object for any futures-0.3 AsyncRead+AsyncWrite stream.
+/// tokio-socks returns tokio streams; tokio_util::compat wraps them into this.
+type FutRWBox = Pin<Box<dyn FutRW + Send>>;
+
+#[derive(Debug, thiserror::Error)]
+enum ProxyTransportError {
+    #[error("SOCKS5 handshake failed: {0}")]
+    Socks(#[from] tokio_socks::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// TCP transport where outbound `dial()` is tunneled through a SOCKS5 proxy.
+/// `listen_on()` + `poll()` passthrough to the inner tcp transport (inbound untouched).
+///
+/// Output type `(FutRW, SocketAddr)` is a unified trait object so that both
+/// the inner tcp stream (compat-wrapped) and the SOCKS5 stream (compat-wrapped)
+/// satisfy the same `authenticate(noise)` bound.
+struct ProxyTcpTransport {
+    proxy: SocketAddr,
+    inner: tcp::tokio::Transport,
+}
+
+impl ProxyTcpTransport {
+    fn new(proxy: SocketAddr) -> Self {
+        Self {
+            proxy,
+            inner: tcp::tokio::Transport::new(tcp::Config::default()),
+        }
+    }
+}
+
+impl Transport for ProxyTcpTransport {
+    type Output = FutRWBox;
+    type Error = ProxyTransportError;
+    type ListenerUpgrade = Pin<Box<
+        dyn std::future::Future<Output = Result<Self::Output, Self::Error>> + Send,
+    >>;
+    type Dial = Pin<Box<
+        dyn std::future::Future<Output = Result<Self::Output, Self::Error>> + Send,
+    >>;
+
+    fn listen_on(
+        &mut self,
+        id: ListenerId,
+        addr: Multiaddr,
+    ) -> Result<(), TransportError<Self::Error>> {
+        self.inner.listen_on(id, addr).map_err(|e| e.map(ProxyTransportError::Io))
+    }
+
+    fn remove_listener(&mut self, id: ListenerId) -> bool {
+        self.inner.remove_listener(id)
+    }
+
+    fn dial(
+        &mut self,
+        addr: Multiaddr,
+        _opts: DialOpts,
+    ) -> Result<Self::Dial, TransportError<Self::Error>> {
+        let target = parse_tcp_target(&addr)
+            .ok_or_else(|| TransportError::MultiaddrNotSupported(addr.clone()))?;
+        let proxy = self.proxy;
+        Ok(Box::pin(async move {
+            let stream = tokio_socks::tcp::socks5::Socks5Stream::connect(proxy, target).await?;
+            Ok(Box::pin(tokio_util::compat::TokioAsyncReadCompatExt::compat(stream)) as FutRWBox)
+        }))
+    }
+
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<TransportEvent<Self::ListenerUpgrade, Self::Error>> {
+        let this = unsafe { self.map_unchecked_mut(|s| &mut s.inner) };
+
+        match this.poll(cx) {
+            Poll::Ready(TransportEvent::Incoming {
+                listener_id,
+                upgrade,
+                local_addr,
+                send_back_addr,
+            }) => {
+                // inner upgrade: Ready<Result<TcpStream, io::Error>>
+                // libp2p's TcpStream already implements futures::AsyncRead + AsyncWrite + Unpin
+                let mapped = upgrade.map(|res| {
+                    res.map_err(ProxyTransportError::Io).map(|stream| {
+                        Box::pin(stream) as FutRWBox
+                    })
+                });
+                Poll::Ready(TransportEvent::Incoming {
+                    listener_id,
+                    upgrade: Box::pin(mapped),
+                    local_addr,
+                    send_back_addr,
+                })
+            }
+            Poll::Ready(TransportEvent::ListenerClosed { listener_id, reason }) => {
+                Poll::Ready(TransportEvent::ListenerClosed {
+                    listener_id,
+                    reason: reason.map_err(ProxyTransportError::Io),
+                })
+            }
+            Poll::Ready(TransportEvent::ListenerError { listener_id, error }) => {
+                Poll::Ready(TransportEvent::ListenerError {
+                    listener_id,
+                    error: ProxyTransportError::Io(error),
+                })
+            }
+            Poll::Ready(TransportEvent::NewAddress { listener_id, listen_addr }) => {
+                Poll::Ready(TransportEvent::NewAddress { listener_id, listen_addr })
+            }
+            Poll::Ready(TransportEvent::AddressExpired { listener_id, listen_addr }) => {
+                Poll::Ready(TransportEvent::AddressExpired { listener_id, listen_addr })
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// Parse a plain `/ip4/<ip>/tcp/<port>` or `/ip6/<ip>/tcp/<port>` multiaddr.
+/// Returns `None` for any address containing non-IP/tcp protocols (WS, WSS, p2p, etc.).
+fn parse_tcp_target(addr: &Multiaddr) -> Option<std::net::SocketAddr> {
+    let mut ip: Option<std::net::IpAddr> = None;
+    let mut port: Option<u16> = None;
+    for proto in addr.iter() {
+        match proto {
+            Protocol::Ip4(v) => ip = Some(v.into()),
+            Protocol::Ip6(v) => ip = Some(v.into()),
+            Protocol::Tcp(p) => port = Some(p),
+            _ => return None, // bail on anything else
+        }
+    }
+    match (ip, port) {
+        (Some(ip), Some(port)) => Some((ip, port).into()),
+        _ => None,
+    }
+}
+
+/// Parse "socks5://host:port" or "socks5h://host:port" → SocketAddr.
+fn parse_proxy_url(url: &str) -> Option<SocketAddr> {
+    let rest = url
+        .strip_prefix("socks5://")
+        .or_else(|| url.strip_prefix("socks5h://"))?;
+    rest.parse::<SocketAddr>().ok()
+}
+
+// ───────────────────────────────────────────────────────────────────
 // ——— Swarm 构造 ———
 
 pub fn build_swarm(
@@ -188,7 +349,7 @@ pub fn build_swarm(
         }
     }
 
-    let combined = OrTransport::new(ws_transport, tcp_transport);
+    // ═══════════════════════════════════════════════════════════
     let local_interface_ips = local_interface_ips();
     let explicitly_trusted = config.bootstrap.iter()
         .flat_map(|peer| [peer.address.clone(), peer.full_address.clone()])
@@ -196,18 +357,31 @@ pub fn build_swarm(
             [peer.address.clone(), peer.full_address.clone()]
         }))
         .collect::<HashSet<_>>();
-    let combined = DiscoveredAddressFilter::new(
-        combined,
-        explicitly_trusted,
-        local_interface_ips.clone(),
-    );
 
-    let transport = combined
+    let transport = if let Some(proxy_url) = &config.proxy_url {
+        let proxy_addr = parse_proxy_url(proxy_url)
+            .unwrap_or_else(|| panic!("invalid proxy_url (expected socks5://host:port): {proxy_url}"));
+        tracing::info!("SOCKS5 proxy enabled: outbound -> {proxy_addr}");
+        DiscoveredAddressFilter::new(
+            ProxyTcpTransport::new(proxy_addr),
+            explicitly_trusted.clone(),
+            local_interface_ips.clone(),
+        )
         .upgrade(libp2p::core::upgrade::Version::V1Lazy)
         .authenticate(noise::Config::new(keypair)?)
         .multiplex(yamux::Config::default())
-        .boxed();
-
+        .boxed()
+    } else {
+        DiscoveredAddressFilter::new(
+            libp2p::core::transport::OrTransport::new(ws_transport, tcp_transport),
+            explicitly_trusted.clone(),
+            local_interface_ips.clone(),
+        )
+        .upgrade(libp2p::core::upgrade::Version::V1Lazy)
+        .authenticate(noise::Config::new(keypair)?)
+        .multiplex(yamux::Config::default())
+        .boxed()
+    };
     // 构造 behaviour
     let identify = identify::Behaviour::new(
         identify::Config::new("wasi-host/identify".to_string(), keypair.public())
