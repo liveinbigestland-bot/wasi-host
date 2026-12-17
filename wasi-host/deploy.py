@@ -65,7 +65,7 @@ MACHINES = [
         "host": "170.106.170.85",
         "port": 22,
         "user": "ubuntu",
-        "password": _SECRETS.get("外2"),
+        "key_filename": r"C:\Users\yello\.ssh\id_ed25519_ext",
         "arch": "x86_64",
         "remote_bin": "/home/ubuntu/wasi-host",
         "config": os.path.join(PROJECT_DIR, "config-ext-node2.json"),
