@@ -49,6 +49,7 @@ pub struct P2PConfig {
     pub control_port: u16,
     pub sidecar_path: String,
     pub request_timeout_ms: u64,
+    pub get_partial_not_found_settle_ms: u64,
     pub max_frame_bytes: u32,
     pub max_record_bytes: u32,
     pub relay: RelayConfig,
@@ -68,6 +69,7 @@ impl Default for P2PConfig {
             control_port: 20810,
             sidecar_path: String::new(),
             request_timeout_ms: 10_000,
+            get_partial_not_found_settle_ms: 750,
             max_frame_bytes: MAX_IPC_FRAME_BYTES as u32,
             max_record_bytes: MAX_IPC_FRAME_BYTES as u32,
             relay: RelayConfig::default(),
@@ -93,6 +95,7 @@ pub struct Config {
     pub max_record_bytes: usize,
     pub relay: RelayConfig,
     pub relay_addresses: Vec<PeerAddress>,
+    pub get_partial_not_found_settle_ms: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -163,6 +166,7 @@ impl Config {
             max_record_bytes,
             relay: raw.relay,
             relay_addresses,
+            get_partial_not_found_settle_ms: raw.get_partial_not_found_settle_ms,
         })
     }
 }
@@ -246,6 +250,7 @@ mod tests {
         let config = Config::from_p2p(raw, Path::new("base")).unwrap();
         assert_eq!(config.key_file, Path::new("base/p2p_key.bin"));
         assert_eq!(config.request_timeout_ms, 10_000);
+        assert_eq!(config.get_partial_not_found_settle_ms, 750);
 
         let error = parse_peer_address("/ip4/127.0.0.1/tcp/1").unwrap_err();
         assert!(error.to_string().contains("/p2p/"));

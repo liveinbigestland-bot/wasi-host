@@ -393,7 +393,7 @@ const Core = struct {
         else
             try allocator.dupe(u8, options.sidecar_path);
         errdefer allocator.free(path);
-        const config = try allocator.dupe(u8, options.config_path);
+        const config = try std.fs.cwd().realpathAlloc(allocator, options.config_path);
         errdefer allocator.free(config);
         const self = try allocator.create(Core);
         self.* = .{
@@ -594,6 +594,13 @@ const Core = struct {
         const deadline = std.time.milliTimestamp() + @as(i64, @intCast(self.request_timeout_ms));
         const connection = self.acceptWithDeadline(deadline) catch |err| {
             std.debug.print("[START] acceptWithDeadline failed {!}\n", .{err});
+            if (process.pollExit()) {
+                if (process.child.stderr) |stderr| {
+                    var buffer: [8192]u8 = undefined;
+                    const count = stderr.read(&buffer) catch 0;
+                    if (count > 0) std.debug.print("[START] sidecar stderr before exit: {s}\n", .{buffer[0..count]});
+                }
+            }
             return err;
         };
         server.deinit();
@@ -1635,6 +1642,25 @@ fn testForcedShutdownMock(executable: []const u8, config: []const u8) !void {
     running = false;
     try std.testing.expect(std.time.milliTimestamp() - started < 5000);
     try expectProcessStopped(pid);
+}
+
+test "sidecar config path is absolute before changing child cwd" {
+    const allocator = std.testing.allocator;
+    const cwd = try std.fs.cwd().realpathAlloc(allocator, ".");
+    defer allocator.free(cwd);
+    const relative = "build.zig";
+
+    const core = try Core.create(allocator, .{
+        .sidecar_path = "unused-sidecar",
+        .config_path = relative,
+    });
+    defer {
+        allocator.free(core.sidecar_path);
+        allocator.free(core.config_path);
+        allocator.destroy(core);
+    }
+    try std.testing.expect(std.fs.path.isAbsolute(core.config_path));
+    try std.testing.expect(std.mem.startsWith(u8, core.config_path, cwd));
 }
 
 test "real mock sidecar lifecycle and IPC" {

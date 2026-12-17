@@ -94,6 +94,13 @@ pub struct State {
 #[derive(Debug, Clone, Copy)]
 enum QueryStage { WaitingForPeers, WaitingForResponses }
 
+#[derive(Debug, Clone, Copy)]
+struct PartialNotFoundConsensus {
+    since: std::time::Instant,
+    sent: usize,
+    completed: usize,
+}
+
 struct PendingRequest {
     host_id: u64,
     started_at: std::time::Instant,
@@ -101,6 +108,7 @@ struct PendingRequest {
     sent: HashSet<PeerId>,
     results: Vec<(PeerId, Result<DhtResponse, String>)>,
     first_found_at: Option<std::time::Instant>,
+    partial_not_found: Option<PartialNotFoundConsensus>,
     kind: PendingKind,
 }
 
@@ -501,6 +509,7 @@ impl Node {
                 sent: HashSet::new(),
                 results: Vec::new(),
                 first_found_at: None,
+                partial_not_found: None,
                 kind: PendingKind::Get { key: key.clone(), local: local.clone() },
             };
             for peer_id in &peers {
@@ -523,6 +532,7 @@ impl Node {
             sent: HashSet::new(),
             results: Vec::new(),
             first_found_at: None,
+            partial_not_found: None,
             kind: PendingKind::Get { key: key.clone(), local: local.clone() },
         });
         self.outstanding_queries.insert(query_id, (host_id, QueryStage::WaitingForPeers));
@@ -560,6 +570,7 @@ impl Node {
             sent: HashSet::new(),
             results: Vec::new(),
             first_found_at: None,
+            partial_not_found: None,
             kind: PendingKind::Put { record: record.clone() },
         });
 
@@ -809,26 +820,42 @@ impl Node {
     }
 
     fn try_complete_pending(&mut self, host_id: u64) {
-        let Some(pending) = self.pending_requests.get(&host_id) else { return };
+        let partial_window_ms = self.config.get_partial_not_found_settle_ms;
+        let Some(pending) = self.pending_requests.get_mut(&host_id) else { return };
         let num_sent = pending.sent.len();
         let num_done = pending.results.len();
+        let lookup_pending = self.outstanding_queries.values()
+            .any(|(pending_host_id, _)| *pending_host_id == host_id);
+        let mut partial_not_found_settled = false;
+        if matches!(pending.kind, PendingKind::Get { .. }) {
+            update_partial_not_found_consensus(pending, num_sent, num_done, lookup_pending);
+            partial_not_found_settled = partial_not_found_is_settled(
+                pending.partial_not_found,
+                num_sent,
+                num_done,
+                lookup_pending,
+                partial_window_ms,
+            );
+        }
         let deadline_hit = std::time::Instant::now()
             .duration_since(pending.started_at)
             .as_millis() as u64 >= pending.deadline_ms;
-        let lookup_pending = self.outstanding_queries.values()
-            .any(|(pending_host_id, _)| *pending_host_id == host_id);
 
         if matches!(pending.kind, PendingKind::Get { .. }) {
             let found_settled_after_ms = pending.first_found_at
                 .map(|at| at.elapsed().as_millis() as u64 >= FOUND_SETTLE_WINDOW_MS);
-            if !should_finish_get(num_sent, num_done, found_settled_after_ms, deadline_hit, lookup_pending) { return; }
+            if !should_finish_get(num_sent, num_done, found_settled_after_ms, deadline_hit, lookup_pending)
+                && !partial_not_found_settled
+            {
+                return;
+            }
         } else if !deadline_hit && num_done < num_sent {
             return;
         }
 
         let result = match &pending.kind {
             PendingKind::Get { key, local } => {
-                let evaluation = evaluate_get_results(
+                let mut evaluation = evaluate_get_results(
                     key,
                     local.as_ref(),
                     &pending.results,
@@ -837,12 +864,18 @@ impl Node {
                     deadline_hit,
                     lookup_pending,
                 );
+                if partial_not_found_settled && !deadline_hit {
+                    if let GetEvaluation::Incomplete { reason } = &mut evaluation {
+                        reason.push_str(", partial_not_found_settle_hit=true");
+                    }
+                }
                 if let GetEvaluation::Incomplete { reason } = &evaluation {
                     tracing::warn!(
                         host_request_id = host_id,
                         sent = pending.sent.len(),
                         completed = num_done,
                         deadline_hit,
+                        partial_not_found_settled,
                         reason = %reason,
                         "DHT get finished without a conclusive result"
                     );
@@ -869,13 +902,32 @@ impl Node {
 
     pub fn expire_requests(&mut self) {
         let mut expired = Vec::new();
-        for (host_id, pending) in &self.pending_requests {
+        for (host_id, pending) in &mut self.pending_requests {
+            if matches!(pending.kind, PendingKind::Get { .. }) {
+                let lookup_pending = self.outstanding_queries.values()
+                    .any(|(pending_host_id, _)| pending_host_id == host_id);
+                update_partial_not_found_consensus(
+                    pending,
+                    pending.sent.len(),
+                    pending.results.len(),
+                    lookup_pending,
+                );
+            }
             let elapsed = std::time::Instant::now()
                 .duration_since(pending.started_at).as_millis() as u64;
             let found_settled = pending.first_found_at.is_some_and(|at| {
                 at.elapsed().as_millis() as u64 >= FOUND_SETTLE_WINDOW_MS
             });
-            if elapsed >= pending.deadline_ms || found_settled {
+            let lookup_pending = self.outstanding_queries.values()
+                .any(|(pending_host_id, _)| pending_host_id == host_id);
+            let partial_not_found_settled = partial_not_found_is_settled(
+                pending.partial_not_found,
+                pending.sent.len(),
+                pending.results.len(),
+                lookup_pending,
+                self.config.get_partial_not_found_settle_ms,
+            );
+            if elapsed >= pending.deadline_ms || found_settled || partial_not_found_settled {
                 expired.push(*host_id);
             }
         }
@@ -972,6 +1024,54 @@ impl GetEvaluation {
 }
 
 const FOUND_SETTLE_WINDOW_MS: u64 = 250;
+
+fn update_partial_not_found_consensus(
+    pending: &mut PendingRequest,
+    sent: usize,
+    completed: usize,
+    lookup_pending: bool,
+) {
+    let eligible = !lookup_pending
+        && sent >= 2
+        && completed + 1 == sent
+        && pending.first_found_at.is_none()
+        && pending.results.len() == completed
+        && pending.results.iter().all(|(_, result)| {
+            matches!(result, Ok(DhtResponse::NotFound))
+        });
+    if !eligible {
+        pending.partial_not_found = None;
+        return;
+    }
+
+    let unchanged = pending.partial_not_found.is_some_and(|consensus| {
+        consensus.sent == sent && consensus.completed == completed
+    });
+    if !unchanged {
+        pending.partial_not_found = Some(PartialNotFoundConsensus {
+            since: std::time::Instant::now(),
+            sent,
+            completed,
+        });
+    }
+}
+
+fn partial_not_found_is_settled(
+    consensus: Option<PartialNotFoundConsensus>,
+    sent: usize,
+    completed: usize,
+    lookup_pending: bool,
+    window_ms: u64,
+) -> bool {
+    if lookup_pending || window_ms == 0 {
+        return false;
+    }
+    consensus.is_some_and(|consensus| {
+        consensus.sent == sent
+            && consensus.completed == completed
+            && consensus.since.elapsed().as_millis() as u64 >= window_ms
+    })
+}
 
 fn push_outbound_failure(
     results: &mut Vec<(PeerId, Result<DhtResponse, String>)>,
@@ -1260,6 +1360,7 @@ mod tests {
             sent: HashSet::from([peer, PeerId::random(), PeerId::random()]),
             results: vec![(peer, Ok(DhtResponse::Found { record: record("key", 3, 2) }))],
             first_found_at: Some(std::time::Instant::now() - std::time::Duration::from_millis(FOUND_SETTLE_WINDOW_MS + 10)),
+            partial_not_found: None,
             kind: PendingKind::Get { key: "key".into(), local: None },
         };
         node.pending_requests.insert(host_id, pending);
@@ -1342,6 +1443,7 @@ mod tests {
             sent: HashSet::from([bh_peer]),
             results: Vec::new(),
             first_found_at: None,
+            partial_not_found: None,
             kind: PendingKind::Get { key: "blackhole-key".into(), local: None },
         });
         let mut responded = None;
@@ -1386,6 +1488,115 @@ mod tests {
         assert_eq!(results[1].0, failed_peer);
         assert_ne!(results[1].0, sent_peer);
         assert_eq!(results[1].1.as_ref().expect_err("failure"), "timeout");
+    }
+
+    #[test]
+    fn partial_not_found_consensus_requires_exactly_one_pending_peer() {
+        let peer = PeerId::random();
+        let mut pending = PendingRequest {
+            host_id: 1,
+            started_at: std::time::Instant::now(),
+            deadline_ms: 10_000,
+            sent: HashSet::from([peer, PeerId::random(), PeerId::random()]),
+            results: vec![
+                (peer, Ok(DhtResponse::NotFound)),
+                (PeerId::random(), Ok(DhtResponse::NotFound)),
+            ],
+            first_found_at: None,
+            partial_not_found: None,
+            kind: PendingKind::Get { key: "key".into(), local: None },
+        };
+        update_partial_not_found_consensus(&mut pending, 3, 2, false);
+        let consensus = pending.partial_not_found.expect("two explicit not-found responses");
+        assert!(!partial_not_found_is_settled(Some(consensus), 3, 2, false, 750));
+        assert!(!partial_not_found_is_settled(Some(consensus), 3, 2, false, 0));
+        assert!(!partial_not_found_is_settled(Some(consensus), 3, 2, true, 750));
+        let old = PartialNotFoundConsensus {
+            since: std::time::Instant::now() - std::time::Duration::from_millis(800),
+            ..consensus
+        };
+        assert!(partial_not_found_is_settled(Some(old), 3, 2, false, 750));
+        assert!(!partial_not_found_is_settled(Some(old), 3, 1, false, 750));
+
+        pending.results[1].1 = Err("timeout".into());
+        update_partial_not_found_consensus(&mut pending, 3, 2, false);
+        assert!(pending.partial_not_found.is_none());
+    }
+
+    #[tokio::test]
+    async fn partial_not_found_settles_before_full_rpc_deadline() {
+        let mut node = test_node();
+        node.config.get_partial_not_found_settle_ms = 750;
+        let host_id = 91;
+        let peer = PeerId::random();
+        let pending = PendingRequest {
+            host_id,
+            started_at: std::time::Instant::now(),
+            deadline_ms: 15_000,
+            sent: HashSet::from([peer, PeerId::random(), PeerId::random()]),
+            results: vec![
+                (peer, Ok(DhtResponse::NotFound)),
+                (PeerId::random(), Ok(DhtResponse::NotFound)),
+            ],
+            first_found_at: None,
+            partial_not_found: None,
+            kind: PendingKind::Get { key: "missing".into(), local: None },
+        };
+        node.pending_requests.insert(host_id, pending);
+        let started = std::time::Instant::now();
+        node.try_complete_pending(host_id);
+        assert!(node.pending_requests.contains_key(&host_id));
+        assert!(node.pending_requests.get(&host_id).expect("pending").partial_not_found.is_some());
+
+        tokio::time::sleep(std::time::Duration::from_millis(850)).await;
+        node.expire_requests();
+
+        assert!(!node.pending_requests.contains_key(&host_id));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let error = node.effects.iter().find_map(|effect| match effect {
+            Effect::Respond { id, result: Err(error) } if *id == host_id => Some(error),
+            _ => None,
+        }).expect("early inconclusive response");
+        assert_eq!(error.code, "unavailable");
+        assert!(error.message.contains("pending=1"));
+        assert!(error.message.contains("deadline_hit=false"));
+        assert!(error.message.contains("partial_not_found_settle_hit=true"));
+    }
+
+    #[tokio::test]
+    async fn partial_not_found_can_be_disabled_and_found_does_not_use_it() {
+        let mut node = test_node();
+        node.config.get_partial_not_found_settle_ms = 0;
+        let host_id = 92;
+        let peer = PeerId::random();
+        let pending = PendingRequest {
+            host_id,
+            started_at: std::time::Instant::now(),
+            deadline_ms: 15_000,
+            sent: HashSet::from([peer, PeerId::random(), PeerId::random()]),
+            results: vec![
+                (peer, Ok(DhtResponse::NotFound)),
+                (PeerId::random(), Ok(DhtResponse::NotFound)),
+            ],
+            first_found_at: None,
+            partial_not_found: Some(PartialNotFoundConsensus {
+                since: std::time::Instant::now() - std::time::Duration::from_secs(2),
+                sent: 3,
+                completed: 2,
+            }),
+            kind: PendingKind::Get { key: "missing".into(), local: None },
+        };
+        node.pending_requests.insert(host_id, pending);
+        node.expire_requests();
+        assert!(node.pending_requests.contains_key(&host_id));
+
+        let mut pending = node.pending_requests.remove(&host_id).unwrap();
+        pending.first_found_at = Some(std::time::Instant::now());
+        pending.results[1].1 = Ok(DhtResponse::Found { record: record("missing", 1, 0) });
+        node.pending_requests.insert(host_id, pending);
+        node.expire_requests();
+        let pending = node.pending_requests.get(&host_id).expect("found uses its own window");
+        assert!(pending.partial_not_found.is_none());
     }
 
     #[test]
