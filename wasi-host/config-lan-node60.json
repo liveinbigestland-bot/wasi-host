@@ -19,7 +19,8 @@
       "client": true,
       "server": false,
       "addresses": [
-        "/ip4/170.106.170.85/tcp/20808/p2p/12D3KooWRWiM6RqzhbmSDrWdhKAHJqHZvsvGTrtKeYc76xGendbA"
+        "/ip4/170.106.170.85/tcp/20808/p2p/12D3KooWRWiM6RqzhbmSDrWdhKAHJqHZvsvGTrtKeYc76xGendbA",
+        "/ip4/36.139.203.108/tcp/20808/p2p/12D3KooWS9bWDwMnqS5QvAbJQUesSYp3V4Vbksmt23JDH6xH2M3P"
       ]
     }
   },
