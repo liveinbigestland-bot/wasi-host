@@ -1151,7 +1151,25 @@ impl Node {
     }
 
     pub fn maintain(&mut self) {
-        let connected = self.swarm.connected_peers().count() as u32;
+        // ── bootstrap peer 保活 ────────────────────────────────
+        let connected_set: HashSet<PeerId> = self.swarm.connected_peers().copied().collect();
+        let mut need_bootstrap = false;
+        for bootstrap in &self.config.bootstrap {
+            if !connected_set.contains(&bootstrap.peer_id) {
+                self.swarm
+                    .behaviour_mut()
+                    .kademlia
+                    .add_address(&bootstrap.peer_id, bootstrap.address.clone());
+                let _ = self.swarm.dial(bootstrap.full_address.clone());
+                need_bootstrap = true;
+            }
+        }
+        if need_bootstrap {
+            let _ = self.swarm.behaviour_mut().kademlia.bootstrap();
+        }
+
+        // ── 状态同步 ────────────────────────────────────────────
+        let connected = connected_set.len() as u32;
         let changed = self.state.connected_peers != connected
             || self.state.store_count != self.store.count() as u64;
         self.state.connected_peers = connected;
