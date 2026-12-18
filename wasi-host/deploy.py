@@ -21,6 +21,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -86,7 +87,7 @@ MACHINES = [
         "host": "192.168.2.57",
         "port": 22,
         "user": "root",
-        "password": _SECRETS.get("node59"),
+        "key_filename": r"C:\Users\yello\.ssh\id_ed25519",
         "arch": "arm",
         "remote_bin": "/root/wasi-host",
         "config": os.path.join(PROJECT_DIR, "config-lan-node59.json"),
@@ -98,7 +99,7 @@ MACHINES = [
         "host": "192.168.2.58",
         "port": 22,
         "user": "root",
-        "password": _SECRETS.get("node60"),
+        "key_filename": r"C:\Users\yello\.ssh\id_ed25519",
         "arch": "arm",
         "remote_bin": "/root/wasi-host",
         "config": os.path.join(PROJECT_DIR, "config-lan-node60.json"),
@@ -342,6 +343,30 @@ def cmd_deploy():
             print(f"[ERR] 未找到: {path}")
             print("请先编译: zig build -Dtarget=...")
             sys.exit(1)
+
+    # 阶段 0: sidecar 准备（复制 Rust 产物到 zig-out 路径）
+    print("\n── 阶段 0: sidecar binary 准备 ──")
+    SIDECAR_RUST = {
+        "arm": os.path.join(PROJECT_DIR, "sidecar", "target", "armv7-unknown-linux-gnueabihf", "release", "wasi-host-p2pd"),
+        "x86_64": os.path.join(PROJECT_DIR, "sidecar", "target", "x86_64-unknown-linux-gnu", "release", "wasi-host-p2pd"),
+    }
+    for arch in ("arm", "x86_64"):
+        rust_path = SIDECAR_RUST.get(arch, "")
+        zig_path = SIDECAR_BINARIES.get(arch, "")
+        if os.path.exists(zig_path):
+            print(f"  {arch}: {zig_path} 已存在 (跳过)")
+            continue
+        if not os.path.exists(rust_path):
+            print(f"  [WARN] {arch}: sidecar 未编译 ({rust_path})")
+            print(f"         请先 cargo build --release --target {list(SIDECAR_RUST.keys())[0] if arch=='arm' else 'x86_64-unknown-linux-gnu'}")
+            continue
+        os.makedirs(os.path.dirname(zig_path), exist_ok=True)
+        shutil.copy2(rust_path, zig_path)
+        print(f"  {arch}: sidecar → {zig_path}")
+
+    for arch, path in SIDECAR_BINARIES.items():
+        if not os.path.exists(path):
+            print(f"[WARN] sidecar binary missing for {arch}: {path} (deploy 会跳过上传)")
 
     # 阶段 1: 清理所有旧进程
     print("\n── 阶段 1: 清理旧进程 ──")
