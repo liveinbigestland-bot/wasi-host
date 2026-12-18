@@ -5,16 +5,21 @@
 
 用法:
   python deploy.py deploy              # 完整部署流程
+  python deploy.py deploy --verify     # 部署后自动跑集成验证
   python deploy.py test                # 验证路由状态 + 环一致性
   python deploy.py status              # 查看各节点进程状态
   python deploy.py cleanup             # 停止所有节点
-  python deploy.py logs                # 查看各节点最新日志
-  python deploy.py check-stale         # 检查残留旧进程
-  python deploy.py inspect             # 完整巡检
+  python deploy.py chaos --scenario verify  # 轻量健康验证 (CI-friendly)
+  python deploy.py chaos --scenario A       # 故障注入: 网络隔离 node59
+  python deploy.py chaos --scenario B       # 故障注入: kill node60 + 重启
+  python deploy.py chaos --scenario all     # 全部故障注入
 
 选项:
   --quick      跳过资源使用检查（仅影响 inspect 模式）
   --json       JSON 格式输出（仅影响 inspect 模式）
+  --verify     部署后自动跑 chaos verify
+  --scenario   chaos 子命令场景 (verify|A|B|all)
+
 """
 
 import argparse
@@ -332,7 +337,7 @@ except Exception as e:
 
 
 # ── 命令: 部署 ───────────────────────────────────────────────────────
-def cmd_deploy():
+def cmd_deploy(verify=False):
     """完整部署流程"""
     print("=" * 55)
     print("  libp2p / Kademlia 集群部署")
@@ -430,6 +435,42 @@ def cmd_deploy():
     # 验证
     cmd_status(verbose=True)
     print("\n[OK] 部署完成。验证路由状态: python deploy.py test")
+
+    if verify:
+        print("\n" + "=" * 55)
+        print("  自动运行 chaos verify (--verify)")
+        print("=" * 55)
+        from chaos_test import run_verify
+        result = run_verify()
+        if not result["ok"]:
+            print(f"\n[FAIL] verify: {result['summary']}")
+            sys.exit(1)
+        print(f"\n[OK] verify: {result['summary']}")
+
+
+# ── 命令: 故障注入测试 ────────────────────────────────────────────────
+def cmd_chaos(scenario="all"):
+    """真实集群故障注入测试。需要 ssh 权限 + 节点支持 iptables (场景 A)"""
+    import chaos_test
+    results = {}
+    if scenario in ("verify",):
+        results["verify"] = chaos_test.run_verify()
+    else:
+        if scenario in ("all", "A"):
+            results["A"] = chaos_test.run_scenario_a()
+        if scenario in ("all", "B"):
+            results["B"] = chaos_test.run_scenario_b()
+    print(f"\n{'='*55}")
+    print("  chaos 总览")
+    print(f"{'='*55}")
+    overall = True
+    for k, v in results.items():
+        ok = v.get("ok")
+        mark = "✅" if ok is True else "❌" if ok is False else "⏭️"
+        print(f"  {mark} {k}: {v.get('summary', '')}")
+        if ok is False:
+            overall = False
+    sys.exit(0 if overall else 1)
 
 
 # ── 命令: 状态 ───────────────────────────────────────────────────────
@@ -629,23 +670,27 @@ def main():
     )
     parser.add_argument(
         "command", nargs="?",
-        choices=["deploy", "test", "cleanup", "status", "logs", "check-stale", "inspect"],
+        choices=["deploy", "test", "cleanup", "status", "logs", "check-stale", "inspect", "chaos"],
         default="status",
         help="操作（默认: status）",
     )
     parser.add_argument("--quick", action="store_true", help="快速模式（仅 inspect）")
     parser.add_argument("--json", action="store_true", help="JSON 输出（仅 inspect）")
     parser.add_argument("--tail", type=int, default=20, help="日志行数（默认 20）")
+    parser.add_argument("--verify", action="store_true", help="部署完成后自动跑 chaos verify")
+    parser.add_argument("--scenario", choices=["A", "B", "all", "verify"], default="all",
+                        help="chaos 场景 (default: all)")
     args = parser.parse_args()
 
     cmds = {
-        "deploy": cmd_deploy,
+        "deploy": lambda: cmd_deploy(verify=args.verify),
         "test": cmd_test,
         "cleanup": cmd_cleanup,
         "status": cmd_status,
         "logs": lambda: cmd_logs(tail=args.tail),
         "check-stale": cmd_check_stale,
         "inspect": lambda: cmd_inspect(quick=args.quick, json_mode=args.json),
+        "chaos": lambda: cmd_chaos(scenario=args.scenario),
     }
 
     cmds[args.command]()
