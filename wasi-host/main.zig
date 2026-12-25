@@ -267,12 +267,18 @@ fn notifyCorePluginEvent(handle: u64, state: plugin_mod.State) void {
 /// 写 inbox/topology_changed.json → Core drainInbox 读到触发 pollDhtTopology。
 fn sidecarOnEvent(_: ?*anyopaque, topic: []const u8, payload_json: []const u8) void {
     if (!g_core_command_mode) return;
-    // 只处理 topology_changed topic（其他 topic 暂不转发）
-    if (!std.mem.eql(u8, topic, "topology_changed")) return;
     var arena = std.heap.ArenaAllocator.init(g_alloc);
     defer arena.deinit();
-    // action="topology_changed"，name=payload_json（peer_connected/peer_disconnected 详情）
-    _ = tryEnqueueCoreCommand(arena.allocator(), "topology_changed", 0, "", payload_json, .{});
+    // P1: 拓扑变化 → topology_changed
+    if (std.mem.eql(u8, topic, "topology_changed")) {
+        _ = tryEnqueueCoreCommand(arena.allocator(), "topology_changed", 0, "", payload_json, .{});
+        return;
+    }
+    // P2: 本节点发布 registry → registry_published
+    if (std.mem.eql(u8, topic, "registry_published")) {
+        _ = tryEnqueueCoreCommand(arena.allocator(), "registry_published", 0, "", payload_json, .{});
+        return;
+    }
 }
 
 /// 启动期入口：复制字节码后同步执行（保持原有调用方式）

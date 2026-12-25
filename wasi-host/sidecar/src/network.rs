@@ -861,6 +861,15 @@ impl Node {
         self.state.store_count = self.store.count() as u64;
         self.effects.push_back(Effect::StateChanged);
 
+        // P2: 本节点发布 registry 时推事件 — Core 收到后知道"我有新版本了"
+        // （远端节点的 registry 变化仍靠 10min 兜底 poll，完整事件化需 hook Kademlia RecordReceived）
+        if key.starts_with("registry/") {
+            self.effects.push_back(Effect::Event {
+                topic: "registry_published".into(),
+                payload: json!({"key": key, "owner": record.owner}),
+            });
+        }
+
         // 异步 closest peers + put replicated
         let h = key_hash(&key);
         let query_id = self.swarm.behaviour_mut().kademlia.get_closest_peers(h.to_vec());

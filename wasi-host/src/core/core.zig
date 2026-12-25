@@ -1243,6 +1243,15 @@ fn drainInbox(now_ms: i64) void {
             continue;
         }
 
+        // ── P2: 本节点发布 registry 事件驱动 ──
+        // Rust sidecar 检测到 put "registry/..." 时推送
+        // Core 收到后立即 publishMyRegistry（本地发布），替代 120s 盲拉远端
+        if (std.mem.eql(u8, action, "registry_published")) {
+            _ = publishMyRegistry(); // 立即发布本地 registry
+            deleteInboxPath(path);
+            continue;
+        }
+
         const result = executeImmediateCommand(&cmd);
         emitControlResult(cmd.cmd_id, action, result > 0, result);
         deleteInboxPath(path);
@@ -1355,7 +1364,8 @@ export fn core_tick() void {
     // 需要: sidecar ready + 配置了 peer_ids + 不在运行中
     // 原 30s 太高 — N 个 peer 每 30s 盲拉 registry 造成 N² DHT 流量；版本发布是低频事件
     if (g_hotreload_triggered and !g_discover_running and g_peer_id_count > 0) {
-        const discover_interval_ms: i64 = 120 * 1000;
+        // P2: 10min 兜底 — 远端 registry 变化完整事件化需 hook Kademlia RecordReceived
+        const discover_interval_ms: i64 = 10 * 60 * 1000; // 10min
         if (g_last_discover_ms == 0 or (now_ms - g_last_discover_ms >= discover_interval_ms)) {
             const ready = dht_sidecar_ready();
             if (ready == 1) {
