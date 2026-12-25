@@ -1252,6 +1252,17 @@ fn drainInbox(now_ms: i64) void {
             continue;
         }
 
+        // ── P2+: 远端 put registry 到本节点事件驱动 ──
+        // Rust sidecar hook Kademlia InboundRequest::PutRecord 检测 registry/ key
+        // Core 收到后立即 discoverPeerRegistry（定向拉远端 registry）
+        if (std.mem.eql(u8, action, "peer_updated")) {
+            // 用 scratch buffer 做 discover 响应
+            var disc_buf: [4096]u8 = undefined;
+            _ = discoverPeerRegistry(&disc_buf);
+            deleteInboxPath(path);
+            continue;
+        }
+
         const result = executeImmediateCommand(&cmd);
         emitControlResult(cmd.cmd_id, action, result > 0, result);
         deleteInboxPath(path);

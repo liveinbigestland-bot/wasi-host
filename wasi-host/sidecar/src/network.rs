@@ -1004,6 +1004,21 @@ impl Node {
             kad::Event::OutboundQueryProgressed { id, result, .. } => {
                 self.on_query_progressed(id, result);
             }
+            // P2: 远端 put record 到本节点时触发 — hook Kademlia RecordReceived
+            // 检测 registry/ key → 推 peer_updated 事件 → Core 定向 discover
+            kad::Event::InboundRequest { request } => {
+                if let kad::InboundRequest::PutRecord { record, .. } = request {
+                    if let Some(rec) = record {
+                        let key = String::from_utf8_lossy(rec.key.as_ref()).to_string();
+                        if key.starts_with("registry/") {
+                            self.effects.push_back(Effect::Event {
+                                topic: "peer_updated".into(),
+                                payload: json!({"key": key, "event": "registry_received"}),
+                            });
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }

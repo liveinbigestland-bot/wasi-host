@@ -279,6 +279,11 @@ fn sidecarOnEvent(_: ?*anyopaque, topic: []const u8, payload_json: []const u8) v
         _ = tryEnqueueCoreCommand(arena.allocator(), "registry_published", 0, "", payload_json, .{});
         return;
     }
+    // P2+: 远端 put registry 到本节点 → peer_updated
+    if (std.mem.eql(u8, topic, "peer_updated")) {
+        _ = tryEnqueueCoreCommand(arena.allocator(), "peer_updated", 0, "", payload_json, .{});
+        return;
+    }
 }
 
 /// 启动期入口：复制字节码后同步执行（保持原有调用方式）
