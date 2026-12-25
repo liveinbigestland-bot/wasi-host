@@ -390,6 +390,12 @@ const Core = struct {
     stderr_lines: u32 = 0,
     stderr_suppressed: u32 = 0,
 
+    /// P1: 事件回调 — Rust sidecar 主动推送事件时调用。
+    /// main.zig 注册这个回调 → 写 inbox/ 文件 → Core drainInbox 处理。
+    /// ctx 由注册方提供（main.zig 传 g_alloc 或 null）。
+    on_event: ?*const fn (ctx: ?*anyopaque, topic: []const u8, payload_json: []const u8) void = null,
+    on_event_ctx: ?*anyopaque = null,
+
     fn create(allocator: std.mem.Allocator, options: Options) !*Core {
         if (options.max_frame_bytes == 0) return error.InvalidFrameLimit;
         if (options.request_timeout_ms == 0) return error.InvalidTimeout;
@@ -859,8 +865,21 @@ fn routeFrame(core: *Core, connection_epoch: u64, frame: []const u8) !void {
     }
 
     const id_value = object.get("id") orelse {
-        // state/log 等异步通知没有 id，只分流，不关联任何 pending。
+        // state/log/event 等异步通知没有 id，只分流，不关联任何 pending。
         if (object.get("type")) |kind| {
+            if (kind == .string and std.mem.eql(u8, kind.string, "event")) {
+                // P1: 拓扑变化事件推送 — 转发给注册的 on_event 回调
+                const topic = object.get("topic") orelse return;
+                const payload = object.get("payload") orelse return;
+                if (topic != .string) return;
+                var payload_buf = std.ArrayList(u8).init(core.allocator);
+                defer payload_buf.deinit();
+                std.json.stringify(payload, .{}, payload_buf.writer()) catch return;
+                if (core.on_event) |cb| {
+                    cb(core.on_event_ctx, topic.string, payload_buf.items);
+                }
+                return;
+            }
             if (kind == .string and (std.mem.eql(u8, kind.string, "state") or std.mem.eql(u8, kind.string, "log"))) return;
         }
         return;
@@ -1377,11 +1396,19 @@ fn deinitFn(ctx: *anyopaque) void {
     core.stop();
 }
 
+fn diagnoseFn(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
+    const core: *Core = @ptrCast(@alignCast(ctx));
+    const payload = try call(core, "diagnose", "{}", core.request_timeout_ms, false);
+    defer core.allocator.free(payload);
+    return try allocator.dupe(u8, payload);
+}
+
 const vtable: discovery_mod.Discovery.VTable = .{
     .deinit = deinitFn,
     .state = stateFn,
     .dhtGet = dhtGetFn,
     .dhtPut = dhtPutFn,
+    .diagnoseRaw = diagnoseFn,
 };
 
 pub const SidecarDiscovery = struct {

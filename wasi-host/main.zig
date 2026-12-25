@@ -23,6 +23,8 @@ var g_engine: wasmtime_rt.EngineSingleton = .{};
 var g_plugin_manager: ?*plugin_mod.Manager = null;
 /// 进程内 libp2p Discovery 实例，与控制面共用。
 var g_disc: ?discovery_mod.Discovery = null;
+/// 进程模式插件的 ChildProcess 指针表（handle → *ChildProcess）
+var g_proc_map: std.AutoHashMap(u64, *std.process.Child) = undefined;
 
 const plug_ai = @embedFile("plug/ai_plugin.wasm");
 const plug_api = @embedFile("plug/api_plugin.wasm");
@@ -56,6 +58,7 @@ const PlugConfig = struct {
     network: bool,
     write: bool,
     allow_host_info: bool,
+    isolation: enum { thread, process } = .thread,
 };
 
 const AppConfig = struct {
@@ -213,14 +216,18 @@ const PluginCallWork = struct {
         if (sig == plugin_mod.sig_timeout) {
             std.debug.print("[超时] {s}: 执行超时 {d}ms\n", .{ self.cfg.name, self.cfg.timeout_ms });
             if (self.mgr) |pm| pm.setResult(self.plugin_handle, .timeout, -1, dur_ms, "execution timeout");
+            notifyCorePluginEvent(self.plugin_handle, .timeout);
         } else if (sig == plugin_mod.sig_cancel) {
             std.debug.print("[取消] {s}: 已被请求终止\n", .{self.cfg.name});
             if (self.mgr) |pm| pm.setResult(self.plugin_handle, .cancelled, -7, dur_ms, "cancelled");
+            notifyCorePluginEvent(self.plugin_handle, .cancelled);
         } else if (call_err) |err| {
             std.debug.print("[错误] {s}: 执行失败 ({})\n", .{ self.cfg.name, err });
             if (self.mgr) |pm| pm.setResult(self.plugin_handle, .failed, -5, dur_ms, @errorName(err));
+            notifyCorePluginEvent(self.plugin_handle, .failed);
         } else {
             self.postComplete(dur_ms);
+            notifyCorePluginEvent(self.plugin_handle, .completed);
         }
 
         // 释放 wasmtime 资源
@@ -234,6 +241,38 @@ const PluginCallWork = struct {
 
 fn reportPluginError(handle: u64, code: i32, msg: []const u8) void {
     if (g_plugin_manager) |pm| pm.setResult(handle, .failed, code, 0, msg);
+}
+
+/// P1: 事件驱动通知 Core：插件状态已变化。
+/// 复用 tryEnqueueCoreCommand 写 inbox/ 文件机制，Core drainInbox 时读到立即处理。
+/// 替代 Core 每 300ms 盲查 plugin_state() 的轮询模式。
+fn notifyCorePluginEvent(handle: u64, state: plugin_mod.State) void {
+    if (!g_core_command_mode) return;
+    var arena = std.heap.ArenaAllocator.init(g_alloc);
+    defer arena.deinit();
+    const state_str: []const u8 = switch (state) {
+        .starting => "starting",
+        .running => "running",
+        .completed => "completed",
+        .failed => "failed",
+        .timeout => "timeout",
+        .cancelled => "cancelled",
+        .paused => "paused",
+    };
+    // 复用通用 inbox 写入 — action="pm_event"，Core 解析后只处理这个 handle
+    _ = tryEnqueueCoreCommand(arena.allocator(), "pm_event", handle, "", state_str, .{});
+}
+
+/// P1: Rust sidecar 主动推送事件回调（拓扑变化等）。
+/// 写 inbox/topology_changed.json → Core drainInbox 读到触发 pollDhtTopology。
+fn sidecarOnEvent(_: ?*anyopaque, topic: []const u8, payload_json: []const u8) void {
+    if (!g_core_command_mode) return;
+    // 只处理 topology_changed topic（其他 topic 暂不转发）
+    if (!std.mem.eql(u8, topic, "topology_changed")) return;
+    var arena = std.heap.ArenaAllocator.init(g_alloc);
+    defer arena.deinit();
+    // action="topology_changed"，name=payload_json（peer_connected/peer_disconnected 详情）
+    _ = tryEnqueueCoreCommand(arena.allocator(), "topology_changed", 0, "", payload_json, .{});
 }
 
 /// 启动期入口：复制字节码后同步执行（保持原有调用方式）
@@ -384,6 +423,17 @@ fn pluginControlHandler(
             .sidecar_epoch = st.epoch,
             .sidecar_ready = true,
         }, .{}) catch null;
+    }
+
+    // 诊断报告（完整网络/relay/bootstrap/store 状态）
+    if (std.mem.eql(u8, action, "node_diagnose")) {
+        const disc = discovery_mod.getDiscovery() orelse {
+            return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = "sidecar unavailable" }, .{}) catch null;
+        };
+        const raw = disc.diagnose(arena) catch |err| {
+            return std.json.stringifyAlloc(arena, .{ .ok = false, .@"error" = @errorName(err) }, .{}) catch null;
+        };
+        return raw;
     }
 
     // DHT put
@@ -806,6 +856,11 @@ fn launchPlugin(
         return error.PluginLaunchFailed;
     };
 
+    // ── 进程模式：spawn plugin_runner.exe ──
+    if (cfg.isolation == .process) {
+        return launchPluginProcess(handle, name, owned_bytes, cfg, wait);
+    }
+
     // ── wasmtime: Compile ──
     const engine = g_engine.get();
     const compiled = wasmtime_rt.CompiledModule.compile(engine, owned_bytes) catch |err| {
@@ -912,6 +967,198 @@ fn launchPlugin(
     return handle;
 }
 
+// ──────────────────────────────────────────────────────────────────────
+// 进程模式插件启动：spawn plugin_runner.exe 独立进程
+// ──────────────────────────────────────────────────────────────────────
+
+/// 进程模式的 wait helper（独立线程持有 ChildProcess 并 wait）
+const ProcessWaitWork = struct {
+    handle: u64,
+    name: []const u8,
+    wasm_path: []const u8,
+    start_ms: i64,
+    mgr: ?*plugin_mod.Manager,
+    done: std.atomic.Value(bool) = .{ .raw = false },
+    thread: ?std.Thread = null,
+
+    fn run(self: *ProcessWaitWork) void {
+        defer {
+            self.done.store(true, .release);
+            g_alloc.destroy(self);
+        }
+
+        const child_ptr = g_proc_map.get(self.handle) orelse return;
+        const term = child_ptr.wait() catch |err| {
+            std.debug.print("[进程] {s}: wait 失败 ({})\n", .{ self.name, err });
+            if (self.mgr) |pm| {
+                pm.setResult(self.handle, .failed, -1, 0, "wait error");
+            }
+            notifyCorePluginEvent(self.handle, .failed);
+            cleanupProcess(self.handle, self.wasm_path, true);
+            return;
+        };
+
+        const duration_ms: u64 = @intCast(std.time.milliTimestamp() - self.start_ms);
+        const exit_code: i32 = switch (term) {
+            .Exited => |code| @intCast(code),
+            .Signal => |sig| @intCast(sig),
+            .Stopped => |sig| @intCast(sig),
+            else => -1,
+        };
+
+        const state: plugin_mod.State = if (exit_code == 0) .completed else .failed;
+        const err_msg: ?[]const u8 = if (exit_code != 0) "plugin_runner exited non-zero" else null;
+
+        std.debug.print("[进程] {s} exit={d} ({}, {d}ms)\n", .{ self.name, exit_code, state, duration_ms });
+
+        if (self.mgr) |pm| {
+            pm.setResult(self.handle, state, exit_code, duration_ms, err_msg);
+        }
+        notifyCorePluginEvent(self.handle, state);
+
+        cleanupProcess(self.handle, self.wasm_path, true);
+    }
+};
+
+/// 清理进程模式的资源（ChildProcess + 临时 wasm 文件）
+fn cleanupProcess(handle: u64, wasm_path: []const u8, free_wasm_path: bool) void {
+    if (g_proc_map.get(handle)) |child_ptr| {
+        // 已经被 cleanup 过吗？fetchPutAssumeCapacity 不适合，直接 remove
+        if (g_proc_map.remove(handle)) {
+            g_alloc.destroy(child_ptr);
+        }
+    }
+    if (free_wasm_path and wasm_path.len > 0) {
+        std.fs.cwd().deleteFile(wasm_path) catch {};
+        g_alloc.free(wasm_path);
+    }
+}
+
+fn launchPluginProcess(
+    handle: u64,
+    name: []const u8,
+    owned_bytes: []const u8,
+    cfg: PlugConfig,
+    wait: bool,
+) !u64 {
+    var bytes_owned = true;
+    defer if (bytes_owned) g_alloc.free(owned_bytes);
+
+    // 确保目录存在
+    std.fs.cwd().makeDir("wasm-cache") catch {};
+
+    // 1. 写临时 wasm 文件
+    const wasm_path = std.fmt.allocPrint(g_alloc, "wasm-cache/plugin_{d}.wasm", .{handle}) catch {
+        reportPluginError(handle, -10, "alloc path failed");
+        return error.PluginLaunchFailed;
+    };
+    // 手动管理 path_owned（避免 defer double free）
+
+    std.fs.cwd().writeFile(.{ .sub_path = wasm_path, .data = owned_bytes }) catch |err| {
+        g_alloc.free(wasm_path);
+        std.debug.print("[错误] {s}: 写临时 wasm 文件失败 ({})\n", .{ name, err });
+        reportPluginError(handle, -11, "write temp wasm failed");
+        return error.PluginLaunchFailed;
+    };
+    bytes_owned = false; // 文件写完，副本独立
+
+    // 2. spawn plugin_runner.exe
+    const timeout_str = std.fmt.allocPrint(g_alloc, "{d}", .{cfg.timeout_ms}) catch |err| {
+        g_alloc.free(wasm_path);
+        std.debug.print("[错误] {s}: timeout alloc ({})\n", .{ name, err });
+        return error.PluginLaunchFailed;
+    };
+    defer g_alloc.free(timeout_str);
+
+    const argv = [_][]const u8{ "zig-out/bin/plugin_runner.exe", wasm_path, timeout_str };
+    const child_ptr = g_alloc.create(std.process.Child) catch {
+        g_alloc.free(wasm_path);
+        reportPluginError(handle, -12, "alloc ChildProcess");
+        return error.PluginLaunchFailed;
+    };
+    child_ptr.* = std.process.Child.init(&argv, g_alloc);
+    child_ptr.stdin_behavior = .Close;
+    child_ptr.stdout_behavior = .Inherit;
+    child_ptr.stderr_behavior = .Inherit;
+
+    child_ptr.spawn() catch |err| {
+        g_alloc.destroy(child_ptr);
+        g_alloc.free(wasm_path);
+        std.debug.print("[错误] {s}: spawn plugin_runner 失败 ({})\n", .{ name, err });
+        reportPluginError(handle, -13, "spawn plugin_runner failed");
+        return error.PluginLaunchFailed;
+    };
+
+    g_proc_map.put(handle, child_ptr) catch {
+        std.debug.print("[错误] {s}: g_proc_map.put 失败\n", .{name});
+        _ = child_ptr.kill() catch null;
+        g_alloc.destroy(child_ptr);
+        g_alloc.free(wasm_path);
+        return error.PluginLaunchFailed;
+    };
+
+    std.debug.print("[进程] {s} (handle={d}) plugin_runner spawned\n", .{ name, handle });
+
+    const mgr = g_plugin_manager;
+    const start_ms = std.time.milliTimestamp();
+
+    if (wait) {
+        // 同步等待
+        const term = child_ptr.wait() catch |err| {
+            std.debug.print("[进程] {s}: wait 失败 ({})\n", .{ name, err });
+            reportPluginError(handle, -14, "child wait error");
+            _ = g_proc_map.remove(handle);
+            g_alloc.destroy(child_ptr);
+            g_alloc.free(wasm_path);
+            return error.PluginLaunchFailed;
+        };
+        const duration_ms: u64 = @intCast(std.time.milliTimestamp() - start_ms);
+        const exit_code: i32 = switch (term) {
+            .Exited => |code| @intCast(code),
+            .Signal => |sig| @intCast(sig),
+            .Stopped => |sig| @intCast(sig),
+            else => -1,
+        };
+        const state: plugin_mod.State = if (exit_code == 0) .completed else .failed;
+        const err_msg: ?[]const u8 = if (exit_code != 0) "plugin_runner exited non-zero" else null;
+        if (mgr) |pm| pm.setResult(handle, state, exit_code, duration_ms, err_msg);
+        _ = g_proc_map.remove(handle);
+        g_alloc.destroy(child_ptr);
+        g_alloc.free(wasm_path);
+        return handle;
+    }
+
+    // 异步模式：spawn helper thread（helper 持有 wasm_path 所有权）
+    const work = g_alloc.create(ProcessWaitWork) catch {
+        reportPluginError(handle, -15, "alloc ProcessWaitWork");
+        _ = g_proc_map.remove(handle);
+        _ = child_ptr.kill() catch null;
+        g_alloc.destroy(child_ptr);
+        g_alloc.free(wasm_path);
+        return error.PluginLaunchFailed;
+    };
+    work.* = .{
+        .handle = handle,
+        .name = name,
+        .wasm_path = wasm_path,
+        .mgr = mgr,
+        .start_ms = start_ms,
+    };
+
+    work.thread = std.Thread.spawn(.{}, ProcessWaitWork.run, .{work}) catch |err| {
+        std.debug.print("[错误] {s}: helper thread spawn 失败 ({})\n", .{ name, err });
+        _ = g_proc_map.remove(handle);
+        _ = child_ptr.kill() catch null;
+        g_alloc.destroy(child_ptr);
+        g_alloc.free(wasm_path);
+        g_alloc.destroy(work);
+        reportPluginError(handle, -16, "wait thread spawn failed");
+        return err;
+    };
+
+    return handle;
+}
+
 pub fn main() !void {
     initOsNameBuf();
 
@@ -919,6 +1166,10 @@ pub fn main() !void {
     defer _ = gpa.deinit();
     const alloc = gpa.allocator();
     g_alloc = alloc;
+
+    // ── 进程模式插件 ChildProcess 表 ─────────────────────────
+    g_proc_map = std.AutoHashMap(u64, *std.process.Child).init(alloc);
+    defer g_proc_map.deinit();
 
     // ── 初始化 wasmtime Engine 单例 ────────────────────────
     g_engine.init() catch |err| {
@@ -1688,6 +1939,11 @@ pub fn main() !void {
             g_disc = sidecar.discovery();
             if (g_disc) |*d| discovery_mod.setDiscovery(d);
 
+            // P1: 注册事件回调 — Rust sidecar 拓扑变化时写 inbox/topology_changed.json
+            // Core drainInbox 读到后触发 pollDhtTopology，替代 30s 盲拉
+            sidecar.core.on_event = sidecarOnEvent;
+            sidecar.core.on_event_ctx = null;
+
             control_server = try control_mod.Server.init(alloc, .{
                 .host = cfg.control_host,
                 .port = cfg.control_port,
@@ -1736,11 +1992,23 @@ pub fn main() !void {
             std.debug.print("[skip] {s}: embedded file {s} not found\n", .{ name, plug_cfg.embed_path });
             continue;
         };
-        const thread = std.Thread.spawn(.{}, runPlugin, .{ plug_cfg, wasm_data, network_enabled }) catch |err| {
-            std.debug.print("[error] 无法启动插件线程 {s}: {}\n", .{ name, err });
-            continue;
-        };
-        try threads.append(thread);
+
+        if (plug_cfg.isolation == .process) {
+            // ── 进程模式：spawn plugin_runner.exe（异步） ──
+            const owned = try alloc.dupe(u8, wasm_data);
+            _ = launchPluginProcess(0, name, owned, plug_cfg, false) catch |err| {
+                std.debug.print("[error] 无法启动进程模式插件 {s}: {}\n", .{ name, err });
+                alloc.free(owned);
+                continue;
+            };
+        } else {
+            // ── 线程模式（原有路径） ──
+            const thread = std.Thread.spawn(.{}, runPlugin, .{ plug_cfg, wasm_data, network_enabled }) catch |err| {
+                std.debug.print("[error] 无法启动插件线程 {s}: {}\n", .{ name, err });
+                continue;
+            };
+            try threads.append(thread);
+        }
     }
 
     for (threads.items) |t| t.join();

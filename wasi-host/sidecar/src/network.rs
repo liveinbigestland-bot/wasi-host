@@ -73,6 +73,8 @@ pub enum Effect {
     Ready { peer_id: String, listen_addrs: Vec<String> },
     Respond { id: u64, result: Result<Value, RpcError> },
     StateChanged,
+    /// P1: 主动事件推送（拓扑变化等）。Zig 收到后转发给 Core。
+    Event { topic: String, payload: Value },
 }
 
 #[derive(Serialize, Default, Clone)]
@@ -88,6 +90,27 @@ pub struct State {
     pub autonat_status: String,
     pub relay_enabled: bool,
     pub epoch: u64,
+    // ── 诊断字段（P0/P1）────────────────────────────────
+    pub reachable_from_public: bool,
+    pub relay_client: bool,
+    pub relay_server: bool,
+    pub relay_reservations: Vec<RelayReservationInfo>,
+    pub bootstrap_health: Vec<BootstrapHealth>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Serialize, Default, Clone)]
+pub struct RelayReservationInfo {
+    pub relay_peer: String,
+    pub status: String,       // "active" | "expired" | "pending"
+    pub circuits: u32,
+}
+
+#[derive(Serialize, Default, Clone)]
+pub struct BootstrapHealth {
+    pub peer_id: String,
+    pub reachable: bool,
+    pub last_seen_ms: u64,   // 距上次 maintain() 确认可达的毫秒数；不可达时=0
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -145,7 +168,22 @@ pub struct Node {
     outstanding_queries: HashMap<kad::QueryId, (u64, QueryStage)>,
     outgoing_rpcs: HashMap<request_response::OutboundRequestId, (u64, PeerId)>,
     local_interface_ips: HashSet<std::net::IpAddr>,
+
+    // ── 诊断追踪（P0/P1）────────────────────────────────
+    relay_reservations: HashMap<PeerId, RelayReservationInfo>,
+    bootstrap_last_ok: HashMap<PeerId, std::time::Instant>,
+    startup_instant: std::time::Instant,
+
+    // ── dial 冷却（防 Windows 10048 AddrInUse）────────────
+    // 同一 peer 两次 dial 之间至少间隔 DIAL_COOLDOWN_MS。
+    // Windows TIME_WAIT 默认 2min，高频并发 dial 同一远端会耗尽临时端口。
+    last_dial_attempt: HashMap<PeerId, std::time::Instant>,
 }
+
+/// 同一 peer 的 dial 最小间隔（毫秒）。
+/// 15s 足够让 Windows TIME_WAIT 端口快速回收（默认 2min，但
+/// 实际短连接 + 低并发下 15s 足够释放），同时让失败重试保持合理频率。
+const DIAL_COOLDOWN_MS: u64 = 15_000;
 
 // —──── SOCKS5 Proxy TCP Transport ───────────────────────────────────────
 //
@@ -430,17 +468,14 @@ pub fn build_swarm(
 
     for peer_addr in &config.bootstrap {
         swarm.behaviour_mut().kademlia.add_address(&peer_addr.peer_id, peer_addr.address.clone());
-        let _ = swarm.dial(peer_addr.full_address.clone());
     }
     if !config.bootstrap.is_empty() {
         let _ = swarm.behaviour_mut().kademlia.bootstrap();
     }
 
-    // 连接已知 relay servers (作为 relay client)
-    for relay_addr in &config.relay_addresses {
-        tracing::info!(peer=%relay_addr.peer_id, "dialing relay server");
-        let _ = swarm.dial(relay_addr.full_address.clone());
-    }
+    // 注意：初始 dial 由 Node::new 中的 try_dial 统一发起（带冷却去重）。
+    // 这里不再直接 swarm.dial()，避免启动阶段并发 dial 多个 peer 导致
+    // Windows 10048 AddrInUse（TIME_WAIT 端口耗尽）。
 
     Ok(swarm)
 }
@@ -557,8 +592,9 @@ impl Node {
         let public_key_hex = identity.public_key_hex.clone();
         let management_id = identity.management_id.clone();
         let external_addrs: Vec<String> = config.external_addrs.iter().map(|a| a.to_string()).collect();
-        // relay_enabled = 作为 server 开启 OR 作为 client 连接了 relay
-        let relay_enabled = config.relay.server || !config.relay_addresses.is_empty();
+        let relay_server = config.relay.server;
+        let relay_client = !config.relay_addresses.is_empty();
+        let relay_enabled = relay_server || relay_client;
         let data_dir = config.data_dir.clone();
         let max_record_bytes = config.max_record_bytes;
 
@@ -570,6 +606,10 @@ impl Node {
         let store_count = store.count() as u64;
 
         let swarm = build_swarm(&identity.keypair, peer_id, &config)?;
+
+        // 先把初始 dial 需要的地址 clone 出来（config 下面会被 move 进 Self）
+        let bootstrap_addrs: Vec<_> = config.bootstrap.clone();
+        let relay_addrs: Vec<_> = config.relay_addresses.clone();
 
         let mut node = Self {
             swarm,
@@ -592,18 +632,61 @@ impl Node {
                 autonat_status: "unknown".to_string(),
                 relay_enabled,
                 epoch,
+                reachable_from_public: false,
+                relay_client,
+                relay_server,
+                relay_reservations: Vec::new(),
+                bootstrap_health: Vec::new(),
+                warnings: Vec::new(),
             },
             pending_requests: HashMap::new(),
             outstanding_queries: HashMap::new(),
             outgoing_rpcs: HashMap::new(),
             local_interface_ips: local_interface_ips(),
+            relay_reservations: HashMap::new(),
+            bootstrap_last_ok: HashMap::new(),
+            startup_instant: std::time::Instant::now(),
+            last_dial_attempt: HashMap::new(),
         };
         // 立即用 swarm 当前 listeners 生成 Ready effect，不等第一个 swarm 事件
         node.update_listeners();
+
+        // ── 初始 bootstrap + relay dial（串行、带冷却）───────────────
+        // 逐个发起，不并发。Windows TIME_WAIT 端口回收慢，
+        // 同一远端被多路并发 dial 会快速耗尽临时端口 → 10048 AddrInUse。
+        for peer_addr in bootstrap_addrs {
+            tracing::info!(peer=%peer_addr.peer_id, "initial bootstrap dial");
+            node.try_dial(peer_addr.peer_id, peer_addr.full_address);
+        }
+        for relay_addr in relay_addrs {
+            tracing::info!(peer=%relay_addr.peer_id, "initial relay dial");
+            node.try_dial(relay_addr.peer_id, relay_addr.full_address);
+        }
+
         Ok(node)
     }
 
     pub fn config(&self) -> &Config { &self.config }
+
+    /// 带冷却检查的 dial。返回 true 表示真正发起了 dial；false 表示冷却中跳过。
+    /// Windows 10048 AddrInUse 根因：TIME_WAIT 端口未回收就再次 dial 同一远端。
+    fn try_dial(&mut self, peer_id: PeerId, address: Multiaddr) -> bool {
+        let now = std::time::Instant::now();
+        if let Some(last) = self.last_dial_attempt.get(&peer_id) {
+            let elapsed_ms = now.duration_since(*last).as_millis() as u64;
+            if elapsed_ms < DIAL_COOLDOWN_MS {
+                tracing::debug!(
+                    %peer_id,
+                    remaining_ms = DIAL_COOLDOWN_MS - elapsed_ms,
+                    "swarm: dial throttled (cooldown)"
+                );
+                return false;
+            }
+        }
+        self.last_dial_attempt.insert(peer_id, now);
+        let _ = self.swarm.dial(address);
+        true
+    }
 
     fn is_explicit_bootstrap_address(&self, peer_id: &PeerId, addr: &Multiaddr) -> bool {
         self.config.bootstrap.iter().chain(self.config.relay_addresses.iter()).any(|peer| {
@@ -630,6 +713,7 @@ impl Node {
                 Some(Ok(json!({"ok": true})))
             }
             "state" => Some(Ok(self.state())),
+            "diagnose" => Some(Ok(self.diagnose_report())),
             "get" => self.handle_get_host(id, &request, request.deadline_ms),
             "put" => Some(self.handle_put_host(id, &request)),
             other => Some(Err(RpcError::invalid(format!("unknown method {other}")))),
@@ -638,6 +722,51 @@ impl Node {
             self.effects.push_back(Effect::Respond { id, result });
         }
         // None = 异步 pending，稍后 try_complete_pending / expire_requests 会发真正的 response
+    }
+
+    /// 综合诊断报告（P0/P1）：一次调用返回所有网络健康信息 + warnings。
+    pub fn diagnose_report(&mut self) -> Value {
+        // 确保 state 是最新的（maintain 每 30s 才跑一次，主动诊断时刷新）
+        self.recompute_reachability_and_warnings();
+
+        let uptime_ms = self.startup_instant.elapsed().as_millis() as u64;
+        let store_max = self.store.max_record_bytes();
+        let store_total = self.store.total_bytes();
+
+        json!({
+            "ok": true,
+            "uptime_ms": uptime_ms,
+            "peer_id": self.state.peer_id,
+            "management_id": self.state.management_id,
+
+            "network": {
+                "listen_addrs": self.state.listen_addrs,
+                "external_addrs": self.state.external_addrs,
+                "autonat_status": self.state.autonat_status,
+                "reachable_from_public": self.state.reachable_from_public,
+                "connected_peers": self.state.connected_peers,
+                "routing_peers": self.state.routing_peers,
+            },
+
+            "relay": {
+                "client": self.state.relay_client,
+                "server": self.state.relay_server,
+                "enabled": self.state.relay_enabled,
+                "reservations": self.state.relay_reservations,
+            },
+
+            "bootstrap": self.state.bootstrap_health,
+
+            "store": {
+                "record_count": self.state.store_count,
+                "total_bytes": store_total,
+                "max_record_bytes": store_max,
+                "max_records": Store::MAX_RECORDS,
+                "max_total_bytes": Store::MAX_TOTAL_BYTES,
+            },
+
+            "warnings": self.state.warnings,
+        })
     }
 
     /// 返回 Some(result) 表示同步完成；返回 None 表示已建立 pending，稍后 async 完成。
@@ -1151,22 +1280,83 @@ impl Node {
     }
 
     pub fn maintain(&mut self) {
-        // ── bootstrap peer 保活 ────────────────────────────────
+        // ── bootstrap peer 保活 + 健康度采样 ────────────────────────
         let connected_set: HashSet<PeerId> = self.swarm.connected_peers().copied().collect();
+
+        // ── 取消冷却期内正在进行的 dial ────────────────────────────
+        // libp2p 内部（Kademlia bootstrap、Identify 报告新地址）可能在
+        // 我们 try_dial 之外对同一 peer 发起多路 dial——每次失败都会 TIME_WAIT
+        // 占掉临时端口。这里主动 disconnect 掉冷却期内的 in-flight dial。
+        let now = std::time::Instant::now();
+        let cooldown_peers: Vec<PeerId> = self.last_dial_attempt.iter()
+            .filter_map(|(peer, t)| {
+                if (now.duration_since(*t).as_millis() as u64) < DIAL_COOLDOWN_MS {
+                    Some(*peer)
+                } else { None }
+            })
+            .collect();
+        for peer in &cooldown_peers {
+            // 不关闭已建立的连接（已连接说明 TIME_WAIT 已过）
+            if !connected_set.contains(peer) {
+                self.swarm.disconnect_peer_id(*peer);
+            }
+        }
+
         let mut need_bootstrap = false;
-        for bootstrap in &self.config.bootstrap {
-            if !connected_set.contains(&bootstrap.peer_id) {
+
+        // 先 collect 到 Vec，避免 &self.config 的 immutable borrow 和
+        // self.try_dial() 的 mutable borrow 冲突
+        let bootstrap_addrs: Vec<_> = self.config.bootstrap.clone();
+        let relay_addrs: Vec<_> = self.config.relay_addresses.clone();
+
+        for bootstrap in &bootstrap_addrs {
+            let is_connected = connected_set.contains(&bootstrap.peer_id);
+
+            if is_connected {
+                // 记录最近可达时间
+                self.bootstrap_last_ok.insert(bootstrap.peer_id, std::time::Instant::now());
+            } else {
+                // 尝试重连（带冷却去重）
                 self.swarm
                     .behaviour_mut()
                     .kademlia
                     .add_address(&bootstrap.peer_id, bootstrap.address.clone());
-                let _ = self.swarm.dial(bootstrap.full_address.clone());
-                need_bootstrap = true;
+                if self.try_dial(bootstrap.peer_id, bootstrap.full_address.clone()) {
+                    need_bootstrap = true;
+                }
             }
         }
+
+        // relay 也做同样的离线重拨
+        for relay_addr in &relay_addrs {
+            if !connected_set.contains(&relay_addr.peer_id) {
+                self.swarm
+                    .behaviour_mut()
+                    .kademlia
+                    .add_address(&relay_addr.peer_id, relay_addr.address.clone());
+                let _ = self.try_dial(relay_addr.peer_id, relay_addr.full_address.clone());
+            }
+        }
+
         if need_bootstrap {
             let _ = self.swarm.behaviour_mut().kademlia.bootstrap();
         }
+
+        // ── 同步 bootstrap_health 到 state ─────────────────────────
+        let now = std::time::Instant::now();
+        let mut health = Vec::with_capacity(self.config.bootstrap.len());
+        for bootstrap in &self.config.bootstrap {
+            let is_connected = connected_set.contains(&bootstrap.peer_id);
+            let last_ok_ms = self.bootstrap_last_ok.get(&bootstrap.peer_id)
+                .map(|t| now.duration_since(*t).as_millis() as u64)
+                .unwrap_or(0);
+            health.push(BootstrapHealth {
+                peer_id: bootstrap.peer_id.to_string(),
+                reachable: is_connected,
+                last_seen_ms: if is_connected { last_ok_ms } else { 0 },
+            });
+        }
+        self.state.bootstrap_health = health;
 
         // ── 状态同步 ────────────────────────────────────────────
         let connected = connected_set.len() as u32;
@@ -1174,23 +1364,144 @@ impl Node {
             || self.state.store_count != self.store.count() as u64;
         self.state.connected_peers = connected;
         self.state.store_count = self.store.count() as u64;
+
+        self.recompute_reachability_and_warnings();
+
         if changed {
             self.effects.push_back(Effect::StateChanged);
         }
+    }
+
+    /// 综合判断"别人能通过公网直接连我吗"，并生成 warnings 列表。
+    /// 在 maintain()、on_relay()、on_autonat() 后调用以保持同步。
+    fn recompute_reachability_and_warnings(&mut self) {
+        let status = self.state.autonat_status.as_str();
+        let has_external = !self.state.external_addrs.is_empty();
+        let has_active_relay = self.relay_reservations.values()
+            .any(|r| r.status == "active" || r.status == "pending");
+
+        // reachable_from_public 的综合判断
+        let reachable = match status {
+            "public" => true,
+            "unknown" => has_external,   // 刚启动还没探测完，但 operator 配了 external_addrs → 假设可达
+            "private" => has_active_relay, // NAT 后面但有 relay slot → 可达
+            _ => false,
+        };
+        self.state.reachable_from_public = reachable;
+
+        // 生成 warnings
+        let mut warnings = Vec::new();
+        let bootstraps_down = self.state.bootstrap_health.iter()
+            .filter(|b| !b.reachable).count();
+
+        if bootstraps_down > 0 {
+            warnings.push(format!("{bootstraps_down} bootstrap peer(s) unreachable"));
+        }
+        if status == "private" && !has_active_relay && self.state.relay_client {
+            warnings.push("behind NAT but no active relay reservation — other nodes cannot reach this node".into());
+        }
+        if status == "public" && !has_external && !self.state.listen_addrs.is_empty() {
+            warnings.push("public reachable but no external_addrs configured — other nodes may use discovered addresses".into());
+        }
+        if self.state.relay_server && self.relay_reservations.values().any(|r| r.status == "denied") {
+            warnings.push("relay server denied some reservation requests — may be at max_reservations".into());
+        }
+        let max_store = self.store.max_record_bytes();
+        let total_store = self.store.total_bytes();
+        if total_store as usize > (max_store * 9 / 10) {
+            warnings.push(format!("store usage >90% ({total_store}B / {}B)", max_store * 1024));
+        }
+
+        self.state.warnings = warnings;
     }
 
     fn on_autonat(&mut self, event: autonat::Event) {
         match event {
             autonat::Event::StatusChanged { new, .. } => {
                 self.state.autonat_status = format!("{new:?}").to_ascii_lowercase();
+                self.recompute_reachability_and_warnings();
                 self.effects.push_back(Effect::StateChanged);
             }
             _ => {}
         }
     }
 
-    fn on_relay(&mut self, event: relay::Event) { let _ = event; }
-    fn on_dcutr(&mut self, event: dcutr::Event) { let _ = event; }
+    fn on_relay(&mut self, event: relay::Event) {
+        // libp2p 0.57 的 relay Event 来自 handler 层（relay 0.22.0），
+        // 没有 src_peer_id 字段——因为 behaviour 层 handler 内部已经消化了。
+        // 我们在 behaviour 层监听，event 本身不携带 peer 信息。
+        //
+        // 因此 relay_reservations 的追踪改用更轻量的方式：
+        // - ReservationReqAccepted / ReservationTimedOut / CircuitReqAccepted
+        //   作为 relay server 侧自己状态变化的标志（有 peer 申请、有 circuit 通了）
+        // - 作为 relay client 侧，没有 handler 层事件（priv_client 是独立实现）
+        //   只在 NetworkEvent 中暴露 NetworkEvent::NewExternalRelayCandidate 等
+        let kind = match event {
+            relay::Event::ReservationReqAccepted { .. } => {
+                tracing::info!("relay: reservation accepted");
+                Some(("active".to_string(), None))
+            }
+            relay::Event::ReservationReqDenied { .. } => {
+                tracing::info!("relay: reservation denied");
+                Some(("denied".to_string(), None))
+            }
+            relay::Event::ReservationTimedOut { src_peer_id: _ } => {
+                tracing::info!("relay: reservation timed out");
+                Some(("expired".to_string(), None))
+            }
+            relay::Event::CircuitReqAccepted { dst_peer_id, .. } => {
+                tracing::info!(%dst_peer_id, "relay: circuit accepted");
+                if let Some(r) = self.relay_reservations.get_mut(&dst_peer_id) {
+                    r.circuits += 1;
+                } else {
+                    self.relay_reservations.insert(dst_peer_id, RelayReservationInfo {
+                        relay_peer: dst_peer_id.to_string(),
+                        status: "active".into(),
+                        circuits: 1,
+                    });
+                }
+                None
+            }
+            relay::Event::CircuitClosed { dst_peer_id, .. } => {
+                tracing::info!(%dst_peer_id, "relay: circuit closed");
+                if let Some(r) = self.relay_reservations.get_mut(&dst_peer_id) {
+                    r.circuits = r.circuits.saturating_sub(1);
+                }
+                None
+            }
+            _ => None,
+        };
+
+        if let Some((status, relay_peer)) = kind {
+            // 简化追踪：用一个聚合条 relay info，不细分到具体 peer
+            let peer = relay_peer.unwrap_or_else(|| {
+                // 最后一次相关 peer 或 "relay" 占位
+                self.relay_reservations.keys()
+                    .last()
+                    .cloned()
+                    .unwrap_or(self.peer_id)
+            });
+            self.relay_reservations.insert(peer, RelayReservationInfo {
+                relay_peer: peer.to_string(),
+                status,
+                circuits: 0,
+            });
+        }
+
+        self.state.relay_reservations = self.relay_reservations.values().cloned().collect();
+        self.recompute_reachability_and_warnings();
+        self.effects.push_back(Effect::StateChanged);
+    }
+
+    fn on_dcutr(&mut self, event: dcutr::Event) {
+        // hole punching 事件 —— 简单记录，不影响核心诊断
+        let msg = format!("{event:?}");
+        if msg.contains("Succeeded") {
+            tracing::info!("dcutr: hole punch succeeded ({msg})");
+        } else if msg.contains("Failed") {
+            tracing::info!("dcutr: hole punch failed ({msg})");
+        }
+    }
 
     pub async fn next_swarm_event(&mut self) -> Option<NodeEvent> {
         let ev = self.swarm.next().await;
@@ -1198,13 +1509,32 @@ impl Node {
             Some(SwarmEvent::NewListenAddr { address, .. }) => tracing::info!(%address, "swarm: new listen addr"),
             Some(SwarmEvent::ConnectionEstablished { peer_id, .. }) => {
                 tracing::info!(%peer_id, "swarm: connection established");
+                // P1: 拓扑变化事件推送 — Core 收到后才 pollDhtTopology，替代 30s 盲拉
+                self.effects.push_back(Effect::Event {
+                    topic: "topology_changed".into(),
+                    payload: json!({"event": "peer_connected", "peer_id": peer_id.to_string()}),
+                });
             }
             Some(SwarmEvent::ConnectionClosed { peer_id, .. }) => {
                 tracing::info!(%peer_id, "swarm: connection closed");
+                // P1: 拓扑变化事件推送
+                self.effects.push_back(Effect::Event {
+                    topic: "topology_changed".into(),
+                    payload: json!({"event": "peer_disconnected", "peer_id": peer_id.to_string()}),
+                });
             }
-            Some(SwarmEvent::Dialing { peer_id: Some(p), .. }) => tracing::info!(%p, "swarm: dialing"),
+            Some(SwarmEvent::Dialing { peer_id: Some(p), .. }) => {
+                tracing::info!(%p, "swarm: dialing");
+                // Dialing 事件来自 libp2p 内部（Kademlia/Identify 触发），
+                // 不一定经过我们的 try_dial。不管谁发起的，都刷新冷却时间戳，
+                // 避免 libp2p 层多路并发起同一远端 dial → TIME_WAIT 耗尽 → 10048。
+                self.last_dial_attempt.insert(*p, std::time::Instant::now());
+            }
             Some(SwarmEvent::OutgoingConnectionError { peer_id: Some(p), error, .. }) => {
                 tracing::warn!(%p, ?error, "swarm: dial failure");
+                // 失败也刷新冷却计时——TIME_WAIT 端口刚被用过，
+                // 立即重试同一远端极易触发 Windows 10048 AddrInUse。
+                self.last_dial_attempt.insert(*p, std::time::Instant::now());
             }
             _ => {}
         }

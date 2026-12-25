@@ -33,7 +33,8 @@ pub async fn run() -> Result<()> {
     }
 
     let config = Config::load(&config_path)?;
-    let identity = Identity::load(&config.key_file)?;
+    let (identity, source) = Identity::load(&config.key_file)?;
+    tracing::info!(?source, "identity loaded");
     let mut ipc = Ipc::connect(&ipc_addr, &token, SIDECAR_VERSION, NETWORK_PROTOCOL).await?;
     let epoch = ipc.epoch();
     let mut node = Node::new(config, identity, epoch)
@@ -103,6 +104,10 @@ pub async fn run() -> Result<()> {
                     if node.ready() {
                         ipc.send_state(node.state()).await?;
                     }
+                }
+                // P1: 主动事件推送 — Zig 侧识别 type="event" 转发给 Core
+                Effect::Event { topic, payload } => {
+                    ipc.send_event(&topic, payload).await?;
                 }
             }
         }

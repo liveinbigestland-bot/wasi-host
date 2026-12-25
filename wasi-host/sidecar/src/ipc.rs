@@ -190,6 +190,18 @@ impl Ipc {
         self.send(&value).await
     }
 
+    /// P1: 主动事件推送（无 id，Zig 侧识别 type="event"）
+    pub async fn send_event(&self, topic: &str, payload: Value) -> Result<()> {
+        self.send(&json!({
+            "v": 1,
+            "type": "event",
+            "epoch": self.epoch,
+            "topic": topic,
+            "payload": payload,
+        }))
+        .await
+    }
+
     async fn send(&self, value: &Value) -> Result<()> {
         let bytes = serde_json::to_vec(value)?;
         let mut writer = self.writer.lock().await;

@@ -72,6 +72,7 @@ var g_commands_ready: bool = false;
 var g_tick_count: u64 = 0;
 var g_last_tick_ms: i64 = 0;
 var g_hotreload_triggered: bool = false; // 防止重复触发热加载
+var g_demo_hotreload_enabled: bool = false; // config "hotreload_demo":true 时启用生产启动时的 demo
 var g_reload_hex_index: u32 = 0; // registry 遍历下标
 var g_state_change_count: u64 = 0; // pollPM 检测到的状态变化总数；metrics 沿用 "events" 键保持兼容
 var g_respawn_total: u32 = 0; // 累计 respawn 次数
@@ -514,6 +515,10 @@ export fn core_init(config_ptr: [*]const u8, config_len: u32) i32 {
             }
         }
     }
+
+    // 解析 hotreload_demo 开关 — 默认 false（生产不跑 demo）
+    // config.json 里加 "hotreload_demo":true 才启用启动时自动跑 hotreload demo
+    g_demo_hotreload_enabled = findSubstr(config, "\"hotreload_demo\":true") != null;
 
     log(LOG_INFO, "core initialized");
 
@@ -1221,9 +1226,60 @@ fn drainInbox(now_ms: i64) void {
             continue;
         }
 
+        // ── 事件驱动 PM 通知：worker 完成时原生壳写 pm_event 文件 ──
+        // 替代 Core 每 300ms 盲查 plugin_list_active 的轮询模式
+        // cmd.handle = handle, cmd.name = state_str (completed/failed/timeout/cancelled)
+        if (std.mem.eql(u8, action, "pm_event")) {
+            handlePmEvent(cmd.handle, cmd.name[0..cmd.name_len]);
+            deleteInboxPath(path);
+            continue;
+        }
+
+        // ── P1: 拓扑变化事件驱动 — Rust sidecar 检测到 peer 连接/断开时推送 ──
+        // 替代 Core 每 30s 盲拉 dht_get("__topology__") 的轮询模式
+        if (std.mem.eql(u8, action, "topology_changed")) {
+            pollDhtTopology(); // 立即拉最新拓扑
+            deleteInboxPath(path);
+            continue;
+        }
+
         const result = executeImmediateCommand(&cmd);
         emitControlResult(cmd.cmd_id, action, result > 0, result);
         deleteInboxPath(path);
+    }
+}
+
+/// 处理 worker 完成事件（事件驱动）。
+/// 复用 pollPM 的状态变化处理逻辑，但只针对单个 handle，不遍历全部。
+fn handlePmEvent(handle: u32, state_str: []const u8) void {
+    if (handle == 0 or handle >= MAX_PM_TRACKED) return;
+
+    // 状态映射 → code (4=completed, 5=failed, 6=timeout, 7=cancelled, 1=running等)
+    const state_code: u8 = if (std.mem.eql(u8, state_str, "completed")) 4 else if (std.mem.eql(u8, state_str, "failed")) 5 else if (std.mem.eql(u8, state_str, "timeout")) 6 else if (std.mem.eql(u8, state_str, "cancelled")) 7 else if (std.mem.eql(u8, state_str, "running")) 1 else return;
+
+    const last = g_seen_states[handle];
+    const is_new = last == 0;
+    const changed = !is_new and last != state_code;
+
+    if (is_new or changed) {
+        g_seen_states[handle] = state_code;
+        if (changed) g_state_change_count += 1;
+
+        // 终态（completed/failed/timeout/cancelled）才触发处理
+        if (state_code >= 4) {
+            // 构造简化 payload — autoUnload/smartHandleEvent 接受
+            var payload: [128]u8 = undefined;
+            var off: usize = 0;
+            off += (std.fmt.bufPrint(payload[off..], "{{\"handle\":{d}}}", .{handle}) catch "").len;
+
+            if (state_code == 4 or state_code == 7) {
+                autoUnload(payload[0..off]);
+            } else if (state_code == 5) {
+                smartHandleEvent(payload[0..off], .failed);
+            } else if (state_code == 6) {
+                smartHandleEvent(payload[0..off], .timeout);
+            }
+        }
     }
 }
 
@@ -1249,7 +1305,8 @@ export fn core_tick() void {
     }
 
     // sidecar ready 后触发热加载演示链（只触发一次）
-    if (!g_hotreload_triggered and g_tick_count > 10) {
+    // 仅在 config "hotreload_demo":true 时启用 — 生产默认不跑 demo
+    if (g_demo_hotreload_enabled and !g_hotreload_triggered and g_tick_count > 10) {
         const ready = dht_sidecar_ready();
         if (ready == 1) {
             runHotreloadDemo();
@@ -1257,20 +1314,30 @@ export fn core_tick() void {
         }
     }
 
-    // ── Core 自主 PM 轮询 (每 300ms) ──
-    // 替代原生壳 snapshotAll → 对比 → onEvent 的 ~40 行代码
+    // discover 的前提：sidecar ready。不再依赖 demo 触发——
+    // demo 没跑时（生产默认），discover 也要能正常工作。
+    if (!g_hotreload_triggered) {
+        const ready = dht_sidecar_ready();
+        if (ready == 1) g_hotreload_triggered = true;
+    }
+
+    // ── Core 自主 PM 轮询 (每 30s 兜底) ──
+    // 事件驱动后，worker 完成会写 pm_event → drainInbox 立即处理
+    // 30s 兜底只用于：inbox 写文件失败 / pm_event 丢消息 / sidecar_ready 状态检测
     {
-        const pm_interval_ms: i64 = 300;
+        const pm_interval_ms: i64 = 30000;
         if (g_last_tick_ms == 0 or (now_ms - g_pm_poll_last_ms >= pm_interval_ms)) {
             g_pm_poll_last_ms = now_ms;
             pollPM();
         }
     }
 
-    // ── Phase 35: DHT 拓扑轮询 (每 5s) ──
-    // 替代已删除的 on_event type 2/3 (new_node/dht_change)
+    // ── Phase 35: DHT 拓扑轮询 (每 5min 兜底) ──
+    // P1 事件驱动后，Rust sidecar 检测到 peer 连接/断开会推送 topology_changed 事件
+    // Core drainInbox 收到后立即 pollDhtTopology()
+    // 5min 兜底只用于：事件丢失 / sidecar 重启 / 首次启动
     {
-        const topo_interval_ms: i64 = 5000;
+        const topo_interval_ms: i64 = 5 * 60 * 1000;
         if (now_ms - g_topology_poll_last_ms >= topo_interval_ms) {
             g_topology_poll_last_ms = now_ms;
             pollDhtTopology();
@@ -1284,10 +1351,11 @@ export fn core_tick() void {
         emitMetrics();
     }
 
-    // ── 自动 discover 远端 peer 插件 + 版本冲突热更新 (每 30s) ──
+    // ── 自动 discover 远端 peer 插件 + 版本冲突热更新 (每 120s) ──
     // 需要: sidecar ready + 配置了 peer_ids + 不在运行中
+    // 原 30s 太高 — N 个 peer 每 30s 盲拉 registry 造成 N² DHT 流量；版本发布是低频事件
     if (g_hotreload_triggered and !g_discover_running and g_peer_id_count > 0) {
-        const discover_interval_ms: i64 = 30 * 1000;
+        const discover_interval_ms: i64 = 120 * 1000;
         if (g_last_discover_ms == 0 or (now_ms - g_last_discover_ms >= discover_interval_ms)) {
             const ready = dht_sidecar_ready();
             if (ready == 1) {
