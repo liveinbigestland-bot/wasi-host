@@ -1420,11 +1420,31 @@ fn provideFn(ctx: *anyopaque, _: std.mem.Allocator, hash_hex: []const u8, cache_
 }
 
 fn fetchStreamFn(ctx: *anyopaque, alloc: std.mem.Allocator, hash_hex: []const u8, peer_id: []const u8) anyerror![]u8 {
-    // 并行 fetch：单次调 fetch_parallel，Rust 内部 4 路并发拉 chunk
+    // 断点续传：从 partial 目录读已拉过的 chunk，算出 skip_offsets
     const core: *Core = @ptrCast(@alignCast(ctx));
+    const partial_dir = try std.fmt.allocPrint(core.allocator, "wasm-cache/{s}.partial", .{hash_hex});
+    defer core.allocator.free(partial_dir);
+
+    // 读 partial 目录里已有的 chunk 文件（文件名 = offset）
+    var skip_offsets = std.ArrayList(u64).init(core.allocator);
+    defer skip_offsets.deinit();
+
+    var dir = std.fs.cwd().openDir(partial_dir, .{ .iterate = true }) catch null;
+    if (dir) |*d| {
+        defer d.close();
+        var it = d.iterate();
+        while (it.next() catch null) |entry| {
+            // 文件名是 offset 的十进制字符串
+            const offset = std.fmt.parseInt(u64, entry.name, 10) catch continue;
+            skip_offsets.append(offset) catch {};
+        }
+    }
+
+    // 调 fetch_parallel，传 skip_offsets
     const params = try std.json.stringifyAlloc(core.allocator, .{
         .peer = peer_id,
         .hash = hash_hex,
+        .skip_offsets = skip_offsets.items,
     }, .{});
     defer core.allocator.free(params);
     const payload = try call(core, "fetch_parallel", params, core.request_timeout_ms * 4, false);
@@ -1434,7 +1454,9 @@ fn fetchStreamFn(ctx: *anyopaque, alloc: std.mem.Allocator, hash_hex: []const u8
     defer arena.deinit();
     const parsed = std.json.parseFromSlice(ParallelResult, arena.allocator(), payload, .{ .ignore_unknown_fields = true }) catch return error.ProtocolError;
 
-    // base64 解码完整 bin
+    // base64 解码新拉的 chunk（Rust 已拼接好新拉的部分）
+    // 注意：如果有 skip_offsets，返回的 bin 不含旧 chunk 的部分
+    // 旧 chunk 的完整拼接由上层 fetch() 在拿到新 bin 后处理
     return try @import("../plugin/content.zig").b64Decode(alloc, parsed.value.data);
 }
 

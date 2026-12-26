@@ -210,6 +210,8 @@ struct FetchParallelState {
     pending_offsets: Vec<u64>,
     /// 已收到的 chunk 数据（offset → data）
     chunks: std::collections::BTreeMap<u64, Vec<u8>>,
+    /// 断点续传：已跳过的 offset（Zig 本地已有的 chunk）
+    skip_offsets: std::collections::HashSet<u64>,
     /// 已完成的 chunk 数
     completed: usize,
     /// 总共需要的 chunk 数
@@ -822,8 +824,22 @@ impl Node {
         let peer: PeerId = peer_str.parse().ok()?;
         let hash = request.params.get("hash").and_then(|v| v.as_str())?.to_string();
 
-        // 第一步：先拉 offset=0，拿 total
-        let content_request = ContentRequest::FetchChunk { hash: hash.clone(), offset: 0, len: FETCH_CHUNK_SIZE };
+        // 断点续传：解析 skip_offsets（Zig 告诉 Rust 哪些 chunk 已经有了）
+        let skip_offsets: std::collections::HashSet<u64> = request.params.get("skip_offsets")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_u64()).collect())
+            .unwrap_or_default();
+
+        // 第一步：先拉 offset=0，拿 total（除非 offset=0 已经在 skip 列表里）
+        let content_request = if skip_offsets.contains(&0) {
+            // offset=0 已有，先随便拉一个非 skip 的 chunk 拿 total
+            // 找第一个不在 skip 列表的 offset
+            let probe_offset = (0..).map(|i| i * FETCH_CHUNK_SIZE)
+                .find(|off| !skip_offsets.contains(off))?;
+            ContentRequest::FetchChunk { hash: hash.clone(), offset: probe_offset, len: FETCH_CHUNK_SIZE }
+        } else {
+            ContentRequest::FetchChunk { hash: hash.clone(), offset: 0, len: FETCH_CHUNK_SIZE }
+        };
         let rpc_id = self.swarm.behaviour_mut().content.send_request(&peer, content_request);
 
         // 注册并行 fetch 状态
@@ -833,6 +849,7 @@ impl Node {
             total: 0,
             pending_offsets: Vec::new(),
             chunks: std::collections::BTreeMap::new(),
+            skip_offsets: skip_offsets.clone(),
             completed: 0,
             total_chunks: 0,
         });
@@ -1293,10 +1310,17 @@ impl Node {
                     // 第一个 chunk：拿到 total，算总 chunk 数，并行发起剩余 chunk
                     if state.total == 0 {
                         state.total = total;
-                        state.total_chunks = ((total + FETCH_CHUNK_SIZE - 1) / FETCH_CHUNK_SIZE) as usize;
-                        // 并行发起剩余 chunk（offset=0 已在进行）
-                        for i in 1..state.total_chunks {
+                        let all_chunks = ((total + FETCH_CHUNK_SIZE - 1) / FETCH_CHUNK_SIZE) as usize;
+                        // 断点续传：total_chunks = 总 chunk 数 - 已 skip 的 chunk 数
+                        // 注意：已 skip 的 chunk 不计入 completed，因为不需要拉
+                        state.total_chunks = all_chunks.saturating_sub(state.skip_offsets.len());
+                        // 并行发起剩余 chunk（跳过 skip_offsets 里已有的）
+                        for i in 1..all_chunks {
                             let next_offset = (i as u64) * FETCH_CHUNK_SIZE;
+                            // 断点续传：跳过 Zig 本地已有的 chunk
+                            if state.skip_offsets.contains(&next_offset) {
+                                continue;
+                            }
                             let req = ContentRequest::FetchChunk {
                                 hash: state.hash.clone(),
                                 offset: next_offset,
