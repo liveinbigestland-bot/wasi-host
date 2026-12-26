@@ -200,19 +200,29 @@ pub fn publish(alloc: std.mem.Allocator, bytes: []const u8) ![HASH_HEX_LEN]u8 {
     // 1. 写本地权威缓存
     try writeCache(&hex, bytes);
 
-    // 2. DHT put manifest（只放 root/size/peers 占位；peers 由 sidecar 注册后补充）
+    // 2. DHT put manifest（peers 初始包含自己）
+    const disc = discovery.getDiscovery() orelse return error.NoDiscovery;
     const key = try manifestKey(alloc, &hex);
     defer alloc.free(key);
     const owner = try contentOwner(alloc, &hex);
     defer alloc.free(owner);
-    const manifest_value = try serializeManifest(alloc, &hex, bytes.len, &.{});
+
+    // 拿自己的 peer_id，作为初始 peer 写进 manifest
+    var initial_peers: [1][]const u8 = undefined;
+    var my_peer: ?[]const u8 = null;
+    if (disc.state(alloc)) |state| {
+        my_peer = state.peer_id;
+        initial_peers[0] = state.peer_id;
+    } else |_| {}
+    defer if (my_peer) |p| alloc.free(p);
+
+    const manifest_value = try serializeManifest(alloc, &hex, bytes.len, &initial_peers);
     defer alloc.free(manifest_value);
 
-    const disc = discovery.getDiscovery() orelse return error.NoDiscovery;
     const ok = try disc.dhtPut(key, manifest_value, owner, @intFromEnum(Permission.public_read));
     if (!ok) return error.PublishRejected;
 
-    // 3. 注册本节点为提供方（Rust sidecar 未实现前返回 Unsupported，忽略）
+    // 3. 注册本节点为提供方（通知 sidecar 能响应 FetchChunk）
     const cache_path = try cachePath(alloc, &hex);
     defer alloc.free(cache_path);
     _ = disc.provide(alloc, &hex, cache_path) catch {};
