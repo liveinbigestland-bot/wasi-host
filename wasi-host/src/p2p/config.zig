@@ -27,6 +27,9 @@ pub const P2PConfig = struct {
     max_frame_bytes: u32 = 1024 * 1024,
     max_record_bytes: u32 = 1024 * 1024,
     relay: RelayConfig = .{},
+    /// 是否作为 voluntary seed 节点（自动注册到 DHT wasi-host/seeds KV）。
+    /// true 的节点定期 republish 自己的 PeerID；普通节点只 get 不写。
+    voluntary_seeding: bool = false,
 };
 
 pub fn validate(cfg: P2PConfig) !void {

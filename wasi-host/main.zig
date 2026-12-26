@@ -13,6 +13,7 @@ const plugin_mod = @import("src/plugin/manager.zig");
 const content_mod = @import("src/plugin/content.zig");
 const discovery_mod = @import("src/p2p/discovery.zig");
 const sidecar_mod = @import("src/p2p/sidecar_discovery.zig");
+const seeds_mod = @import("src/p2p/seeds.zig");
 const control_mod = @import("src/control/server.zig");
 
 /// 进程级分配器（runPlugin 作为线程入口时无法通过参数获得）
@@ -1964,6 +1965,20 @@ pub fn main() !void {
             control_active = true;
 
             std.debug.print("=== [P2P] 初始化完成 ===\n\n", .{});
+
+            // 动态 seed 列表：voluntary_seeding=true 的节点自动注册到 DHT
+            if (cfg.voluntary_seeding) {
+                if (g_disc) |*disc| {
+                    const state = disc.state(alloc) catch |err| {
+                        std.debug.print("[seeds] 获取 node state 失败: {}\n", .{err});
+                        return;
+                    };
+                    std.debug.print("[seeds] 注册为 voluntary seed: {s}\n", .{state.peer_id});
+                    seeds_mod.registerSelf(alloc, state.peer_id) catch |err| {
+                        std.debug.print("[seeds] 注册失败: {}\n", .{err});
+                    };
+                }
+            }
         } else {
             std.debug.print("[p2p] P2P 网络已禁用\n", .{});
         }
