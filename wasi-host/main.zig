@@ -2048,6 +2048,8 @@ pub fn main() !void {
         // 事件循环：每 20ms tick Core WASM，直到 run_duration_s 到期
         const start_ns = std.time.nanoTimestamp();
         var last_cmd_poll_ns: i128 = start_ns;
+        var last_republish_ns: i128 = start_ns;
+        const republish_interval_ns: i128 = 3600 * std.time.ns_per_s; // 1 小时
         var last_disc_state = g_disc != null;
         while (std.time.nanoTimestamp() - start_ns < @as(i128, run_duration) * 1_000_000_000) {
             if (g_core_instance) |*core| {
@@ -2106,6 +2108,24 @@ pub fn main() !void {
                 // Phase 36: metrics 由 Core 每 15s 自动 emit 到 outbox，
                 // 上方 pollCmd 循环会打印 [core→host] {"cmd":"metrics",...}
                 // 原生壳不再主动 coreControl("core_metrics")
+
+                // 后台 republish：每 1 小时重新注册自己为 seed
+                const republish_now = std.time.nanoTimestamp();
+                if (republish_now - last_republish_ns >= republish_interval_ns) {
+                    last_republish_ns = republish_now;
+                    if (p2p_cfg.?.voluntary_seeding) {
+                        if (g_disc) |*disc| {
+                            if (disc.state(g_alloc)) |state| {
+                                seeds_mod.registerSelf(g_alloc, state.peer_id) catch |err| {
+                                    std.debug.print("[seeds] republish 失败: {}\n", .{err});
+                                };
+                                std.debug.print("[seeds] republish 完成: {s}\n", .{state.peer_id});
+                            } else |err| {
+                                std.debug.print("[seeds] republish: 获取 state 失败: {}\n", .{err});
+                            }
+                        }
+                    }
+                }
             }
             std.time.sleep(20 * std.time.ns_per_ms);
         }
