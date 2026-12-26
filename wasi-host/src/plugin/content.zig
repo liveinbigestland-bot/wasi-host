@@ -221,7 +221,7 @@ pub fn publish(alloc: std.mem.Allocator, bytes: []const u8) ![HASH_HEX_LEN]u8 {
 }
 
 /// 从 DHT 拉取并验证；hash 不匹配即拒绝（防止持有节点以假内容应答）。
-/// v2 流程：读缓存 → DHT get manifest → stream 拉（暂 stub）→ 回退 v1 DHT value。
+/// v2 流程：读缓存 → DHT get manifest → stream 拉（manifest peers → seeds 补充）→ 回退 v1。
 pub fn fetch(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
     if (!isValidHash(hex)) return error.InvalidHash;
 
@@ -239,7 +239,8 @@ pub fn fetch(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
         var manifest = parseManifest(alloc, e.value) catch null;
         if (manifest) |*m| {
             defer m.deinit(alloc);
-            // 3. 尝试 stream 拉取（Rust 未实现前走回退）
+
+            // 3a. 先尝试 manifest 里的 peers
             for (m.peers) |peer| {
                 if (disc.fetchStream(alloc, hex, peer)) |bytes| {
                     errdefer alloc.free(bytes);
@@ -252,6 +253,43 @@ pub fn fetch(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
                 } else |_| {
                     // stream 失败，试下一个 peer
                 }
+            }
+
+            // 3b. manifest peers 全失败 → 从 seeds 列表补充 peer 候选
+            const seeds_mod = @import("../p2p/seeds.zig");
+            if (seeds_mod.getSeeds(alloc)) |seeds| {
+                defer {
+                    for (seeds) |s| {
+                        var seed_entry = s;
+                        seed_entry.deinit(alloc);
+                    }
+                    alloc.free(seeds);
+                }
+                for (seeds) |seed| {
+                    // 跳过已经试过的 peer（manifest 里已有的）
+                    var already_tried = false;
+                    for (m.peers) |p| {
+                        if (std.mem.eql(u8, p, seed.peer_id)) {
+                            already_tried = true;
+                            break;
+                        }
+                    }
+                    if (already_tried) continue;
+
+                    if (disc.fetchStream(alloc, hex, seed.peer_id)) |bytes| {
+                        errdefer alloc.free(bytes);
+                        const got = hashHex(bytes);
+                        if (std.mem.eql(u8, &got, hex)) {
+                            try writeCache(hex, bytes);
+                            return bytes;
+                        }
+                        alloc.free(bytes);
+                    } else |_| {
+                        // seed peer 也失败，试下一个
+                    }
+                }
+            } else |_| {
+                // getSeeds 失败，忽略
             }
         }
     }
