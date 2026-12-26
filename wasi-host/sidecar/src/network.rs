@@ -29,11 +29,13 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::config::Config;
 use crate::identity::Identity;
 use crate::ipc::{HostRequest, RpcError};
-use crate::protocol::{self, DhtRequest, DhtResponse, key_hash, request_response as build_request_response};
+use crate::protocol::{self, DhtRequest, DhtResponse, ContentRequest, ContentResponse, key_hash, request_response as build_request_response, content_request_response as build_content_request_response};
 use crate::store::Store;
 
 type DhtBehaviour = request_response::json::Behaviour<DhtRequest, DhtResponse>;
 type DhtEvent = request_response::Event<DhtRequest, DhtResponse>;
+type ContentBehaviour = request_response::json::Behaviour<ContentRequest, ContentResponse>;
+type ContentEvent = request_response::Event<ContentRequest, ContentResponse>;
 
 #[derive(NetworkBehaviour)]
 #[behaviour(to_swarm = "NodeEvent")]
@@ -42,6 +44,7 @@ pub struct NodeBehaviour {
     pub ping: ping::Behaviour,
     pub kademlia: kad::Behaviour<kad::store::MemoryStore>,
     pub dht: DhtBehaviour,
+    pub content: ContentBehaviour,
     pub autonat: autonat::Behaviour,
     pub relay: relay::Behaviour,
     pub dcutr: dcutr::Behaviour,
@@ -53,6 +56,7 @@ pub enum NodeEvent {
     Ping(ping::Event),
     Kademlia(kad::Event),
     Dht(DhtEvent),
+    Content(ContentEvent),
     AutoNat(autonat::Event),
     Relay(relay::Event),
     Dcutr(dcutr::Event),
@@ -62,6 +66,7 @@ impl From<identify::Event> for NodeEvent { fn from(e: identify::Event) -> Self {
 impl From<ping::Event> for NodeEvent { fn from(e: ping::Event) -> Self { Self::Ping(e) } }
 impl From<kad::Event> for NodeEvent { fn from(e: kad::Event) -> Self { Self::Kademlia(e) } }
 impl From<DhtEvent> for NodeEvent { fn from(e: DhtEvent) -> Self { Self::Dht(e) } }
+impl From<ContentEvent> for NodeEvent { fn from(e: ContentEvent) -> Self { Self::Content(e) } }
 impl From<autonat::Event> for NodeEvent { fn from(e: autonat::Event) -> Self { Self::AutoNat(e) } }
 impl From<relay::Event> for NodeEvent { fn from(e: relay::Event) -> Self { Self::Relay(e) } }
 impl From<dcutr::Event> for NodeEvent { fn from(e: dcutr::Event) -> Self { Self::Dcutr(e) } }
@@ -463,6 +468,7 @@ pub fn build_swarm(
         kad_config,
     );
     let dht = build_request_response();
+    let content = build_content_request_response();
     let autonat = autonat::Behaviour::new(local_peer_id, Default::default());
     // relay Behaviour 默认同时支持 client + server, 映射 JSON 里的限制参数
     let relay_config = relay::Config {
@@ -484,6 +490,7 @@ pub fn build_swarm(
         ping,
         kademlia,
         dht,
+        content,
         autonat,
         relay,
         dcutr,
@@ -780,8 +787,7 @@ impl Node {
         Ok(json!({"ok": true}))
     }
 
-    /// 过渡方案：从指定 peer 分块拉取 bin（offset=0, len=chunk_size）。
-    /// 简化版：单次拉一个 chunk，host 侧循环拼接。
+    /// 单次拉取一个 chunk（Content protocol 独立通道）。
     fn handle_fetch_host(&mut self, host_id: u64, request: &HostRequest) -> Option<Result<Value, RpcError>> {
         let peer_str = request.params.get("peer").and_then(|v| v.as_str())?;
         let peer: PeerId = peer_str.parse().ok()?;
@@ -789,11 +795,10 @@ impl Node {
         let offset = request.params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
         let len = request.params.get("len").and_then(|v| v.as_u64()).unwrap_or(FETCH_CHUNK_SIZE);
 
-        let dht_request = DhtRequest::Fetch { hash: hash.clone(), offset, len };
-        let rpc_id = self.swarm.behaviour_mut().dht.send_request(&peer, dht_request);
-        // 用 host_id 标记这是 fetch 响应（区别于普通 get pending）
+        let content_request = ContentRequest::FetchChunk { hash, offset, len };
+        let rpc_id = self.swarm.behaviour_mut().content.send_request(&peer, content_request);
         self.outgoing_rpcs.insert(rpc_id, (host_id, peer));
-        // 注册一个简单的 pending（让 try_complete_pending 能找到）
+        // 注册 pending（让 outbound failure 能清理）
         self.pending_requests.insert(host_id, PendingRequest {
             host_id,
             started_at: std::time::Instant::now(),
@@ -810,7 +815,7 @@ impl Node {
         None
     }
 
-    /// 过渡方案：4 路并行拉取整个 bin。
+    /// 4 路并行拉取整个 bin（Content protocol 独立通道）。
     /// 流程：先拉 offset=0 拿到 total → 算总 chunk 数 → 并行拉剩余 chunk。
     fn handle_fetch_parallel_host(&mut self, host_id: u64, request: &HostRequest) -> Option<Result<Value, RpcError>> {
         let peer_str = request.params.get("peer").and_then(|v| v.as_str())?;
@@ -818,10 +823,10 @@ impl Node {
         let hash = request.params.get("hash").and_then(|v| v.as_str())?.to_string();
 
         // 第一步：先拉 offset=0，拿 total
-        let dht_request = DhtRequest::Fetch { hash: hash.clone(), offset: 0, len: FETCH_CHUNK_SIZE };
-        let rpc_id = self.swarm.behaviour_mut().dht.send_request(&peer, dht_request);
+        let content_request = ContentRequest::FetchChunk { hash: hash.clone(), offset: 0, len: FETCH_CHUNK_SIZE };
+        let rpc_id = self.swarm.behaviour_mut().content.send_request(&peer, content_request);
 
-        // 注册并行 fetch 状态（pending_offsets 先空，等第一个 chunk 回来再算总 chunk 数）
+        // 注册并行 fetch 状态
         self.fetch_parallel_state.insert(host_id, FetchParallelState {
             peer,
             hash: hash.clone(),
@@ -1083,6 +1088,7 @@ impl Node {
             NodeEvent::Ping(e) => self.on_ping(e),
             NodeEvent::Kademlia(e) => self.on_kademlia(e),
             NodeEvent::Dht(e) => self.on_dht(e),
+            NodeEvent::Content(e) => self.on_content(e),
             NodeEvent::AutoNat(e) => self.on_autonat(e),
             NodeEvent::Relay(e) => self.on_relay(e),
             NodeEvent::Dcutr(e) => self.on_dcutr(e),
@@ -1220,71 +1226,6 @@ impl Node {
                 }
                 Message::Response { request_id, response } => {
                     let Some((host_id, remote)) = self.outgoing_rpcs.remove(&request_id) else { return };
-                    // 过渡方案：Chunk 响应处理（区分串行 fetch 和并行 fetch_parallel）
-                    if let DhtResponse::Chunk { data, offset, total } = &response {
-                        // base64 解码 chunk
-                        let chunk_bytes = base64::engine::general_purpose::STANDARD.decode(data)
-                            .unwrap_or_default();
-
-                        // 检查是不是并行 fetch 的 host
-                        if let Some(state) = self.fetch_parallel_state.get_mut(&host_id) {
-                            // 第一个 chunk：拿到 total，算总 chunk 数，并行发起剩余 chunk
-                            if state.total == 0 {
-                                state.total = *total;
-                                state.total_chunks = ((total + FETCH_CHUNK_SIZE - 1) / FETCH_CHUNK_SIZE) as usize;
-                                // 并行发起剩余 chunk（offset=0 已在进行）
-                                for i in 1..state.total_chunks {
-                                    let next_offset = (i as u64) * FETCH_CHUNK_SIZE;
-                                    let req = DhtRequest::Fetch {
-                                        hash: state.hash.clone(),
-                                        offset: next_offset,
-                                        len: FETCH_CHUNK_SIZE,
-                                    };
-                                    let rpc = self.swarm.behaviour_mut().dht.send_request(&state.peer, req);
-                                    state.pending_offsets.push(next_offset);
-                                    self.outgoing_rpcs.insert(rpc, (host_id, state.peer));
-                                }
-                            }
-                            state.completed += 1;
-                            state.chunks.insert(*offset, chunk_bytes);
-
-                            // 全部完成 → 拼接返回
-                            if state.completed == state.total_chunks {
-                                let mut all_data = Vec::new();
-                                for (_, chunk) in state.chunks.iter() {
-                                    all_data.extend_from_slice(chunk);
-                                }
-                                let encoded = base64::engine::general_purpose::STANDARD.encode(&all_data);
-                                let result = Ok(json!({ "data": encoded }));
-                                self.effects.push_back(Effect::Respond { id: host_id, result });
-                                self.fetch_parallel_state.remove(&host_id);
-                                self.pending_requests.remove(&host_id);
-                                return;
-                            }
-                        } else {
-                            // 串行 fetch：直接返回单个 chunk
-                            let result = Ok(json!({
-                                "data": data,
-                                "offset": offset,
-                                "total": total,
-                            }));
-                            self.effects.push_back(Effect::Respond { id: host_id, result });
-                            self.pending_requests.remove(&host_id);
-                            return;
-                        }
-                    }
-                    if let DhtResponse::NotFound = &response {
-                        // fetch 找不到对应 hash
-                        if let Some(pending) = self.pending_requests.get_mut(&host_id) {
-                            if !matches!(pending.kind, PendingKind::Get { .. }) {
-                                let result = Err(RpcError::internal("fetch: hash not found"));
-                                self.effects.push_back(Effect::Respond { id: host_id, result });
-                                self.pending_requests.remove(&host_id);
-                                self.fetch_parallel_state.remove(&host_id);
-                                return;
-                            }
-                        }
-                    }
                     let response = self.authorize_remote_found(host_id, &remote, response);
                     let pending = match self.pending_requests.get_mut(&host_id) {
                         Some(p) => p,
@@ -1307,6 +1248,103 @@ impl Node {
                 self.try_complete_pending(host_id);
             }
             _ => {}
+        }
+    }
+
+    /// 处理 Content protocol 事件（独立于 DHT 通道，专门用于 bin 分块拉取）。
+    fn on_content(&mut self, event: ContentEvent) {
+        use request_response::{Event, Message};
+        match event {
+            Event::Message { peer, message, .. } => match message {
+                // 入站：别人来拉 bin chunk
+                Message::Request { request, channel, .. } => {
+                    let response = self.classify_inbound_content(request);
+                    let _ = self.swarm.behaviour_mut().content.send_response(channel, response);
+                }
+                // 出站：我们发出去的 fetch 请求的响应回来
+                Message::Response { request_id, response } => {
+                    self.handle_content_response(request_id, response);
+                }
+            },
+            Event::OutboundFailure { request_id, .. } => {
+                let Some((host_id, _)) = self.outgoing_rpcs.remove(&request_id) else { return };
+                let result = Err(RpcError::internal("content fetch: outbound failure"));
+                self.effects.push_back(Effect::Respond { id: host_id, result });
+                self.pending_requests.remove(&host_id);
+                self.fetch_parallel_state.remove(&host_id);
+            }
+            Event::InboundFailure { .. } => {}
+            Event::ResponseSent { .. } => {}
+        }
+    }
+
+    /// 处理 outbound Content response（chunk 数据回来）。
+    fn handle_content_response(&mut self, request_id: libp2p::request_response::OutboundRequestId, response: ContentResponse) {
+        let Some((host_id, _remote)) = self.outgoing_rpcs.remove(&request_id) else { return };
+
+        match response {
+            ContentResponse::Chunk { data, offset, total } => {
+                // base64 解码 chunk
+                let chunk_bytes = base64::engine::general_purpose::STANDARD.decode(&data)
+                    .unwrap_or_default();
+
+                // 检查是不是并行 fetch 的 host
+                if let Some(state) = self.fetch_parallel_state.get_mut(&host_id) {
+                    // 第一个 chunk：拿到 total，算总 chunk 数，并行发起剩余 chunk
+                    if state.total == 0 {
+                        state.total = total;
+                        state.total_chunks = ((total + FETCH_CHUNK_SIZE - 1) / FETCH_CHUNK_SIZE) as usize;
+                        // 并行发起剩余 chunk（offset=0 已在进行）
+                        for i in 1..state.total_chunks {
+                            let next_offset = (i as u64) * FETCH_CHUNK_SIZE;
+                            let req = ContentRequest::FetchChunk {
+                                hash: state.hash.clone(),
+                                offset: next_offset,
+                                len: FETCH_CHUNK_SIZE,
+                            };
+                            let rpc = self.swarm.behaviour_mut().content.send_request(&state.peer, req);
+                            state.pending_offsets.push(next_offset);
+                            self.outgoing_rpcs.insert(rpc, (host_id, state.peer));
+                        }
+                    }
+                    state.completed += 1;
+                    state.chunks.insert(offset, chunk_bytes);
+
+                    // 全部完成 → 拼接返回
+                    if state.completed == state.total_chunks {
+                        let mut all_data = Vec::new();
+                        for (_, chunk) in state.chunks.iter() {
+                            all_data.extend_from_slice(chunk);
+                        }
+                        let encoded = base64::engine::general_purpose::STANDARD.encode(&all_data);
+                        let result = Ok(json!({ "data": encoded }));
+                        self.effects.push_back(Effect::Respond { id: host_id, result });
+                        self.fetch_parallel_state.remove(&host_id);
+                        self.pending_requests.remove(&host_id);
+                    }
+                } else {
+                    // 串行 fetch：直接返回单个 chunk
+                    let result = Ok(json!({
+                        "data": data,
+                        "offset": offset,
+                        "total": total,
+                    }));
+                    self.effects.push_back(Effect::Respond { id: host_id, result });
+                    self.pending_requests.remove(&host_id);
+                }
+            }
+            ContentResponse::NotFound => {
+                let result = Err(RpcError::internal("content fetch: hash not found"));
+                self.effects.push_back(Effect::Respond { id: host_id, result });
+                self.pending_requests.remove(&host_id);
+                self.fetch_parallel_state.remove(&host_id);
+            }
+            ContentResponse::Internal { message } => {
+                let result = Err(RpcError::internal(&format!("content fetch: {message}")));
+                self.effects.push_back(Effect::Respond { id: host_id, result });
+                self.pending_requests.remove(&host_id);
+                self.fetch_parallel_state.remove(&host_id);
+            }
         }
     }
 
@@ -1392,19 +1430,19 @@ impl Node {
                     Err(e) => DhtResponse::Internal { message: e.to_string() },
                 }
             }
-            // 过渡方案：注册本节点能提供的 bin（直接本地处理，不需要发回 host）
-            DhtRequest::Provide { hash, path } => {
-                self.store.provide_bin(hash, path);
-                DhtResponse::Provided { ok: true }
-            }
-            // 过渡方案：分块拉取 bin
-            DhtRequest::Fetch { hash, offset, len } => {
+        }
+    }
+
+    /// 处理入站 Content 请求（独立协议通道，别人来拉 bin）。
+    fn classify_inbound_content(&mut self, request: ContentRequest) -> ContentResponse {
+        match request {
+            ContentRequest::FetchChunk { hash, offset, len } => {
                 match self.store.read_bin_chunk(&hash, offset, len) {
                     Some((data, total)) => {
                         let encoded = base64::engine::general_purpose::STANDARD.encode(&data);
-                        DhtResponse::Chunk { data: encoded, offset, total }
+                        ContentResponse::Chunk { data: encoded, offset, total }
                     }
-                    None => DhtResponse::NotFound,
+                    None => ContentResponse::NotFound,
                 }
             }
         }

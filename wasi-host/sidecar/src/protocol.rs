@@ -1,4 +1,8 @@
 //! 自定义 DHT RPC 协议 — request-response over JSON。
+//!
+//! 包含两个独立的 request_response behaviour：
+//! - DHT（`/wasi-host/dht/1.0.0`）：键值存储的 Get/Put
+//! - Content（`/wasi-host/content/1.0`）：bin 分块拉取（替代过渡方案的 DHT Fetch）
 
 use libp2p::request_response::json;
 use libp2p::request_response::ProtocolSupport;
@@ -6,6 +10,7 @@ use libp2p::StreamProtocol;
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_NAME: &str = "/wasi-host/dht/1.0.0";
+pub const CONTENT_PROTOCOL_NAME: &str = "/wasi-host/content/1.0";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "method", content = "params")]
@@ -22,18 +27,6 @@ pub enum DhtRequest {
         record: crate::store::Record,
         replicated: bool,
     },
-    /// 过渡方案：注册本节点能提供 hash 对应的 bin 文件（供 Fetch 拉取）。
-    /// 复用现有 request_response 通道，不走新 libp2p stream protocol。
-    Provide {
-        hash: String,
-        path: String,
-    },
-    /// 过渡方案：分块拉取 bin。offset/len 由调用方控制（256KB chunk）。
-    Fetch {
-        hash: String,
-        offset: u64,
-        len: u64,
-    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -44,16 +37,46 @@ pub enum DhtResponse {
     Accepted { outcome: String, new_version: Option<u64> },
     Forbidden,
     Internal { message: String },
-    /// Provide 的响应。
-    Provided { ok: bool },
-    /// Fetch 的响应：base64 编码的 bin 分块。
-    Chunk { data: String, offset: u64, total: u64 },
 }
 
-/// 构造 JSON request-response behaviour。
+// ═══════════════════════════════════════════════════════════════
+// Content protocol（独立于 DHT，专门用于 bin 分块拉取）
+// ═══════════════════════════════════════════════════════════════
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "method", content = "params")]
+pub enum ContentRequest {
+    /// 拉取指定 hash 的 bin 分块。
+    FetchChunk {
+        hash: String,
+        offset: u64,
+        len: u64,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", content = "body")]
+pub enum ContentResponse {
+    /// 返回 base64 编码的 chunk 数据 + total size。
+    Chunk { data: String, offset: u64, total: u64 },
+    NotFound,
+    Internal { message: String },
+}
+
+/// 构造 DHT JSON request-response behaviour。
 pub fn request_response() -> json::Behaviour<DhtRequest, DhtResponse> {
     let protocol = StreamProtocol::try_from_owned(PROTOCOL_NAME.to_string())
         .expect("valid protocol name");
+    json::Behaviour::new(
+        [(protocol, ProtocolSupport::Full)],
+        Default::default(),
+    )
+}
+
+/// 构造 Content JSON request-response behaviour（独立通道）。
+pub fn content_request_response() -> json::Behaviour<ContentRequest, ContentResponse> {
+    let protocol = StreamProtocol::try_from_owned(CONTENT_PROTOCOL_NAME.to_string())
+        .expect("valid content protocol name");
     json::Behaviour::new(
         [(protocol, ProtocolSupport::Full)],
         Default::default(),
