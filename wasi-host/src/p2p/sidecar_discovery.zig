@@ -1403,23 +1403,71 @@ fn diagnoseFn(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
     return try allocator.dupe(u8, payload);
 }
 
-fn provideFn(ctx: *anyopaque, alloc: std.mem.Allocator, hash_hex: []const u8, cache_path: []const u8) anyerror!bool {
-    // Rust sidecar 尚未实现 stream_provide RPC，先 stub。
-    _ = ctx;
-    _ = alloc;
-    _ = hash_hex;
-    _ = cache_path;
-    return error.Unsupported;
+fn provideFn(ctx: *anyopaque, _: std.mem.Allocator, hash_hex: []const u8, cache_path: []const u8) anyerror!bool {
+    // 真实 RPC：通知 sidecar 注册本地 bin 文件路径
+    const core: *Core = @ptrCast(@alignCast(ctx));
+    const params = try std.json.stringifyAlloc(core.allocator, .{
+        .hash = hash_hex,
+        .path = cache_path,
+    }, .{});
+    defer core.allocator.free(params);
+    const payload = try call(core, "provide", params, core.request_timeout_ms, false);
+    defer core.allocator.free(payload);
+    var arena = std.heap.ArenaAllocator.init(core.allocator);
+    defer arena.deinit();
+    const parsed = std.json.parseFromSlice(ProvideResult, arena.allocator(), payload, .{ .ignore_unknown_fields = true }) catch return error.ProtocolError;
+    return parsed.value.ok;
 }
 
 fn fetchStreamFn(ctx: *anyopaque, alloc: std.mem.Allocator, hash_hex: []const u8, peer_id: []const u8) anyerror![]u8 {
-    // Rust sidecar 尚未实现 stream_fetch RPC，先 stub。
-    _ = ctx;
-    _ = alloc;
-    _ = hash_hex;
-    _ = peer_id;
-    return error.Unsupported;
+    // 真实 RPC：从指定 peer 拉取 bin 分块（简化版：单次拉整个 bin，offset=0）
+    const core: *Core = @ptrCast(@alignCast(ctx));
+    var offset: u64 = 0;
+    var total: u64 = 0;
+    var result = std.ArrayList(u8).init(alloc);
+    errdefer result.deinit();
+
+    // 循环拉取 chunk，直到 offset >= total
+    while (offset == 0 or offset < total) {
+        const params = try std.json.stringifyAlloc(core.allocator, .{
+            .peer = peer_id,
+            .hash = hash_hex,
+            .offset = offset,
+            .len = 262144, // 256KB chunk
+        }, .{});
+        defer core.allocator.free(params);
+        const payload = try call(core, "fetch", params, core.request_timeout_ms, false);
+        defer core.allocator.free(payload);
+
+        var arena = std.heap.ArenaAllocator.init(core.allocator);
+        defer arena.deinit();
+        const parsed = std.json.parseFromSlice(ChunkResult, arena.allocator(), payload, .{ .ignore_unknown_fields = true }) catch return error.ProtocolError;
+
+        const chunk = parsed.value;
+        // base64 解码
+        const decoded = try @import("../plugin/content.zig").b64Decode(alloc, chunk.data);
+        defer alloc.free(decoded);
+        try result.appendSlice(decoded);
+
+        offset = chunk.offset + decoded.len;
+        total = chunk.total;
+
+        // 防死循环：如果 chunk 为空但没到 total，退出
+        if (decoded.len == 0) break;
+    }
+
+    return try result.toOwnedSlice();
 }
+
+const ProvideResult = struct {
+    ok: bool,
+};
+
+const ChunkResult = struct {
+    data: []const u8,
+    offset: u64,
+    total: u64,
+};
 
 const vtable: discovery_mod.Discovery.VTable = .{
     .deinit = deinitFn,

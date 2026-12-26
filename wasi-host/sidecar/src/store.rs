@@ -178,13 +178,16 @@ pub struct Store {
     data_dir: PathBuf,
     max_record_bytes: usize,
     next_version: u64,
+    /// 过渡方案：本地注册的 bin 文件路径（hash → path）。
+    /// 供 Fetch 请求分块读取，不走 DHT record 大小限制。
+    provided_bins: HashMap<String, String>,
 }
 
 impl Store {
     /// 最大记录条数（签名不可变记录，拒绝自动驱逐）
-    const MAX_RECORDS: usize = 1024;
+    pub const MAX_RECORDS: usize = 1024;
     /// 所有记录 key+value+owner+public_key 总字节数上限
-    const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
+    pub const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
     pub fn load(data_dir: impl Into<PathBuf>, max_record_bytes: usize) -> Result<Self, StoreError> {
         let data_dir = data_dir.into();
         let mut store = Self {
@@ -192,6 +195,7 @@ impl Store {
             data_dir,
             max_record_bytes,
             next_version: 1,
+            provided_bins: HashMap::new(),
         };
         let path = store.snapshot_path();
         let bytes = match fs::read(&path) {
@@ -249,7 +253,27 @@ impl Store {
             data_dir: PathBuf::new(),
             max_record_bytes,
             next_version: 1,
+            provided_bins: HashMap::new(),
         }
+    }
+
+    /// 注册本地能提供的 bin 文件（hash → path）。
+    pub fn provide_bin(&mut self, hash: String, path: String) {
+        self.provided_bins.insert(hash, path);
+    }
+
+    /// 读取已注册 bin 的分块。返回 (data, total_size)。
+    pub fn read_bin_chunk(&self, hash: &str, offset: u64, len: u64) -> Option<(Vec<u8>, u64)> {
+        let path = self.provided_bins.get(hash)?;
+        let mut file = std::fs::File::open(path).ok()?;
+        let total = file.metadata().ok()?.len();
+        use std::io::{Seek, SeekFrom, Read};
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let end = std::cmp::min(offset + len, total);
+        let read_len = (end - offset) as usize;
+        let mut buf = vec![0u8; read_len];
+        file.read_exact(&mut buf).ok()?;
+        Some((buf, total))
     }
 
     pub fn put_local(
@@ -405,6 +429,16 @@ impl Store {
 
     pub fn count(&self) -> usize {
         self.records.len()
+    }
+
+    pub fn max_record_bytes(&self) -> usize {
+        self.max_record_bytes
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.records.values()
+            .map(|r| r.key.len() + r.value.len() + r.owner.len() + r.public_key.len() + r.signature.len())
+            .sum::<usize>() as u64
     }
 
     pub fn entries(&self) -> Vec<Record> {

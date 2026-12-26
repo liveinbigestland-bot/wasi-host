@@ -22,6 +22,18 @@ pub enum DhtRequest {
         record: crate::store::Record,
         replicated: bool,
     },
+    /// 过渡方案：注册本节点能提供 hash 对应的 bin 文件（供 Fetch 拉取）。
+    /// 复用现有 request_response 通道，不走新 libp2p stream protocol。
+    Provide {
+        hash: String,
+        path: String,
+    },
+    /// 过渡方案：分块拉取 bin。offset/len 由调用方控制（256KB chunk）。
+    Fetch {
+        hash: String,
+        offset: u64,
+        len: u64,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -32,6 +44,10 @@ pub enum DhtResponse {
     Accepted { outcome: String, new_version: Option<u64> },
     Forbidden,
     Internal { message: String },
+    /// Provide 的响应。
+    Provided { ok: bool },
+    /// Fetch 的响应：base64 编码的 bin 分块。
+    Chunk { data: String, offset: u64, total: u64 },
 }
 
 /// 构造 JSON request-response behaviour。

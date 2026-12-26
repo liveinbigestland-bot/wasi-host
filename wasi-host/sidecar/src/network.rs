@@ -10,6 +10,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use futures::{FutureExt, StreamExt};
+use base64::Engine;
 use libp2p::core::transport::{DialOpts, ListenerId, TransportError, TransportEvent};
 use libp2p::core::Transport;
 use libp2p::{
@@ -425,9 +426,16 @@ pub fn build_swarm(
         identify::Config::new("wasi-host/identify".to_string(), keypair.public())
     );
     let ping = ping::Behaviour::new(ping::Config::default());
-    let kademlia = kad::Behaviour::new(
+    // 使用 FilterBoth 模式：inbound PutRecord 事件会携带完整 Record（key+value），
+    // 而非默认 Unfiltered 模式下直接静默存储。这样我们能 hook registry/ 前缀的
+    // record 变更并推 peer_updated 事件给 Core。
+    // 注意：FilterBoth 下 record 不会自动写入 MemoryStore，需在事件回调中手动存储。
+    let mut kad_config = kad::Config::default();
+    kad_config.set_record_filtering(kad::StoreInserts::FilterBoth);
+    let kademlia = kad::Behaviour::with_config(
         local_peer_id,
         kad::store::MemoryStore::new(local_peer_id),
+        kad_config,
     );
     let dht = build_request_response();
     let autonat = autonat::Behaviour::new(local_peer_id, Default::default());
@@ -456,7 +464,11 @@ pub fn build_swarm(
         dcutr,
     };
 
-    let swarm_config = SwarmConfig::with_executor(|f| { tokio::spawn(f); });
+    // 默认 idle_connection_timeout = 10s，空闲连接 10s 后被关闭。
+    // DHT/kademlia query 完成后连接进入空闲，需要更长超时保持 peer 连接，
+    // 否则会 established → 10s closed → redial 循环。设为 10 分钟。
+    let swarm_config = SwarmConfig::with_executor(|f| { tokio::spawn(f); })
+        .with_idle_connection_timeout(std::time::Duration::from_secs(600));
     let mut swarm = Swarm::new(transport, behaviour, local_peer_id, swarm_config);
 
     for addr in &config.listen_addrs {
@@ -716,12 +728,58 @@ impl Node {
             "diagnose" => Some(Ok(self.diagnose_report())),
             "get" => self.handle_get_host(id, &request, request.deadline_ms),
             "put" => Some(self.handle_put_host(id, &request)),
+            // 过渡方案：注册本地能提供的 bin 文件
+            "provide" => Some(self.handle_provide_host(&request)),
+            // 过渡方案：从指定 peer 分块拉取 bin
+            "fetch" => self.handle_fetch_host(id, &request),
             other => Some(Err(RpcError::invalid(format!("unknown method {other}")))),
         };
         if let Some(result) = result {
             self.effects.push_back(Effect::Respond { id, result });
         }
         // None = 异步 pending，稍后 try_complete_pending / expire_requests 会发真正的 response
+    }
+
+    /// 过渡方案：host 通知 sidecar 注册本地 bin 文件路径。
+    fn handle_provide_host(&mut self, request: &HostRequest) -> Result<Value, RpcError> {
+        let hash = request.params.get("hash").and_then(|v| v.as_str())
+            .ok_or_else(|| RpcError::invalid("missing hash"))?
+            .to_string();
+        let path = request.params.get("path").and_then(|v| v.as_str())
+            .ok_or_else(|| RpcError::invalid("missing path"))?
+            .to_string();
+        self.store.provide_bin(hash, path);
+        Ok(json!({"ok": true}))
+    }
+
+    /// 过渡方案：从指定 peer 分块拉取 bin（offset=0, len=chunk_size）。
+    /// 简化版：单次拉一个 chunk，host 侧循环拼接。
+    fn handle_fetch_host(&mut self, host_id: u64, request: &HostRequest) -> Option<Result<Value, RpcError>> {
+        let peer_str = request.params.get("peer").and_then(|v| v.as_str())?;
+        let peer: PeerId = peer_str.parse().ok()?;
+        let hash = request.params.get("hash").and_then(|v| v.as_str())?.to_string();
+        let offset = request.params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+        let len = request.params.get("len").and_then(|v| v.as_u64()).unwrap_or(256 * 1024);
+
+        let dht_request = DhtRequest::Fetch { hash, offset, len };
+        let rpc_id = self.swarm.behaviour_mut().dht.send_request(&peer, dht_request);
+        // 用 host_id 标记这是 fetch 响应（区别于普通 get pending）
+        self.outgoing_rpcs.insert(rpc_id, (host_id, peer));
+        // 注册一个简单的 pending（让 try_complete_pending 能找到）
+        self.pending_requests.insert(host_id, PendingRequest {
+            host_id,
+            started_at: std::time::Instant::now(),
+            deadline_ms: self.config.request_timeout_ms,
+            sent: HashSet::new(),
+            results: Vec::new(),
+            first_found_at: None,
+            partial_not_found: None,
+            kind: PendingKind::Put { record: crate::store::Record {
+                key: String::new(), value: String::new(), owner: String::new(),
+                permission: 0, version: 0, timestamp: 0, public_key: String::new(), signature: String::new(),
+            }},
+        });
+        None
     }
 
     /// 综合诊断报告（P0/P1）：一次调用返回所有网络健康信息 + warnings。
@@ -1007,13 +1065,34 @@ impl Node {
             // P2: 远端 put record 到本节点时触发 — hook Kademlia RecordReceived
             // 检测 registry/ key → 推 peer_updated 事件 → Core 定向 discover
             kad::Event::InboundRequest { request } => {
-                if let kad::InboundRequest::PutRecord { record, .. } = request {
+                if let kad::InboundRequest::PutRecord { source, record, .. } = request {
+                    let key_str = record.as_ref()
+                        .map(|rec| String::from_utf8_lossy(rec.key.as_ref()).to_string())
+                        .unwrap_or_else(|| "<no record>".to_string());
+                    tracing::info!(%source, key = %key_str, "swarm: inbound PutRecord (RecordReceived hook)");
                     if let Some(rec) = record {
-                        let key = String::from_utf8_lossy(rec.key.as_ref()).to_string();
-                        if key.starts_with("registry/") {
+                        // FilterBoth 模式下 record 不会自动写入 store，需手动存储
+                        use kad::store::RecordStore;
+                        let _ = self.swarm.behaviour_mut().kademlia
+                            .store_mut()
+                            .put(rec.clone());
+                        if key_str.starts_with("registry/") {
+                            // 提取 record value 的 SHA256 前 16 字符作为 hash
+                            let value_hash = {
+                                use sha2::{Sha256, Digest};
+                                let mut hasher = Sha256::new();
+                                hasher.update(&rec.value);
+                                hex::encode(&hasher.finalize()[..8])
+                            };
                             self.effects.push_back(Effect::Event {
                                 topic: "peer_updated".into(),
-                                payload: json!({"key": key, "event": "registry_received"}),
+                                payload: json!({
+                                    "key": key_str,
+                                    "source": source.to_string(),
+                                    "event": "registry_received",
+                                    "value_hash": value_hash,
+                                    "value_len": rec.value.len(),
+                                }),
                             });
                         }
                     }
@@ -1073,6 +1152,28 @@ impl Node {
                 }
                 Message::Response { request_id, response } => {
                     let Some((host_id, remote)) = self.outgoing_rpcs.remove(&request_id) else { return };
+                    // 过渡方案：Chunk 响应直接返回给 host，不走 pending 评估
+                    if let DhtResponse::Chunk { data, offset, total } = &response {
+                        let result = Ok(json!({
+                            "data": data,
+                            "offset": offset,
+                            "total": total,
+                        }));
+                        self.effects.push_back(Effect::Respond { id: host_id, result });
+                        self.pending_requests.remove(&host_id);
+                        return;
+                    }
+                    if let DhtResponse::NotFound = &response {
+                        // Fetch 找不到对应 hash
+                        if let Some(pending) = self.pending_requests.get_mut(&host_id) {
+                            if !matches!(pending.kind, PendingKind::Get { .. }) {
+                                let result = Err(RpcError::internal("fetch: hash not found"));
+                                self.effects.push_back(Effect::Respond { id: host_id, result });
+                                self.pending_requests.remove(&host_id);
+                                return;
+                            }
+                        }
+                    }
                     let response = self.authorize_remote_found(host_id, &remote, response);
                     let pending = match self.pending_requests.get_mut(&host_id) {
                         Some(p) => p,
@@ -1178,6 +1279,21 @@ impl Node {
                         DhtResponse::Forbidden
                     }
                     Err(e) => DhtResponse::Internal { message: e.to_string() },
+                }
+            }
+            // 过渡方案：注册本节点能提供的 bin（直接本地处理，不需要发回 host）
+            DhtRequest::Provide { hash, path } => {
+                self.store.provide_bin(hash, path);
+                DhtResponse::Provided { ok: true }
+            }
+            // 过渡方案：分块拉取 bin
+            DhtRequest::Fetch { hash, offset, len } => {
+                match self.store.read_bin_chunk(&hash, offset, len) {
+                    Some((data, total)) => {
+                        let encoded = base64::engine::general_purpose::STANDARD.encode(&data);
+                        DhtResponse::Chunk { data: encoded, offset, total }
+                    }
+                    None => DhtResponse::NotFound,
                 }
             }
         }
