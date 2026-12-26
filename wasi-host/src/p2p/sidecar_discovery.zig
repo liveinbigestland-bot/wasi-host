@@ -1462,8 +1462,12 @@ fn fetchStreamFn(ctx: *anyopaque, alloc: std.mem.Allocator, hash_hex: []const u8
         const offset = chunk.object.get("offset").?.integer;
         const data_b64 = chunk.object.get("data").?.string;
 
-        // 解码 base64
-        const content = try @import("../plugin/content.zig").b64Decode(alloc, data_b64);
+        // 解码 base64（用 std 自带，避免跨模块 import）
+        const dec = std.base64.standard.Decoder;
+        const decoded_len = try dec.calcSizeForSlice(data_b64);
+        const content = try alloc.alloc(u8, decoded_len);
+        errdefer alloc.free(content);
+        try dec.decode(content, data_b64);
         defer alloc.free(content);
 
         // 写 partial/<offset>
