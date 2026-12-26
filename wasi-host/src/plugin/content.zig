@@ -248,6 +248,7 @@ pub fn fetch(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
                     if (std.mem.eql(u8, &got, hex)) {
                         try writeCache(hex, bytes);
                         cleanupPartial(hex);
+                        addSelfToPeers(alloc, hex);
                         return bytes;
                     }
                     alloc.free(bytes);
@@ -283,6 +284,7 @@ pub fn fetch(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
                         if (std.mem.eql(u8, &got, hex)) {
                             try writeCache(hex, bytes);
                             cleanupPartial(hex);
+                            addSelfToPeers(alloc, hex);
                             return bytes;
                         }
                         alloc.free(bytes);
@@ -311,6 +313,7 @@ pub fn fetch(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
     // v1 回退拉到的也写缓存，下次走 v2
     try writeCache(hex, bytes);
     cleanupPartial(hex);
+    addSelfToPeers(alloc, hex);
     return bytes;
 }
 
@@ -346,6 +349,54 @@ pub fn cleanupStalePartials(threshold_s: u64) void {
             std.fs.cwd().deleteTree(path) catch {};
         }
     }
+}
+
+/// fetch 成功后，把自己加进 manifest 的 peers 列表（种子积累）。
+/// 静默失败：任何错误都忽略，不阻塞主流程。
+///
+/// 流程：
+/// 1. 拿自己的 PeerID（disc.state）
+/// 2. DHT get manifest
+/// 3. 去重（自己已在列表就跳过）
+/// 4. 超过 max_peers_in_manifest 就跳过（不替换，避免冲突）
+/// 5. DHT put 回去
+pub fn addSelfToPeers(alloc: std.mem.Allocator, hex: []const u8) void {
+    const disc = discovery.getDiscovery() orelse return;
+
+    // 1. 拿自己的 PeerID
+    const state = disc.state(alloc) catch return;
+    defer alloc.free(state.peer_id);
+    const my_peer = state.peer_id;
+
+    // 2. DHT get manifest
+    const key = manifestKey(alloc, hex) catch return;
+    defer alloc.free(key);
+    var entry = (disc.dhtGet(alloc, key) catch null) orelse return;
+    defer entry.deinit(alloc);
+
+    // 3. 解析 manifest
+    var manifest = parseManifest(alloc, entry.value) catch return;
+    defer manifest.deinit(alloc);
+
+    // 4. 去重
+    for (manifest.peers) |p| {
+        if (std.mem.eql(u8, p, my_peer)) return; // 已在列表，跳过
+    }
+
+    // 5. 超过上限就跳过
+    if (manifest.peers.len >= max_peers_in_manifest) return;
+
+    // 6. 加自己进 peers
+    var new_peers = std.ArrayList([]const u8).init(alloc);
+    defer new_peers.deinit();
+    for (manifest.peers) |p| new_peers.append(p) catch return;
+    new_peers.append(my_peer) catch return;
+
+    // 7. 序列化并 put 回去
+    const value = serializeManifest(alloc, &manifest.root, manifest.size, new_peers.items) catch return;
+    defer alloc.free(value);
+    const ok = disc.dhtPut(key, value, my_peer, @intFromEnum(@import("../p2p/metadata/types.zig").Permission.public_read)) catch return;
+    if (!ok) return;
 }
 
 test "hash hex roundtrip stable" {
