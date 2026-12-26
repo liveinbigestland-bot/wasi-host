@@ -20,7 +20,7 @@ pub const HASH_HEX_LEN: usize = 64;
 
 /// 单次可发布的最大原始字节：base64 膨胀 + JSON 信封须在单个 UDP 数据报（~65.5KB）内
 /// 仅用于 v1 回退路径；v2 manifest 模式无大小限制（bin 走 stream）
-pub const max_plugin_bytes: usize = 40 * 1024;
+pub const max_plugin_bytes: usize = 512 * 1024 * 1024; // 512MB, 大 bin 任意大小
 
 pub const cache_dir = "wasm-cache";
 
