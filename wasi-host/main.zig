@@ -2125,6 +2125,8 @@ pub fn main() !void {
                             }
                         }
                     }
+                    // 同时清理过期的 partial 目录（超过 24h 没动静的）
+                    content_mod.cleanupStalePartials(24 * 3600);
                 }
             }
             std.time.sleep(20 * std.time.ns_per_ms);

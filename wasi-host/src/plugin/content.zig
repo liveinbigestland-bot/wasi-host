@@ -322,6 +322,32 @@ fn cleanupPartial(hex: []const u8) void {
     std.fs.cwd().deleteTree(path) catch {};
 }
 
+/// 长期未完成的下载 partial 目录 LRU 清理。
+/// 扫 wasm-cache/ 下所有 *.partial 目录，按最后修改时间排序，
+/// 超过 threshold_s 没动静的删掉。
+/// 在主循环里定期调用（比如每小时）。
+pub fn cleanupStalePartials(threshold_s: u64) void {
+    var cache_handle = std.fs.cwd().openDir(cache_dir, .{ .iterate = true }) catch return;
+    defer cache_handle.close();
+
+    const now: u64 = @intCast(std.time.timestamp());
+
+    var it = cache_handle.iterate();
+    while (it.next() catch null) |entry| {
+        // 只处理目录，且名字以 .partial 结尾
+        if (entry.kind != .directory) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".partial")) continue;
+
+        const stat = cache_handle.statFile(entry.name) catch continue;
+        const mtime: u64 = @intCast(stat.mtime);
+        if (now - mtime > threshold_s) {
+            var path_buf: [300]u8 = undefined;
+            const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ cache_dir, entry.name }) catch continue;
+            std.fs.cwd().deleteTree(path) catch {};
+        }
+    }
+}
+
 test "hash hex roundtrip stable" {
     const hex = hashHex("hello");
     try std.testing.expect(isValidHash(&hex));
