@@ -253,7 +253,8 @@ pub fn fetch(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
                     }
                     alloc.free(bytes);
                 } else |_| {
-                    // stream 失败，试下一个 peer
+                    // stream 失败，把这个 peer 从 manifest 移除（懒惰清理）
+                    removeDeadPeer(alloc, hex, peer);
                 }
             }
 
@@ -396,6 +397,49 @@ pub fn addSelfToPeers(alloc: std.mem.Allocator, hex: []const u8) void {
     const value = serializeManifest(alloc, &manifest.root, manifest.size, new_peers.items) catch return;
     defer alloc.free(value);
     const ok = disc.dhtPut(key, value, my_peer, @intFromEnum(@import("../p2p/metadata/types.zig").Permission.public_read)) catch return;
+    if (!ok) return;
+}
+
+/// fetch 时某个 peer 拉取失败，把它从 manifest peers 列表移除（懒惰清理）。
+/// 静默失败：任何错误都忽略。
+///
+/// 流程：
+/// 1. DHT get manifest
+/// 2. 过滤掉 dead_peer
+/// 3. 如果 peers 数量没变（dead_peer 不在列表），直接返回
+/// 4. DHT put 回更新后的 manifest
+pub fn removeDeadPeer(alloc: std.mem.Allocator, hex: []const u8, dead_peer: []const u8) void {
+    const disc = discovery.getDiscovery() orelse return;
+
+    // 1. DHT get manifest
+    const key = manifestKey(alloc, hex) catch return;
+    defer alloc.free(key);
+    var entry = (disc.dhtGet(alloc, key) catch null) orelse return;
+    defer entry.deinit(alloc);
+
+    // 2. 解析 manifest
+    var manifest = parseManifest(alloc, entry.value) catch return;
+    defer manifest.deinit(alloc);
+
+    // 3. 过滤掉 dead_peer
+    var new_peers = std.ArrayList([]const u8).init(alloc);
+    defer new_peers.deinit();
+    var changed = false;
+    for (manifest.peers) |p| {
+        if (std.mem.eql(u8, p, dead_peer)) {
+            changed = true; // 找到了死 peer，跳过它
+            continue;
+        }
+        new_peers.append(p) catch return;
+    }
+
+    // 4. 没找到死 peer，不用 put
+    if (!changed) return;
+
+    // 5. put 回更新后的 manifest
+    const value = serializeManifest(alloc, &manifest.root, manifest.size, new_peers.items) catch return;
+    defer alloc.free(value);
+    const ok = disc.dhtPut(key, value, dead_peer, @intFromEnum(@import("../p2p/metadata/types.zig").Permission.public_read)) catch return;
     if (!ok) return;
 }
 
