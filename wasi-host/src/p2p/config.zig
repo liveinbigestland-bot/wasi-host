@@ -30,6 +30,10 @@ pub const P2PConfig = struct {
     /// 是否作为 voluntary seed 节点（自动注册到 DHT wasi-host/seeds KV）。
     /// true 的节点定期 republish 自己的 PeerID；普通节点只 get 不写。
     voluntary_seeding: bool = false,
+    /// seed republish 间隔（秒），默认 1 小时。
+    republish_interval_s: u64 = 3600,
+    /// partial 目录 LRU 清理阈值（秒），默认 24 小时。
+    lru_threshold_s: u64 = 86400,
 };
 
 pub fn validate(cfg: P2PConfig) !void {

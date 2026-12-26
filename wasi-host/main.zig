@@ -2049,7 +2049,10 @@ pub fn main() !void {
         const start_ns = std.time.nanoTimestamp();
         var last_cmd_poll_ns: i128 = start_ns;
         var last_republish_ns: i128 = start_ns;
-        const republish_interval_ns: i128 = 3600 * std.time.ns_per_s; // 1 小时
+        // republish 间隔从配置读（默认 1 小时）
+        const republish_interval_ns: i128 = @as(i128, @intCast(p2p_cfg.?.republish_interval_s)) * std.time.ns_per_s;
+        // LRU 清理阈值从配置读（默认 24 小时）
+        const lru_threshold_s: u64 = p2p_cfg.?.lru_threshold_s;
         var last_disc_state = g_disc != null;
         while (std.time.nanoTimestamp() - start_ns < @as(i128, run_duration) * 1_000_000_000) {
             if (g_core_instance) |*core| {
@@ -2125,8 +2128,8 @@ pub fn main() !void {
                             }
                         }
                     }
-                    // 同时清理过期的 partial 目录（超过 24h 没动静的）
-                    content_mod.cleanupStalePartials(24 * 3600);
+                    // 同时清理过期的 partial 目录（阈值从配置读）
+                    content_mod.cleanupStalePartials(lru_threshold_s);
                 }
             }
             std.time.sleep(20 * std.time.ns_per_ms);

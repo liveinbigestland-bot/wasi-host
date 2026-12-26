@@ -193,10 +193,21 @@ pub struct Node {
 /// 实际短连接 + 低并发下 15s 足够释放），同时让失败重试保持合理频率。
 const DIAL_COOLDOWN_MS: u64 = 15_000;
 
-/// 过渡方案：并行 fetch 度（4 路同时拉不同 chunk）。
-const FETCH_PARALLELISM: usize = 4;
-/// 过渡方案：单 chunk 大小（256KB）。
-const FETCH_CHUNK_SIZE: u64 = 262_144;
+/// 过渡方案：并行 fetch 度（默认 4 路同时拉不同 chunk）。
+/// 实际值从 config.fetch_parallelism 读取，可配置。
+const DEFAULT_FETCH_PARALLELISM: usize = 4;
+/// 过渡方案：单 chunk 大小（默认 256KB）。
+/// 实际值从 config.fetch_chunk_size 读取，可配置。
+const DEFAULT_FETCH_CHUNK_SIZE: u64 = 262_144;
+
+/// 获取当前配置的 chunk 大小（fallback 到默认值）。
+fn chunk_size(cfg: &Config) -> u64 {
+    if cfg.fetch_chunk_size == 0 { DEFAULT_FETCH_CHUNK_SIZE } else { cfg.fetch_chunk_size }
+}
+/// 获取当前配置的并行度（fallback 到默认值）。
+fn parallelism(cfg: &Config) -> usize {
+    if cfg.fetch_parallelism == 0 { DEFAULT_FETCH_PARALLELISM } else { cfg.fetch_parallelism }
+}
 
 /// 过渡方案：并行 fetch 的累积状态。
 struct FetchParallelState {
@@ -795,7 +806,7 @@ impl Node {
         let peer: PeerId = peer_str.parse().ok()?;
         let hash = request.params.get("hash").and_then(|v| v.as_str())?.to_string();
         let offset = request.params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
-        let len = request.params.get("len").and_then(|v| v.as_u64()).unwrap_or(FETCH_CHUNK_SIZE);
+        let len = request.params.get("len").and_then(|v| v.as_u64()).unwrap_or(chunk_size(&self.config));
 
         let content_request = ContentRequest::FetchChunk { hash, offset, len };
         let rpc_id = self.swarm.behaviour_mut().content.send_request(&peer, content_request);
@@ -831,14 +842,15 @@ impl Node {
             .unwrap_or_default();
 
         // 第一步：先拉 offset=0，拿 total（除非 offset=0 已经在 skip 列表里）
+        let chunk = chunk_size(&self.config);
         let content_request = if skip_offsets.contains(&0) {
             // offset=0 已有，先随便拉一个非 skip 的 chunk 拿 total
             // 找第一个不在 skip 列表的 offset
-            let probe_offset = (0..).map(|i| i * FETCH_CHUNK_SIZE)
+            let probe_offset = (0..).map(|i| i * chunk)
                 .find(|off| !skip_offsets.contains(off))?;
-            ContentRequest::FetchChunk { hash: hash.clone(), offset: probe_offset, len: FETCH_CHUNK_SIZE }
+            ContentRequest::FetchChunk { hash: hash.clone(), offset: probe_offset, len: chunk }
         } else {
-            ContentRequest::FetchChunk { hash: hash.clone(), offset: 0, len: FETCH_CHUNK_SIZE }
+            ContentRequest::FetchChunk { hash: hash.clone(), offset: 0, len: chunk }
         };
         let rpc_id = self.swarm.behaviour_mut().content.send_request(&peer, content_request);
 
@@ -1309,14 +1321,15 @@ impl Node {
                 if let Some(state) = self.fetch_parallel_state.get_mut(&host_id) {
                     // 第一个 chunk：拿到 total，算总 chunk 数，并行发起剩余 chunk
                     if state.total == 0 {
+                        let chunk = chunk_size(&self.config);
                         state.total = total;
-                        let all_chunks = ((total + FETCH_CHUNK_SIZE - 1) / FETCH_CHUNK_SIZE) as usize;
+                        let all_chunks = ((total + chunk - 1) / chunk) as usize;
                         // 断点续传：total_chunks = 总 chunk 数 - 已 skip 的 chunk 数
                         // 注意：已 skip 的 chunk 不计入 completed，因为不需要拉
                         state.total_chunks = all_chunks.saturating_sub(state.skip_offsets.len());
                         // 并行发起剩余 chunk（跳过 skip_offsets 里已有的）
                         for i in 1..all_chunks {
-                            let next_offset = (i as u64) * FETCH_CHUNK_SIZE;
+                            let next_offset = (i as u64) * chunk;
                             // 断点续传：跳过 Zig 本地已有的 chunk
                             if state.skip_offsets.contains(&next_offset) {
                                 continue;
@@ -1324,7 +1337,7 @@ impl Node {
                             let req = ContentRequest::FetchChunk {
                                 hash: state.hash.clone(),
                                 offset: next_offset,
-                                len: FETCH_CHUNK_SIZE,
+                                len: chunk,
                             };
                             let rpc = self.swarm.behaviour_mut().content.send_request(&state.peer, req);
                             state.pending_offsets.push(next_offset);

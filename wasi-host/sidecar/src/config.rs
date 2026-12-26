@@ -58,7 +58,16 @@ pub struct P2PConfig {
     /// None = direct TCP (default). Inbound listen_on is NOT affected.
     #[serde(default)]
     pub proxy_url: Option<String>,
+    /// fetch_parallel 的 chunk 大小（字节），默认 256KB。
+    #[serde(default = "default_fetch_chunk_size")]
+    pub fetch_chunk_size: u64,
+    /// fetch_parallel 的并行度，默认 4。
+    #[serde(default = "default_fetch_parallelism")]
+    pub fetch_parallelism: usize,
 }
+
+fn default_fetch_chunk_size() -> u64 { 262_144 }
+fn default_fetch_parallelism() -> usize { 4 }
 
 impl Default for P2PConfig {
     fn default() -> Self {
@@ -79,6 +88,8 @@ impl Default for P2PConfig {
             max_record_bytes: MAX_IPC_FRAME_BYTES as u32,
             relay: RelayConfig::default(),
             proxy_url: None,
+            fetch_chunk_size: default_fetch_chunk_size(),
+            fetch_parallelism: default_fetch_parallelism(),
         }
     }
 }
@@ -103,6 +114,8 @@ pub struct Config {
     pub relay_addresses: Vec<PeerAddress>,
     pub get_partial_not_found_settle_ms: u64,
     pub proxy_url: Option<String>,
+    pub fetch_chunk_size: u64,
+    pub fetch_parallelism: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -175,6 +188,8 @@ impl Config {
             relay_addresses,
             get_partial_not_found_settle_ms: raw.get_partial_not_found_settle_ms,
             proxy_url: raw.proxy_url,
+            fetch_chunk_size: raw.fetch_chunk_size,
+            fetch_parallelism: raw.fetch_parallelism,
         })
     }
 }
