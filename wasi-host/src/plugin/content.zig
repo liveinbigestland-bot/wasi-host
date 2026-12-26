@@ -3,13 +3,13 @@
 /// 唯一归一化模块——控制通道 handler 等调用方只消费本模块，
 /// 不各自实现哈希/编码/校验约定。
 ///
-/// 约定：
+/// 约定（v2 迁移：DHT value 从 base64(bin) 改为 manifest 索引）：
 /// - 内容身份：SHA256(字节码) 的 64 字符小写十六进制
-/// - DHT 键：  wasm/v1/<hex>
-/// - DHT 值：  标准 Base64(字节码)（JSON 只能承载文本）
-/// - 所有者：  sha256/<hex>（内容派生，任何人发布相同字节码 owner 一致）
-/// - 权限：    public_read
-/// - 本地缓存：wasm-cache/<hex>.wasm
+/// - DHT 键：  wasm/v2/<hex>   （manifest，几百字节）
+/// - DHT 值：  JSON manifest：{ "root": hex, "size": N, "peers": [peer_id,...] }
+/// - bin 本体：通过 discovery.fetchStream() 点对点拉取（Rust sidecar 未就绪前回退旧 key）
+/// - 本地缓存：wasm-cache/<hex>.wasm（权威副本）
+/// - 兼容旧 key：wasm/v1/<hex> 仍可读（base64 value），用于过渡期回退
 const std = @import("std");
 
 const discovery = @import("../p2p/discovery.zig");
@@ -19,12 +19,71 @@ const Permission = meta_types.Permission;
 pub const HASH_HEX_LEN: usize = 64;
 
 /// 单次可发布的最大原始字节：base64 膨胀 + JSON 信封须在单个 UDP 数据报（~65.5KB）内
+/// 仅用于 v1 回退路径；v2 manifest 模式无大小限制（bin 走 stream）
 pub const max_plugin_bytes: usize = 40 * 1024;
 
 pub const cache_dir = "wasm-cache";
 
 const b64_enc = std.base64.standard.Encoder;
 const b64_dec = std.base64.standard.Decoder;
+
+// ── Manifest（v2 DHT value 格式） ──────────────────
+
+/// DHT value 的 JSON manifest。peers 列表最多 10 个 PeerID。
+pub const Manifest = struct {
+    root: [HASH_HEX_LEN]u8,
+    size: u64,
+    peers: [][]const u8,
+
+    pub fn deinit(self: *Manifest, alloc: std.mem.Allocator) void {
+        for (self.peers) |p| alloc.free(p);
+        alloc.free(self.peers);
+        self.* = undefined;
+    }
+};
+
+/// manifest 中 peers 列表上限。
+pub const max_peers_in_manifest: usize = 10;
+
+fn manifestKey(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
+    return std.fmt.allocPrint(alloc, "wasm/v2/{s}", .{hex});
+}
+
+/// 序列化 manifest 为 DHT value（JSON）。
+fn serializeManifest(alloc: std.mem.Allocator, root: []const u8, size: u64, peers: []const []const u8) ![]u8 {
+    var list = std.ArrayList(u8).init(alloc);
+    defer list.deinit();
+    const w = list.writer();
+    try w.print("{{\"root\":\"{s}\",\"size\":{d},\"peers\":[", .{ root, size });
+    for (peers, 0..) |p, i| {
+        if (i > 0) try w.writeAll(",");
+        try w.print("\"{s}\"", .{p});
+    }
+    try w.writeAll("]}");
+    return try list.toOwnedSlice();
+}
+
+/// 解析 manifest JSON。peers 上限 max_peers_in_manifest。
+fn parseManifest(alloc: std.mem.Allocator, json: []const u8) !Manifest {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, json, .{ .ignore_unknown_fields = true }) catch return error.InvalidManifest;
+    defer parsed.deinit();
+    const root_v = parsed.value.object.get("root") orelse return error.InvalidManifest;
+    const size_v = parsed.value.object.get("size") orelse return error.InvalidManifest;
+    const peers_v = parsed.value.object.get("peers") orelse return error.InvalidManifest;
+    const root_str = root_v.string;
+    if (root_str.len != HASH_HEX_LEN) return error.InvalidManifest;
+    var root: [HASH_HEX_LEN]u8 = undefined;
+    @memcpy(&root, root_str);
+    const size = size_v.integer;
+    const peers_arr = peers_v.array.items;
+    const n = @min(peers_arr.len, max_peers_in_manifest);
+    const peers = try alloc.alloc([]const u8, n);
+    errdefer alloc.free(peers);
+    for (peers_arr[0..n], 0..) |p, i| {
+        peers[i] = try alloc.dupe(u8, p.string);
+    }
+    return Manifest{ .root = root, .size = @intCast(size), .peers = peers };
+}
 
 // ── 哈希 ─────────────────────────────────────────
 
@@ -131,35 +190,76 @@ pub fn writeCache(hex: []const u8, bytes: []const u8) !void {
 
 // ── DHT 发布 / 拉取 ───────────────────────────────
 
-/// 发布字节码到内容键；返回内容 hash
+/// 发布字节码到内容键；返回内容 hash。
+/// v2 流程：写本地缓存 → DHT put manifest（不再塞 bin 本体）。
 pub fn publish(alloc: std.mem.Allocator, bytes: []const u8) ![HASH_HEX_LEN]u8 {
     if (bytes.len == 0) return error.EmptyPlugin;
-    if (bytes.len > max_plugin_bytes) return error.PluginTooLarge;
 
     const hex = hashHex(bytes);
 
-    const key = try contentKey(alloc, &hex);
+    // 1. 写本地权威缓存
+    try writeCache(&hex, bytes);
+
+    // 2. DHT put manifest（只放 root/size/peers 占位；peers 由 sidecar 注册后补充）
+    const key = try manifestKey(alloc, &hex);
     defer alloc.free(key);
     const owner = try contentOwner(alloc, &hex);
     defer alloc.free(owner);
-    const value_b64 = try b64Encode(alloc, bytes);
-    defer alloc.free(value_b64);
+    const manifest_value = try serializeManifest(alloc, &hex, bytes.len, &.{});
+    defer alloc.free(manifest_value);
 
     const disc = discovery.getDiscovery() orelse return error.NoDiscovery;
-    const ok = try disc.dhtPut(key, value_b64, owner, @intFromEnum(Permission.public_read));
+    const ok = try disc.dhtPut(key, manifest_value, owner, @intFromEnum(Permission.public_read));
     if (!ok) return error.PublishRejected;
+
+    // 3. 注册本节点为提供方（Rust sidecar 未实现前返回 Unsupported，忽略）
+    const cache_path = try cachePath(alloc, &hex);
+    defer alloc.free(cache_path);
+    _ = disc.provide(alloc, &hex, cache_path) catch {};
+
     return hex;
 }
 
-/// 从 DHT 拉取并验证；hash 不匹配即拒绝（防止持有节点以假内容应答）
+/// 从 DHT 拉取并验证；hash 不匹配即拒绝（防止持有节点以假内容应答）。
+/// v2 流程：读缓存 → DHT get manifest → stream 拉（暂 stub）→ 回退 v1 DHT value。
 pub fn fetch(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
     if (!isValidHash(hex)) return error.InvalidHash;
 
-    const key = try contentKey(alloc, hex);
-    defer alloc.free(key);
+    // 1. 本地缓存优先
+    if (try readCache(alloc, hex)) |bytes| return bytes;
 
     const disc = discovery.getDiscovery() orelse return error.NoDiscovery;
-    var entry = (try disc.dhtGet(alloc, key)) orelse return error.NotFound;
+
+    // 2. v2 manifest 路径
+    const key_v2 = try manifestKey(alloc, hex);
+    defer alloc.free(key_v2);
+    if (try disc.dhtGet(alloc, key_v2)) |entry| {
+        var e = entry;
+        defer e.deinit(alloc);
+        var manifest = parseManifest(alloc, e.value) catch null;
+        if (manifest) |*m| {
+            defer m.deinit(alloc);
+            // 3. 尝试 stream 拉取（Rust 未实现前走回退）
+            for (m.peers) |peer| {
+                if (disc.fetchStream(alloc, hex, peer)) |bytes| {
+                    errdefer alloc.free(bytes);
+                    const got = hashHex(bytes);
+                    if (std.mem.eql(u8, &got, hex)) {
+                        try writeCache(hex, bytes);
+                        return bytes;
+                    }
+                    alloc.free(bytes);
+                } else |_| {
+                    // stream 失败，试下一个 peer
+                }
+            }
+        }
+    }
+
+    // 4. 回退 v1：旧 DHT value（base64），兼容未升级节点
+    const key_v1 = try contentKey(alloc, hex);
+    defer alloc.free(key_v1);
+    var entry = (try disc.dhtGet(alloc, key_v1)) orelse return error.NotFound;
     defer entry.deinit(alloc);
 
     const bytes = try b64Decode(alloc, entry.value);
@@ -168,6 +268,8 @@ pub fn fetch(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
     const got = hashHex(bytes);
     if (!std.mem.eql(u8, &got, hex)) return error.HashMismatch;
 
+    // v1 回退拉到的也写缓存，下次走 v2
+    try writeCache(hex, bytes);
     return bytes;
 }
 

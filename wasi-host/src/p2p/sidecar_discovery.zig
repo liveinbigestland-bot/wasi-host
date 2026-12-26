@@ -1403,12 +1403,32 @@ fn diagnoseFn(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
     return try allocator.dupe(u8, payload);
 }
 
+fn provideFn(ctx: *anyopaque, alloc: std.mem.Allocator, hash_hex: []const u8, cache_path: []const u8) anyerror!bool {
+    // Rust sidecar 尚未实现 stream_provide RPC，先 stub。
+    _ = ctx;
+    _ = alloc;
+    _ = hash_hex;
+    _ = cache_path;
+    return error.Unsupported;
+}
+
+fn fetchStreamFn(ctx: *anyopaque, alloc: std.mem.Allocator, hash_hex: []const u8, peer_id: []const u8) anyerror![]u8 {
+    // Rust sidecar 尚未实现 stream_fetch RPC，先 stub。
+    _ = ctx;
+    _ = alloc;
+    _ = hash_hex;
+    _ = peer_id;
+    return error.Unsupported;
+}
+
 const vtable: discovery_mod.Discovery.VTable = .{
     .deinit = deinitFn,
     .state = stateFn,
     .dhtGet = dhtGetFn,
     .dhtPut = dhtPutFn,
     .diagnoseRaw = diagnoseFn,
+    .provide = provideFn,
+    .fetchStream = fetchStreamFn,
 };
 
 pub const SidecarDiscovery = struct {

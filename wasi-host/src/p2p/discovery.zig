@@ -71,6 +71,13 @@ pub const Discovery = struct {
             owner: []const u8,
             permission: u8,
         ) anyerror!bool,
+        diagnoseRaw: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator) anyerror![]u8,
+        /// 注册本节点能提供 hash 对应的字节码文件（供 stream fetch 拉取）。
+        /// Rust sidecar 未实现前返回 error.Unsupported。
+        provide: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, hash_hex: []const u8, cache_path: []const u8) anyerror!bool,
+        /// 通过 libp2p stream 从指定 peer 拉取 hash 对应的字节码。
+        /// Rust sidecar 未实现前返回 error.Unsupported。
+        fetchStream: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, hash_hex: []const u8, peer_id: []const u8) anyerror![]u8,
     };
 
     pub fn deinit(self: *Discovery) void {
@@ -87,6 +94,18 @@ pub const Discovery = struct {
 
     pub fn dhtPut(self: *Discovery, key: []const u8, value: []const u8, owner: []const u8, permission: u8) !bool {
         return self.vtable.dhtPut(self.ctx, key, value, owner, permission);
+    }
+
+    pub fn diagnose(self: *Discovery, alloc: std.mem.Allocator) ![]u8 {
+        return self.vtable.diagnoseRaw(self.ctx, alloc);
+    }
+
+    pub fn provide(self: *Discovery, alloc: std.mem.Allocator, hash_hex: []const u8, cache_path: []const u8) !bool {
+        return self.vtable.provide(self.ctx, alloc, hash_hex, cache_path);
+    }
+
+    pub fn fetchStream(self: *Discovery, alloc: std.mem.Allocator, hash_hex: []const u8, peer_id: []const u8) ![]u8 {
+        return self.vtable.fetchStream(self.ctx, alloc, hash_hex, peer_id);
     }
 };
 
@@ -148,6 +167,21 @@ test "Discovery vtable dispatch and snapshot ownership" {
             fn f(ctx: *anyopaque, _: []const u8, _: []const u8, _: []const u8, _: u8) anyerror!bool {
                 @as(*Fake, @ptrCast(@alignCast(ctx))).calls += 1;
                 return true;
+            }
+        }.f,
+        .diagnoseRaw = struct {
+            fn f(_: *anyopaque, alloc: std.mem.Allocator) anyerror![]u8 {
+                return try alloc.dupe(u8, "{\"ok\":true}");
+            }
+        }.f,
+        .provide = struct {
+            fn f(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) anyerror!bool {
+                return error.Unsupported;
+            }
+        }.f,
+        .fetchStream = struct {
+            fn f(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) anyerror![]u8 {
+                return error.Unsupported;
             }
         }.f,
     };
