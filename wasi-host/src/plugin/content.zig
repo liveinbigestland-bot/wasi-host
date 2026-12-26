@@ -247,6 +247,7 @@ pub fn fetch(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
                     const got = hashHex(bytes);
                     if (std.mem.eql(u8, &got, hex)) {
                         try writeCache(hex, bytes);
+                        cleanupPartial(hex);
                         return bytes;
                     }
                     alloc.free(bytes);
@@ -281,6 +282,7 @@ pub fn fetch(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
                         const got = hashHex(bytes);
                         if (std.mem.eql(u8, &got, hex)) {
                             try writeCache(hex, bytes);
+                            cleanupPartial(hex);
                             return bytes;
                         }
                         alloc.free(bytes);
@@ -308,7 +310,16 @@ pub fn fetch(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
 
     // v1 回退拉到的也写缓存，下次走 v2
     try writeCache(hex, bytes);
+    cleanupPartial(hex);
     return bytes;
+}
+
+/// 下载完成后清理 .partial 目录（断点续传的临时 chunk 文件）。
+/// 静默失败：目录不存在或删除失败都忽略，不影响主流程。
+fn cleanupPartial(hex: []const u8) void {
+    var buf: [256]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "wasm-cache/{s}.partial", .{hex}) catch return;
+    std.fs.cwd().deleteTree(path) catch {};
 }
 
 test "hash hex roundtrip stable" {
