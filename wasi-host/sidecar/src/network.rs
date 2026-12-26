@@ -168,6 +168,8 @@ pub struct Node {
     pending_requests: HashMap<u64, PendingRequest>,
     outstanding_queries: HashMap<kad::QueryId, (u64, QueryStage)>,
     outgoing_rpcs: HashMap<request_response::OutboundRequestId, (u64, PeerId)>,
+    /// 过渡方案：并行 fetch 累积状态（host_id → 已收 chunk 数据）。
+    fetch_parallel_state: HashMap<u64, FetchParallelState>,
     local_interface_ips: HashSet<std::net::IpAddr>,
 
     // ── 诊断追踪（P0/P1）────────────────────────────────
@@ -185,6 +187,29 @@ pub struct Node {
 /// 15s 足够让 Windows TIME_WAIT 端口快速回收（默认 2min，但
 /// 实际短连接 + 低并发下 15s 足够释放），同时让失败重试保持合理频率。
 const DIAL_COOLDOWN_MS: u64 = 15_000;
+
+/// 过渡方案：并行 fetch 度（4 路同时拉不同 chunk）。
+const FETCH_PARALLELISM: usize = 4;
+/// 过渡方案：单 chunk 大小（256KB）。
+const FETCH_CHUNK_SIZE: u64 = 262_144;
+
+/// 过渡方案：并行 fetch 的累积状态。
+struct FetchParallelState {
+    /// 目标 peer（所有 chunk 都从这个 peer 拉）
+    peer: PeerId,
+    /// 要拉取的 hash
+    hash: String,
+    /// bin 总大小（已知后才能算 chunk 数）
+    total: u64,
+    /// 已发起的 chunk offset 列表
+    pending_offsets: Vec<u64>,
+    /// 已收到的 chunk 数据（offset → data）
+    chunks: std::collections::BTreeMap<u64, Vec<u8>>,
+    /// 已完成的 chunk 数
+    completed: usize,
+    /// 总共需要的 chunk 数
+    total_chunks: usize,
+}
 
 // —──── SOCKS5 Proxy TCP Transport ───────────────────────────────────────
 //
@@ -654,6 +679,7 @@ impl Node {
             pending_requests: HashMap::new(),
             outstanding_queries: HashMap::new(),
             outgoing_rpcs: HashMap::new(),
+            fetch_parallel_state: HashMap::new(),
             local_interface_ips: local_interface_ips(),
             relay_reservations: HashMap::new(),
             bootstrap_last_ok: HashMap::new(),
@@ -732,6 +758,8 @@ impl Node {
             "provide" => Some(self.handle_provide_host(&request)),
             // 过渡方案：从指定 peer 分块拉取 bin
             "fetch" => self.handle_fetch_host(id, &request),
+            // 过渡方案：4 路并行拉取整个 bin
+            "fetch_parallel" => self.handle_fetch_parallel_host(id, &request),
             other => Some(Err(RpcError::invalid(format!("unknown method {other}")))),
         };
         if let Some(result) = result {
@@ -759,9 +787,9 @@ impl Node {
         let peer: PeerId = peer_str.parse().ok()?;
         let hash = request.params.get("hash").and_then(|v| v.as_str())?.to_string();
         let offset = request.params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
-        let len = request.params.get("len").and_then(|v| v.as_u64()).unwrap_or(256 * 1024);
+        let len = request.params.get("len").and_then(|v| v.as_u64()).unwrap_or(FETCH_CHUNK_SIZE);
 
-        let dht_request = DhtRequest::Fetch { hash, offset, len };
+        let dht_request = DhtRequest::Fetch { hash: hash.clone(), offset, len };
         let rpc_id = self.swarm.behaviour_mut().dht.send_request(&peer, dht_request);
         // 用 host_id 标记这是 fetch 响应（区别于普通 get pending）
         self.outgoing_rpcs.insert(rpc_id, (host_id, peer));
@@ -770,6 +798,46 @@ impl Node {
             host_id,
             started_at: std::time::Instant::now(),
             deadline_ms: self.config.request_timeout_ms,
+            sent: HashSet::new(),
+            results: Vec::new(),
+            first_found_at: None,
+            partial_not_found: None,
+            kind: PendingKind::Put { record: crate::store::Record {
+                key: String::new(), value: String::new(), owner: String::new(),
+                permission: 0, version: 0, timestamp: 0, public_key: String::new(), signature: String::new(),
+            }},
+        });
+        None
+    }
+
+    /// 过渡方案：4 路并行拉取整个 bin。
+    /// 流程：先拉 offset=0 拿到 total → 算总 chunk 数 → 并行拉剩余 chunk。
+    fn handle_fetch_parallel_host(&mut self, host_id: u64, request: &HostRequest) -> Option<Result<Value, RpcError>> {
+        let peer_str = request.params.get("peer").and_then(|v| v.as_str())?;
+        let peer: PeerId = peer_str.parse().ok()?;
+        let hash = request.params.get("hash").and_then(|v| v.as_str())?.to_string();
+
+        // 第一步：先拉 offset=0，拿 total
+        let dht_request = DhtRequest::Fetch { hash: hash.clone(), offset: 0, len: FETCH_CHUNK_SIZE };
+        let rpc_id = self.swarm.behaviour_mut().dht.send_request(&peer, dht_request);
+
+        // 注册并行 fetch 状态（pending_offsets 先空，等第一个 chunk 回来再算总 chunk 数）
+        self.fetch_parallel_state.insert(host_id, FetchParallelState {
+            peer,
+            hash: hash.clone(),
+            total: 0,
+            pending_offsets: Vec::new(),
+            chunks: std::collections::BTreeMap::new(),
+            completed: 0,
+            total_chunks: 0,
+        });
+
+        self.outgoing_rpcs.insert(rpc_id, (host_id, peer));
+        // 注册 pending（让 outbound failure 能清理）
+        self.pending_requests.insert(host_id, PendingRequest {
+            host_id,
+            started_at: std::time::Instant::now(),
+            deadline_ms: self.config.request_timeout_ms * 4, // 并行 fetch 给更多时间
             sent: HashSet::new(),
             results: Vec::new(),
             first_found_at: None,
@@ -1152,24 +1220,67 @@ impl Node {
                 }
                 Message::Response { request_id, response } => {
                     let Some((host_id, remote)) = self.outgoing_rpcs.remove(&request_id) else { return };
-                    // 过渡方案：Chunk 响应直接返回给 host，不走 pending 评估
+                    // 过渡方案：Chunk 响应处理（区分串行 fetch 和并行 fetch_parallel）
                     if let DhtResponse::Chunk { data, offset, total } = &response {
-                        let result = Ok(json!({
-                            "data": data,
-                            "offset": offset,
-                            "total": total,
-                        }));
-                        self.effects.push_back(Effect::Respond { id: host_id, result });
-                        self.pending_requests.remove(&host_id);
-                        return;
+                        // base64 解码 chunk
+                        let chunk_bytes = base64::engine::general_purpose::STANDARD.decode(data)
+                            .unwrap_or_default();
+
+                        // 检查是不是并行 fetch 的 host
+                        if let Some(state) = self.fetch_parallel_state.get_mut(&host_id) {
+                            // 第一个 chunk：拿到 total，算总 chunk 数，并行发起剩余 chunk
+                            if state.total == 0 {
+                                state.total = *total;
+                                state.total_chunks = ((total + FETCH_CHUNK_SIZE - 1) / FETCH_CHUNK_SIZE) as usize;
+                                // 并行发起剩余 chunk（offset=0 已在进行）
+                                for i in 1..state.total_chunks {
+                                    let next_offset = (i as u64) * FETCH_CHUNK_SIZE;
+                                    let req = DhtRequest::Fetch {
+                                        hash: state.hash.clone(),
+                                        offset: next_offset,
+                                        len: FETCH_CHUNK_SIZE,
+                                    };
+                                    let rpc = self.swarm.behaviour_mut().dht.send_request(&state.peer, req);
+                                    state.pending_offsets.push(next_offset);
+                                    self.outgoing_rpcs.insert(rpc, (host_id, state.peer));
+                                }
+                            }
+                            state.completed += 1;
+                            state.chunks.insert(*offset, chunk_bytes);
+
+                            // 全部完成 → 拼接返回
+                            if state.completed == state.total_chunks {
+                                let mut all_data = Vec::new();
+                                for (_, chunk) in state.chunks.iter() {
+                                    all_data.extend_from_slice(chunk);
+                                }
+                                let encoded = base64::engine::general_purpose::STANDARD.encode(&all_data);
+                                let result = Ok(json!({ "data": encoded }));
+                                self.effects.push_back(Effect::Respond { id: host_id, result });
+                                self.fetch_parallel_state.remove(&host_id);
+                                self.pending_requests.remove(&host_id);
+                                return;
+                            }
+                        } else {
+                            // 串行 fetch：直接返回单个 chunk
+                            let result = Ok(json!({
+                                "data": data,
+                                "offset": offset,
+                                "total": total,
+                            }));
+                            self.effects.push_back(Effect::Respond { id: host_id, result });
+                            self.pending_requests.remove(&host_id);
+                            return;
+                        }
                     }
                     if let DhtResponse::NotFound = &response {
-                        // Fetch 找不到对应 hash
+                        // fetch 找不到对应 hash
                         if let Some(pending) = self.pending_requests.get_mut(&host_id) {
                             if !matches!(pending.kind, PendingKind::Get { .. }) {
                                 let result = Err(RpcError::internal("fetch: hash not found"));
                                 self.effects.push_back(Effect::Respond { id: host_id, result });
                                 self.pending_requests.remove(&host_id);
+                                self.fetch_parallel_state.remove(&host_id);
                                 return;
                             }
                         }

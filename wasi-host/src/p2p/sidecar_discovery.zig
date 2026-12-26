@@ -1420,53 +1420,30 @@ fn provideFn(ctx: *anyopaque, _: std.mem.Allocator, hash_hex: []const u8, cache_
 }
 
 fn fetchStreamFn(ctx: *anyopaque, alloc: std.mem.Allocator, hash_hex: []const u8, peer_id: []const u8) anyerror![]u8 {
-    // 真实 RPC：从指定 peer 拉取 bin 分块（简化版：单次拉整个 bin，offset=0）
+    // 并行 fetch：单次调 fetch_parallel，Rust 内部 4 路并发拉 chunk
     const core: *Core = @ptrCast(@alignCast(ctx));
-    var offset: u64 = 0;
-    var total: u64 = 0;
-    var result = std.ArrayList(u8).init(alloc);
-    errdefer result.deinit();
+    const params = try std.json.stringifyAlloc(core.allocator, .{
+        .peer = peer_id,
+        .hash = hash_hex,
+    }, .{});
+    defer core.allocator.free(params);
+    const payload = try call(core, "fetch_parallel", params, core.request_timeout_ms * 4, false);
+    defer core.allocator.free(payload);
 
-    // 循环拉取 chunk，直到 offset >= total
-    while (offset == 0 or offset < total) {
-        const params = try std.json.stringifyAlloc(core.allocator, .{
-            .peer = peer_id,
-            .hash = hash_hex,
-            .offset = offset,
-            .len = 262144, // 256KB chunk
-        }, .{});
-        defer core.allocator.free(params);
-        const payload = try call(core, "fetch", params, core.request_timeout_ms, false);
-        defer core.allocator.free(payload);
+    var arena = std.heap.ArenaAllocator.init(core.allocator);
+    defer arena.deinit();
+    const parsed = std.json.parseFromSlice(ParallelResult, arena.allocator(), payload, .{ .ignore_unknown_fields = true }) catch return error.ProtocolError;
 
-        var arena = std.heap.ArenaAllocator.init(core.allocator);
-        defer arena.deinit();
-        const parsed = std.json.parseFromSlice(ChunkResult, arena.allocator(), payload, .{ .ignore_unknown_fields = true }) catch return error.ProtocolError;
-
-        const chunk = parsed.value;
-        // base64 解码
-        const decoded = try @import("../plugin/content.zig").b64Decode(alloc, chunk.data);
-        defer alloc.free(decoded);
-        try result.appendSlice(decoded);
-
-        offset = chunk.offset + decoded.len;
-        total = chunk.total;
-
-        // 防死循环：如果 chunk 为空但没到 total，退出
-        if (decoded.len == 0) break;
-    }
-
-    return try result.toOwnedSlice();
+    // base64 解码完整 bin
+    return try @import("../plugin/content.zig").b64Decode(alloc, parsed.value.data);
 }
 
 const ProvideResult = struct {
     ok: bool,
 };
 
-const ChunkResult = struct {
+const ParallelResult = struct {
     data: []const u8,
-    offset: u64,
-    total: u64,
 };
 
 const vtable: discovery_mod.Discovery.VTable = .{
