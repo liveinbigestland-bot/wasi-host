@@ -1420,27 +1420,26 @@ fn provideFn(ctx: *anyopaque, _: std.mem.Allocator, hash_hex: []const u8, cache_
 }
 
 fn fetchStreamFn(ctx: *anyopaque, alloc: std.mem.Allocator, hash_hex: []const u8, peer_id: []const u8) anyerror![]u8 {
-    // 断点续传：从 partial 目录读已拉过的 chunk，算出 skip_offsets
     const core: *Core = @ptrCast(@alignCast(ctx));
-    const partial_dir = try std.fmt.allocPrint(core.allocator, "wasm-cache/{s}.partial", .{hash_hex});
-    defer core.allocator.free(partial_dir);
 
-    // 读 partial 目录里已有的 chunk 文件（文件名 = offset）
+    // 1. 准备 partial 目录路径
+    var partial_buf: [256]u8 = undefined;
+    const partial_dir = try std.fmt.bufPrint(&partial_buf, "wasm-cache/{s}.partial", .{hash_hex});
+
+    // 2. 扫 partial 目录，收集已拉过的 offsets
     var skip_offsets = std.ArrayList(u64).init(core.allocator);
     defer skip_offsets.deinit();
 
     var dir = std.fs.cwd().openDir(partial_dir, .{ .iterate = true }) catch null;
     if (dir) |*d| {
-        defer d.close();
         var it = d.iterate();
         while (it.next() catch null) |entry| {
-            // 文件名是 offset 的十进制字符串
             const offset = std.fmt.parseInt(u64, entry.name, 10) catch continue;
             skip_offsets.append(offset) catch {};
         }
     }
 
-    // 调 fetch_parallel，传 skip_offsets
+    // 3. 调 fetch_parallel，传 skip_offsets
     const params = try std.json.stringifyAlloc(core.allocator, .{
         .peer = peer_id,
         .hash = hash_hex,
@@ -1450,22 +1449,62 @@ fn fetchStreamFn(ctx: *anyopaque, alloc: std.mem.Allocator, hash_hex: []const u8
     const payload = try call(core, "fetch_parallel", params, core.request_timeout_ms * 4, false);
     defer core.allocator.free(payload);
 
+    // 4. 解析返回的分块数组 { chunks: [ {offset, data}, ... ] }
     var arena = std.heap.ArenaAllocator.init(core.allocator);
     defer arena.deinit();
-    const parsed = std.json.parseFromSlice(ParallelResult, arena.allocator(), payload, .{ .ignore_unknown_fields = true }) catch return error.ProtocolError;
+    const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), payload, .{ .ignore_unknown_fields = true }) catch return error.ProtocolError;
 
-    // base64 解码新拉的 chunk（Rust 已拼接好新拉的部分）
-    // 注意：如果有 skip_offsets，返回的 bin 不含旧 chunk 的部分
-    // 旧 chunk 的完整拼接由上层 fetch() 在拿到新 bin 后处理
-    return try @import("../plugin/content.zig").b64Decode(alloc, parsed.value.data);
+    const chunks_arr = parsed.value.object.get("chunks") orelse return error.ProtocolError;
+
+    // 5. 把每个新 chunk 写入 partial 目录（文件名 = offset）
+    try std.fs.cwd().makePath(partial_dir);
+    for (chunks_arr.array.items) |chunk| {
+        const offset = chunk.object.get("offset").?.integer;
+        const data_b64 = chunk.object.get("data").?.string;
+
+        // 解码 base64
+        const content = try @import("../plugin/content.zig").b64Decode(alloc, data_b64);
+        defer alloc.free(content);
+
+        // 写 partial/<offset>
+        var file_buf: [300]u8 = undefined;
+        const file_path = try std.fmt.bufPrint(&file_buf, "{s}/{d}", .{ partial_dir, offset });
+        const f = try std.fs.cwd().createFile(file_path, .{});
+        defer f.close();
+        try f.writeAll(content);
+    }
+
+    // 6. 读 partial 目录所有 chunk，按 offset 排序拼接
+    if (dir) |*d| d.close(); // 关掉旧目录句柄，重新打开
+    var new_dir = try std.fs.cwd().openDir(partial_dir, .{ .iterate = true });
+    defer new_dir.close();
+
+    // 收集所有 chunk 文件的 offset
+    var offsets = std.ArrayList(u64).init(alloc);
+    defer offsets.deinit();
+    var it = new_dir.iterate();
+    while (it.next() catch null) |entry| {
+        const offset = std.fmt.parseInt(u64, entry.name, 10) catch continue;
+        try offsets.append(offset);
+    }
+    // 按 offset 升序排序
+    std.mem.sort(u64, offsets.items, {}, std.sort.asc(u64));
+
+    // 7. 按顺序读每个 chunk 拼接成完整 bin
+    var result = std.ArrayList(u8).init(alloc);
+    errdefer result.deinit();
+    for (offsets.items) |offset| {
+        var file_buf: [300]u8 = undefined;
+        const file_path = try std.fmt.bufPrint(&file_buf, "{s}/{d}", .{ partial_dir, offset });
+        const content = try std.fs.cwd().readFileAlloc(alloc, file_path, 256 * 1024 * 1024);
+        defer alloc.free(content);
+        try result.appendSlice(content);
+    }
+    return try result.toOwnedSlice();
 }
 
 const ProvideResult = struct {
     ok: bool,
-};
-
-const ParallelResult = struct {
-    data: []const u8,
 };
 
 const vtable: discovery_mod.Discovery.VTable = .{

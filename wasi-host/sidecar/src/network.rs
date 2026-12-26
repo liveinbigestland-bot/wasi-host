@@ -1334,14 +1334,14 @@ impl Node {
                     state.completed += 1;
                     state.chunks.insert(offset, chunk_bytes);
 
-                    // 全部完成 → 拼接返回
+                    // 全部完成 → 返回分块数组（让 Zig 端自己管理 offset 拼接）
                     if state.completed == state.total_chunks {
-                        let mut all_data = Vec::new();
-                        for (_, chunk) in state.chunks.iter() {
-                            all_data.extend_from_slice(chunk);
+                        let mut chunks_arr = Vec::new();
+                        for (off, chunk) in state.chunks.iter() {
+                            let encoded = base64::engine::general_purpose::STANDARD.encode(chunk);
+                            chunks_arr.push(json!({ "offset": off, "data": encoded }));
                         }
-                        let encoded = base64::engine::general_purpose::STANDARD.encode(&all_data);
-                        let result = Ok(json!({ "data": encoded }));
+                        let result = Ok(json!({ "chunks": chunks_arr }));
                         self.effects.push_back(Effect::Respond { id: host_id, result });
                         self.fetch_parallel_state.remove(&host_id);
                         self.pending_requests.remove(&host_id);
