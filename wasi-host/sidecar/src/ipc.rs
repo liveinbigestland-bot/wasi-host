@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -11,6 +12,11 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::time::Duration;
 
 use crate::config::MAX_IPC_FRAME_BYTES;
+
+/// 分片响应时，每个 IPC chunk 事件携带的原始字节数（分片前）。
+/// base64 后 ~1.33x，加上 JSON 包装，单帧约 350KB，远低于 16MB 上限，
+/// 也避免 16MB 一次性分配。取 256KB 与 fetch_chunk_size 默认值对齐。
+pub const IPC_CHUNK_PAYLOAD_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct HostRequest {
@@ -187,6 +193,57 @@ impl Ipc {
                 "error": {"code": error.code, "message": error.message},
             }),
         };
+        self.send(&value).await
+    }
+
+    /// 分片响应：当 result 序列化后超过 `threshold`（单帧上限）时，
+    /// 先逐段发 `type=chunk` 事件（Zig reader 累积），最后发只带元数据的响应帧。
+    /// result 小于 threshold 时退化为普通 send_response（向后兼容）。
+    ///
+    /// 背景：fetch_parallel 完成后所有 chunk base64 拼进一个响应，大 wasm（>2MB）
+    /// 会让单帧超过 MAX_IPC_FRAME_BYTES，write_frame 直接报错导致 sidecar 崩溃。
+    pub async fn send_response_chunked(
+        &self,
+        id: u64,
+        result: Value,
+        threshold: usize,
+    ) -> Result<()> {
+        let bytes = serde_json::to_vec(&result)?;
+        if bytes.len() <= threshold {
+            // 小结果：单帧直接返回
+            let value = json!({"v": 1, "epoch": self.epoch, "id": id, "result": result});
+            return self.send(&value).await;
+        }
+
+        // 大结果：先发分片，最终 result 只留 {chunked:true, total:N} 元数据
+        let total = bytes.len();
+        let mut offset: usize = 0;
+        let mut seq: u64 = 0;
+        while offset < total {
+            let end = std::cmp::min(offset + IPC_CHUNK_PAYLOAD_BYTES, total);
+            let payload = &bytes[offset..end];
+            let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
+            // chunk 事件不带 id（Zig 按 topic=ipc_chunk 分流，累积到当前响应的缓冲）
+            let chunk = json!({
+                "v": 1,
+                "type": "event",
+                "epoch": self.epoch,
+                "topic": "ipc_chunk",
+                "payload": {
+                    "id": id,
+                    "seq": seq,
+                    "offset": offset,
+                    "total": total,
+                    "data": encoded,
+                },
+            });
+            self.send(&chunk).await?;
+            offset = end;
+            seq += 1;
+        }
+
+        let meta = json!({"chunked": true, "total": total});
+        let value = json!({"v": 1, "epoch": self.epoch, "id": id, "result": meta});
         self.send(&value).await
     }
 

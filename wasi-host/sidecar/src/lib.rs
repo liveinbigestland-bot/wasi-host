@@ -13,6 +13,7 @@ use config::Config;
 use identity::Identity;
 use ipc::{Ipc, IpcEvent, RpcError};
 use network::{Effect, Node};
+use crate::config::MAX_IPC_FRAME_BYTES;
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing_subscriber::EnvFilter;
 
@@ -99,6 +100,12 @@ pub async fn run() -> Result<()> {
                     if node.shutdown_ack_id() == Some(id) {
                         shutting_down = true;
                     }
+                }
+                Effect::RespondChunked { id, result } => {
+                    // fetch_parallel 完成：结果可能远超单帧上限，走分片发送。
+                    // 阈值 = 单帧上限的一半，留足 JSON 包装余量。
+                    let threshold = MAX_IPC_FRAME_BYTES / 2;
+                    ipc.send_response_chunked(id, result, threshold).await?;
                 }
                 Effect::StateChanged => {
                     if node.ready() {

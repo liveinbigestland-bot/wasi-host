@@ -390,6 +390,15 @@ const Core = struct {
     stderr_lines: u32 = 0,
     stderr_suppressed: u32 = 0,
 
+    /// IPC 分片响应累积缓冲（reader 线程单写，routeFrame 单线程消费，无需额外锁）。
+    /// Rust 对超大响应（fetch_parallel 全量 wasm）先发 `topic=ipc_chunk` 事件流，
+    /// 最后发只带 `{chunked:true,total:N}` 元数据的响应帧。reader 把 chunk 按 offset
+    /// 拼进 chunk_buf；收到最终帧时若识别 chunked:true，就用 chunk_buf 拼成的完整
+    /// JSON 字节替代元数据作为该请求的 payload。
+    chunk_buf: std.ArrayList(u8) = std.ArrayList(u8).init(std.heap.page_allocator),
+    chunk_id: ?u64 = null,
+    chunk_total: u64 = 0,
+
     /// P1: 事件回调 — Rust sidecar 主动推送事件时调用。
     /// main.zig 注册这个回调 → 写 inbox/ 文件 → Core drainInbox 处理。
     /// ctx 由注册方提供（main.zig 传 g_alloc 或 null）。
@@ -849,6 +858,57 @@ fn jsonU64(value: std.json.Value) ?u64 {
     };
 }
 
+/// 处理分片响应的 chunk 事件：把 base64 chunk 按 offset 累积到 core.chunk_buf。
+/// reader 线程单写，与 takeChunkedPayload（也在 reader 线程）严格串行，无需锁。
+fn handleChunkEvent(core: *Core, payload: std.json.Value) !void {
+    if (payload != .object) return;
+    const obj = payload.object;
+    const id_v = obj.get("id") orelse return;
+    const offset_v = obj.get("offset") orelse return;
+    const total_v = obj.get("total") orelse return;
+    const data_v = obj.get("data") orelse return;
+    if (id_v != .integer or offset_v != .integer or total_v != .integer or data_v != .string) return;
+    if (id_v.integer < 0 or offset_v.integer < 0 or total_v.integer < 0) return;
+
+    const id: u64 = @intCast(id_v.integer);
+    const offset: usize = @intCast(offset_v.integer);
+    const total: usize = @intCast(total_v.integer);
+    const data_b64 = data_v.string;
+
+    // 新的一组分片：重置缓冲
+    if (core.chunk_id != id) {
+        core.chunk_buf.clearRetainingCapacity();
+        core.chunk_id = id;
+        core.chunk_total = @intCast(total);
+    }
+
+    // 解码 base64
+    const dec = std.base64.standard.Decoder;
+    const decoded_len = dec.calcSizeForSlice(data_b64) catch return;
+    var decoded: [256 * 1024]u8 = undefined;
+    if (decoded_len > decoded.len) return;
+    dec.decode(decoded[0..decoded_len], data_b64) catch return;
+
+    // 按 offset 写入（允许乱序：offset 之前已有数据时直接覆盖写入）
+    if (offset + decoded_len > core.chunk_buf.items.len) {
+        core.chunk_buf.resize(offset + decoded_len) catch return;
+    }
+    @memcpy(core.chunk_buf.items[offset .. offset + decoded_len], decoded[0..decoded_len]);
+}
+
+/// 收到分片响应的最终帧后，把累积的 chunk_buf 重组为完整 JSON 字节并返回。
+/// 调用后缓冲清空，供下一组分片复用。
+fn takeChunkedPayload(core: *Core, response_id: u64) ![]u8 {
+    if (core.chunk_id != response_id) return error.ProtocolError;
+    // 完整性校验：累积字节数应等于 total
+    if (core.chunk_buf.items.len != core.chunk_total) return error.ProtocolError;
+    const payload = try core.allocator.dupe(u8, core.chunk_buf.items);
+    core.chunk_buf.clearRetainingCapacity();
+    core.chunk_id = null;
+    core.chunk_total = 0;
+    return payload;
+}
+
 fn routeFrame(core: *Core, connection_epoch: u64, frame: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(core.allocator);
     defer arena.deinit();
@@ -868,10 +928,14 @@ fn routeFrame(core: *Core, connection_epoch: u64, frame: []const u8) !void {
         // state/log/event 等异步通知没有 id，只分流，不关联任何 pending。
         if (object.get("type")) |kind| {
             if (kind == .string and std.mem.eql(u8, kind.string, "event")) {
-                // P1: 拓扑变化事件推送 — 转发给注册的 on_event 回调
                 const topic = object.get("topic") orelse return;
                 const payload = object.get("payload") orelse return;
                 if (topic != .string) return;
+                // 分片响应 chunk：累积到 core.chunk_buf，不转发给 on_event
+                if (std.mem.eql(u8, topic.string, "ipc_chunk")) {
+                    return handleChunkEvent(core, payload);
+                }
+                // P1: 拓扑变化事件推送 — 转发给注册的 on_event 回调
                 var payload_buf = std.ArrayList(u8).init(core.allocator);
                 defer payload_buf.deinit();
                 std.json.stringify(payload, .{}, payload_buf.writer()) catch return;
@@ -900,7 +964,13 @@ fn routeFrame(core: *Core, connection_epoch: u64, frame: []const u8) !void {
     core.mutex.unlock();
 
     if (object.get("result")) |result| {
-        const payload = try std.json.stringifyAlloc(core.allocator, result, .{});
+        // 分片响应的最终帧：result = {chunked:true,total:N}，真实数据在 core.chunk_buf。
+        // 用重组的完整 JSON 字节替代元数据作为 payload。
+        const is_chunked = result == .object and result.object.get("chunked") != null;
+        const payload = if (is_chunked)
+            try takeChunkedPayload(core, response_id)
+        else
+            try std.json.stringifyAlloc(core.allocator, result, .{});
         core.mutex.lock();
         if (core.pending.get(key)) |current| {
             if (current == pending and current.outcome == .waiting) {

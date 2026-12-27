@@ -78,6 +78,9 @@ impl From<dcutr::Event> for NodeEvent { fn from(e: dcutr::Event) -> Self { Self:
 pub enum Effect {
     Ready { peer_id: String, listen_addrs: Vec<String> },
     Respond { id: u64, result: Result<Value, RpcError> },
+    /// 大响应分片发送（fetch_parallel 完成时用）：Rust 侧把 result 按 IPC 帧上限
+    /// 拆成 chunk 事件流，最终帧只带元数据。普通 Respond 发不出去的超大结果走这里。
+    RespondChunked { id: u64, result: Value },
     StateChanged,
     /// P1: 主动事件推送（拓扑变化等）。Zig 收到后转发给 Core。
     Event { topic: String, payload: Value },
@@ -1354,8 +1357,10 @@ impl Node {
                             let encoded = base64::engine::general_purpose::STANDARD.encode(chunk);
                             chunks_arr.push(json!({ "offset": off, "data": encoded }));
                         }
-                        let result = Ok(json!({ "chunks": chunks_arr }));
-                        self.effects.push_back(Effect::Respond { id: host_id, result });
+                        // 整个 wasm 的所有 chunk base64 拼在一起可能远超单帧上限，
+                        // 走 RespondChunked 由 IPC 层分片发送。
+                        let result = json!({ "chunks": chunks_arr });
+                        self.effects.push_back(Effect::RespondChunked { id: host_id, result });
                         self.fetch_parallel_state.remove(&host_id);
                         self.pending_requests.remove(&host_id);
                     }
