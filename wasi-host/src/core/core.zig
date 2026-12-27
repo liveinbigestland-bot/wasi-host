@@ -1698,8 +1698,8 @@ fn publishMyRegistry() u32 {
     const ni_json = ni_ptr[0..@intCast(ni_len)];
     const peer_id = extractPeerId(ni_json);
 
-    // 2. 构建 registry JSON
-    const reg_cap: i32 = 1024;
+    // 2. 构建 registry JSON（含 host 资源画像）
+    const reg_cap: i32 = 4096;
     const reg_buf_off = scratchAlloc(@intCast(reg_cap)) orelse return 0;
     const reg_ptr: [*]u8 = @ptrFromInt(@as(usize, @intCast(reg_buf_off)));
     const reg_slice: []u8 = reg_ptr[0..@intCast(reg_cap)];
@@ -1726,6 +1726,27 @@ fn publishMyRegistry() u32 {
     // ]}
     reg_slice[reg_pos] = ']';
     reg_pos += 1;
+
+    // 追加 host 资源画像（host_snapshot 采集的 JSON，直接嵌入）
+    reg_slice[reg_pos] = ',';
+    reg_pos += 1;
+    const host_label = "\"host\":";
+    @memcpy(reg_slice[reg_pos..][0..host_label.len], host_label);
+    reg_pos += host_label.len;
+    // 调 host_snapshot 写进 scratch 尾部（scratchAlloc 已分配 reg_buf，用独立小缓冲）
+    var host_buf: [1024]u8 = undefined;
+    const host_off: u32 = @intCast(@intFromPtr(&host_buf[0]));
+    const host_len = host_snapshot(@intCast(host_off), @intCast(host_buf.len));
+    if (host_len > 0) {
+        @memcpy(reg_slice[reg_pos..][0..@intCast(host_len)], host_buf[0..@intCast(host_len)]);
+        reg_pos += @intCast(host_len);
+    } else {
+        // snapshot 失败时写空对象，保持 JSON 合法
+        const empty = "{}";
+        @memcpy(reg_slice[reg_pos..][0..empty.len], empty);
+        reg_pos += empty.len;
+    }
+
     reg_slice[reg_pos] = '}';
     reg_pos += 1;
     const reg_json = reg_slice[0..reg_pos];
