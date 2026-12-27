@@ -34,8 +34,8 @@ pub async fn run() -> Result<()> {
     }
 
     let config = Config::load(&config_path)?;
-    let (identity, source) = Identity::load(&config.key_file)?;
-    tracing::info!(?source, "identity loaded");
+    let identity = Identity::load(&config.key_file)?;
+    tracing::info!(peer_id = %identity.public_key_hex, "identity loaded");
     let mut ipc = Ipc::connect(&ipc_addr, &token, SIDECAR_VERSION, NETWORK_PROTOCOL).await?;
     let epoch = ipc.epoch();
     let mut node = Node::new(config, identity, epoch)

@@ -57,6 +57,9 @@ extern fn content_cache_check(hex_off: i32, hex_len: i32) i32;
 extern fn content_cache_list(buf_off: i32, buf_cap: i32) i32;
 extern fn content_cache_clear() i32;
 
+/// 宿主资源快照（跨平台 hw/sw/compute/net/gpu）。写入 buf，返回长度，0=失败
+extern fn host_snapshot(buf_off: i32, buf_cap: i32) i32;
+
 // 日志级别
 const LOG_DEBUG: i32 = 0;
 const LOG_INFO: i32 = 1;
@@ -322,8 +325,14 @@ fn emitMetrics() void {
     if (n <= 0) return;
     const body = tmp[0..@intCast(n)];
 
+    // 顺带采集一次宿主快照，作为 "host" 字段附加进 metrics
+    resetScratch();
+    const snap_off: u32 = @intCast(@intFromPtr(&g_scratch[0]));
+    const snap_len = host_snapshot(@intCast(snap_off), @intCast(g_scratch.len));
+    const snap_json = if (snap_len > 0) g_scratch[0..@intCast(snap_len)] else "{}";
+
     var cmd: [MAX_CMD_LEN]u8 = undefined;
-    const wrapped = std.fmt.bufPrint(&cmd, "{{\"cmd\":\"metrics\",\"data\":{s}}}", .{body}) catch return;
+    const wrapped = std.fmt.bufPrint(&cmd, "{{\"cmd\":\"metrics\",\"data\":{s},\"host\":{s}}}", .{ body, snap_json }) catch return;
     emitCmd(wrapped);
 }
 
