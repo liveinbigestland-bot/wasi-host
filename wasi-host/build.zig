@@ -196,6 +196,7 @@ pub fn build(b: *std.Build) void {
         "src/p2p/config.zig",
         "src/p2p/sidecar_discovery.zig",
         "src/control/server.zig",
+        "src/plugin/content.zig",
     }) |path| {
         const test_obj = b.addTest(.{
             .root_source_file = b.path(path),

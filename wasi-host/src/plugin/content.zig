@@ -535,3 +535,18 @@ test "b64 encode decode" {
     defer alloc.free(dec);
     try std.testing.expectEqualStrings(data, dec);
 }
+
+test "extractTierScore parses each tier" {
+    // 各 tier 正常解析
+    try std.testing.expectEqual(@as(u8, 4), extractTierScore("\"tier\":\"gpu\""));
+    try std.testing.expectEqual(@as(u8, 3), extractTierScore("\"tier\":\"server\""));
+    try std.testing.expectEqual(@as(u8, 2), extractTierScore("\"tier\":\"mid\""));
+    try std.testing.expectEqual(@as(u8, 1), extractTierScore("\"tier\":\"edge-sbc\""));
+    // 嵌在完整 registry JSON 里
+    const reg = "{\"peer_id\":\"abc\",\"plugins\":[],\"host\":{\"compute\":{\"tier\":\"mid\"}}}";
+    try std.testing.expectEqual(@as(u8, 2), extractTierScore(reg));
+    // 缺失 tier 字段 → 默认 1
+    try std.testing.expectEqual(@as(u8, 1), extractTierScore("{\"peer_id\":\"abc\"}"));
+    // 未知 tier → 默认 1
+    try std.testing.expectEqual(@as(u8, 1), extractTierScore("\"tier\":\"mainframe\""));
+}
