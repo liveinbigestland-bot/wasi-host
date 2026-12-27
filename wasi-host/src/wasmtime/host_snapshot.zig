@@ -207,6 +207,31 @@ fn windowsCpuUsagePct() u32 {
     return @intCast(busy * 100 / dt);
 }
 
+/// Windows GPU 探测：spawn `nvidia-smi -L`，数输出行数
+/// 无 nvidia-smi（AMD/Intel 集显或无 GPU）返回 0
+fn windowsGpuCount() u32 {
+    if (comptime @import("builtin").os.tag != .windows) return 0;
+    const Child = std.process.Child;
+    var child = Child.init(&.{ "nvidia-smi", "-L" }, std.heap.page_allocator);
+    child.stdout_behavior = .Pipe;
+    child.stderr_behavior = .Ignore;
+    child.spawn() catch return 0;
+    var buf: [512]u8 = undefined;
+    var count: u32 = 0;
+    if (child.stdout) |stdout| {
+        while (true) {
+            const n = stdout.read(&buf) catch break;
+            if (n == 0) break;
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                if (buf[i] == '\n') count += 1;
+            }
+        }
+    }
+    _ = child.wait() catch {};
+    return count;
+}
+
 /// 当前 CPU 架构标签名
 fn archTagName() []const u8 {
     return @tagName(@import("builtin").target.cpu.arch);
@@ -282,12 +307,13 @@ pub fn snapshot(buf: []u8) usize {
 
         // ── compute ──
         const cpu_pct = windowsCpuUsagePct();
-        const tier = computeTier(cpu_cores, mem_total_mb, 0);
+        const gpu_count = windowsGpuCount();
+        const tier = computeTier(cpu_cores, mem_total_mb, gpu_count);
 
-        // ── net/gpu：Windows 无 /sys，暂占位
+        // ── net：Windows 暂占位（需 iphlpapi FFI）；gpu 已探测
         const written = std.fmt.bufPrint(buf,
-            "{{\"hw\":{{\"arch\":\"{s}\",\"cpu_model\":\"generic\",\"cpu_cores\":{d},\"mem_total_mb\":{d},\"disk_free_mb\":{d}}},\"sw\":{{\"os\":\"windows\",\"kernel\":\"{s}\",\"runtime\":\"wasmtime\"}},\"compute\":{{\"load_1\":0,\"load_5\":0,\"cpu_usage_pct\":{d},\"tier\":\"{s}\"}},\"net\":{{\"rx_mb\":0,\"tx_mb\":0}},\"gpu\":{{\"count\":0,\"devices\":[]}}}}",
-            .{ archTagName(), cpu_cores, mem_total_mb, disk_free_mb, kver, cpu_pct, tier },
+            "{{\"hw\":{{\"arch\":\"{s}\",\"cpu_model\":\"generic\",\"cpu_cores\":{d},\"mem_total_mb\":{d},\"disk_free_mb\":{d}}},\"sw\":{{\"os\":\"windows\",\"kernel\":\"{s}\",\"runtime\":\"wasmtime\"}},\"compute\":{{\"load_1\":0,\"load_5\":0,\"cpu_usage_pct\":{d},\"tier\":\"{s}\"}},\"net\":{{\"rx_mb\":0,\"tx_mb\":0}},\"gpu\":{{\"count\":{d},\"devices\":[]}}}}",
+            .{ archTagName(), cpu_cores, mem_total_mb, disk_free_mb, kver, cpu_pct, tier, gpu_count },
         ) catch return 0;
         return written.len;
     } else {
