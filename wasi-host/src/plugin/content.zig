@@ -57,36 +57,68 @@ fn extractTierScore(registry_json: []const u8) u8 {
     return 1; // 未知 tier，默认最低但仍可用
 }
 
-/// 对 peers 按 host.tier 优先级降序排序（tier 高的优先 fetch）
-/// 每个 peer 一次轻量 DHT get 拿 registry，失败则评分 0（排最后）
+/// 从 registry JSON 提取 "net.probe_ms" 字段（外网 TCP 探活延迟）
+/// 返回 -1 = 无外网；否则返回 ms 值
+fn extractProbeMs(registry_json: []const u8) i32 {
+    const needle = "\"probe_ms\":";
+    const pos = std.mem.indexOf(u8, registry_json, needle) orelse return -1;
+    var i = pos + needle.len;
+    if (i >= registry_json.len) return -1;
+    var neg = false;
+    if (registry_json[i] == '-') {
+        neg = true;
+        i += 1;
+    }
+    var val: i32 = 0;
+    var seen = false;
+    while (i < registry_json.len and registry_json[i] >= '0' and registry_json[i] <= '9') : (i += 1) {
+        val = val * 10 + (registry_json[i] - '0');
+        seen = true;
+    }
+    if (!seen) return -1;
+    return if (neg) -val else val;
+}
+
+/// 对 peers 按 (tier + probe_ms) 综合评分排序
+/// tier 高的优先；同 tier 时 probe_ms 低的（网络快）优先
+/// 每个 peer 一次轻量 DHT get 拿 registry，失败则评分最低
 fn rankPeersByTier(alloc: std.mem.Allocator, peers: [][]const u8) !void {
     if (peers.len <= 1) return;
     const disc = discovery.getDiscovery() orelse return;
 
-    // 收集 (peer, score) 对
-    const ScoredPeer = struct { peer: []const u8, score: u8 };
+    // 收集 (peer, tier_score, probe_ms) 三元组
+    const ScoredPeer = struct {
+        peer: []const u8,
+        tier_score: u8, // 0-4
+        probe_ms: i32, // -1 = 无外网
+    };
     var scored = try alloc.alloc(ScoredPeer, peers.len);
     defer alloc.free(scored);
 
     for (peers, 0..) |peer, i| {
-        scored[i] = .{ .peer = peer, .score = 0 };
+        scored[i] = .{ .peer = peer, .tier_score = 0, .probe_ms = -1 };
         // 构造 registry key: registry/<peer_id>/plugins
         var key_buf: [160]u8 = undefined;
         const key = std.fmt.bufPrint(&key_buf, "registry/{s}/plugins", .{peer}) catch continue;
         if (disc.dhtGet(alloc, key) catch null) |entry| {
             var e = entry;
             defer e.deinit(alloc);
-            scored[i].score = extractTierScore(e.value);
-        } else {
-            // registry 拿不到，评分 0，排最后（仍可用，只是优先级低）
-            scored[i].score = 0;
+            scored[i].tier_score = extractTierScore(e.value);
+            scored[i].probe_ms = extractProbeMs(e.value);
         }
     }
 
-    // 按 score 降序排序
+    // 综合排序：先 tier 降序，同 tier 时 probe_ms 升序（小=快）
+    // probe_ms=-1（无外网）排最后
     std.mem.sort(ScoredPeer, scored, {}, struct {
         fn lessThan(_: void, a: ScoredPeer, b: ScoredPeer) bool {
-            return a.score > b.score; // 降序
+            if (a.tier_score != b.tier_score) return a.tier_score > b.tier_score;
+            // 同 tier：无外网的排后面
+            if (a.probe_ms < 0 and b.probe_ms < 0) return false;
+            if (a.probe_ms < 0) return false;
+            if (b.probe_ms < 0) return true;
+            // 都有外网：延迟低的优先
+            return a.probe_ms < b.probe_ms;
         }
     }.lessThan);
 
@@ -549,4 +581,16 @@ test "extractTierScore parses each tier" {
     try std.testing.expectEqual(@as(u8, 1), extractTierScore("{\"peer_id\":\"abc\"}"));
     // 未知 tier → 默认 1
     try std.testing.expectEqual(@as(u8, 1), extractTierScore("\"tier\":\"mainframe\""));
+}
+
+test "extractProbeMs parses latency" {
+    // 正常延迟值
+    try std.testing.expectEqual(@as(i32, 264), extractProbeMs("\"probe_ms\":264"));
+    // 无外网（-1）
+    try std.testing.expectEqual(@as(i32, -1), extractProbeMs("\"probe_ms\":-1"));
+    // 嵌在完整 net 字段里
+    const reg = "{\"net\":{\"rx_mb\":100,\"tx_mb\":50,\"probe_ms\":85}}";
+    try std.testing.expectEqual(@as(i32, 85), extractProbeMs(reg));
+    // 缺失字段 → -1
+    try std.testing.expectEqual(@as(i32, -1), extractProbeMs("{\"rx_mb\":100}"));
 }

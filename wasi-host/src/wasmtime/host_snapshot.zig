@@ -268,6 +268,37 @@ fn archTagName() []const u8 {
     return @tagName(@import("builtin").target.cpu.arch);
 }
 
+/// 外网探活：spawn curl 测 TCP 握手延迟（ms），超时 3s
+/// 返回 -1 = 失败/无外网；0 = 未知（首次）
+/// 用 time_connect 字段（纯 TCP 握手，不含 HTTP 响应）
+fn netProbeLatencyMs() i32 {
+    const Child = std.process.Child;
+    var child = Child.init(&.{ "curl", "-s", "-o", "/dev/null", "--max-time", "3", "-w", "%{time_connect}", "https://www.baidu.com" }, std.heap.page_allocator);
+    child.stdout_behavior = .Pipe;
+    child.stderr_behavior = .Ignore;
+    child.spawn() catch return -1;
+    var buf: [64]u8 = undefined;
+    var total: usize = 0;
+    if (child.stdout) |stdout| {
+        while (total < buf.len) {
+            const n = stdout.read(buf[total..]) catch break;
+            if (n == 0) break;
+            total += n;
+        }
+    }
+    _ = child.wait() catch {};
+    if (total == 0) return -1;
+    // 解析 "0.264351" → 264 ms
+    const s = buf[0..total];
+    const dot = std.mem.indexOfScalar(u8, s, '.') orelse return -1;
+    // 整数部分（秒）
+    const sec = std.fmt.parseInt(i32, s[0..dot], 10) catch return -1;
+    // 小数部分（6 位微秒）
+    const usec_str = s[dot + 1 .. @min(s.len, dot + 7)];
+    const usec = std.fmt.parseInt(i32, usec_str, 10) catch return -1;
+    return sec * 1000 + @divTrunc(usec, 1000);
+}
+
 /// 按 (cores, mem_mb, gpu_count) 算 tier 标签
 fn computeTier(cores: u32, mem_mb: u64, gpu_count: u32) []const u8 {
     if (gpu_count > 0) return "gpu";
@@ -313,14 +344,15 @@ pub fn snapshot(buf: []u8) usize {
 
         // ── net ──
         const net = linuxNetMb();
+        const probe_ms = netProbeLatencyMs();
 
         // ── gpu ──
         const gpu_count = linuxGpuCount();
         const tier = computeTier(cpu_cores, mem_total_mb, gpu_count);
 
         const written = std.fmt.bufPrint(buf,
-            "{{\"hw\":{{\"arch\":\"{s}\",\"cpu_model\":\"{s}\",\"cpu_cores\":{d},\"mem_total_mb\":{d},\"disk_free_mb\":{d}}},\"sw\":{{\"os\":\"linux\",\"kernel\":\"{s}\",\"runtime\":\"wasmtime\"}},\"compute\":{{\"load_1\":{d:.2},\"load_5\":{d:.2},\"cpu_usage_pct\":{d},\"tier\":\"{s}\"}},\"net\":{{\"rx_mb\":{d},\"tx_mb\":{d}}},\"gpu\":{{\"count\":{d},\"devices\":[]}}}}",
-            .{ archTagName(), model, cpu_cores, mem_total_mb, disk_free_mb, kernel[0..km], load_1, load_5, cpu_pct, tier, net.rx, net.tx, gpu_count },
+            "{{\"hw\":{{\"arch\":\"{s}\",\"cpu_model\":\"{s}\",\"cpu_cores\":{d},\"mem_total_mb\":{d},\"disk_free_mb\":{d}}},\"sw\":{{\"os\":\"linux\",\"kernel\":\"{s}\",\"runtime\":\"wasmtime\"}},\"compute\":{{\"load_1\":{d:.2},\"load_5\":{d:.2},\"cpu_usage_pct\":{d},\"tier\":\"{s}\"}},\"net\":{{\"rx_mb\":{d},\"tx_mb\":{d},\"probe_ms\":{d}}},\"gpu\":{{\"count\":{d},\"devices\":[]}}}}",
+            .{ archTagName(), model, cpu_cores, mem_total_mb, disk_free_mb, kernel[0..km], load_1, load_5, cpu_pct, tier, net.rx, net.tx, probe_ms, gpu_count },
         ) catch return 0;
         return written.len;
     } else if (comptime @import("builtin").os.tag == .windows) {
@@ -341,10 +373,11 @@ pub fn snapshot(buf: []u8) usize {
         const gpu_count = windowsGpuCount();
         const tier = computeTier(cpu_cores, mem_total_mb, gpu_count);
 
-        // ── net：Windows 暂占位（需 iphlpapi FFI）；gpu 已探测
+        // ── net：Windows rx/tx 暂占位（需 iphlpapi FFI）；probe_ms 已探测
+        const probe_ms = netProbeLatencyMs();
         const written = std.fmt.bufPrint(buf,
-            "{{\"hw\":{{\"arch\":\"{s}\",\"cpu_model\":\"generic\",\"cpu_cores\":{d},\"mem_total_mb\":{d},\"disk_free_mb\":{d}}},\"sw\":{{\"os\":\"windows\",\"kernel\":\"{s}\",\"runtime\":\"wasmtime\"}},\"compute\":{{\"load_1\":0,\"load_5\":0,\"cpu_usage_pct\":{d},\"tier\":\"{s}\"}},\"net\":{{\"rx_mb\":0,\"tx_mb\":0}},\"gpu\":{{\"count\":{d},\"devices\":[]}}}}",
-            .{ archTagName(), cpu_cores, mem_total_mb, disk_free_mb, kver, cpu_pct, tier, gpu_count },
+            "{{\"hw\":{{\"arch\":\"{s}\",\"cpu_model\":\"generic\",\"cpu_cores\":{d},\"mem_total_mb\":{d},\"disk_free_mb\":{d}}},\"sw\":{{\"os\":\"windows\",\"kernel\":\"{s}\",\"runtime\":\"wasmtime\"}},\"compute\":{{\"load_1\":0,\"load_5\":0,\"cpu_usage_pct\":{d},\"tier\":\"{s}\"}},\"net\":{{\"rx_mb\":0,\"tx_mb\":0,\"probe_ms\":{d}}},\"gpu\":{{\"count\":{d},\"devices\":[]}}}}",
+            .{ archTagName(), cpu_cores, mem_total_mb, disk_free_mb, kver, cpu_pct, tier, probe_ms, gpu_count },
         ) catch return 0;
         return written.len;
     } else {
