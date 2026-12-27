@@ -232,6 +232,37 @@ fn windowsGpuCount() u32 {
     return count;
 }
 
+// ── Linux disk_free：raw statfs syscall ──────────────────────────
+// Zig 0.14 无 statvfs 封装，自定 Statfs 结构 + 直接 syscall。
+// 结构与 glibc statfs 对齐（f_bsize * f_bavail = 可用字节）。
+const Statfs = extern struct {
+    f_type: i64,
+    f_bsize: i64,
+    f_blocks: u64,
+    f_bfree: u64,
+    f_bavail: u64, // ← 普通用户可用字节
+    f_files: u64,
+    f_ffree: u64,
+    f_fsid: [2]i64,
+    f_namelen: i64,
+    f_frsize: i64,
+    f_flags: i64,
+    f_spare: [4]i64,
+};
+
+/// Linux disk_free（字节）：statfs 拿 cwd 所在分区可用空间
+fn linuxDiskFreeBytes() u64 {
+    if (comptime @import("builtin").os.tag != .linux) return 0;
+    var buf: Statfs = undefined;
+    // 用 cwd 相对路径 ""，statfs 接受空路径代表 cwd
+    const path_z: [*:0]const u8 = "";
+    // SYS_statfs: x86_64=99, arm=137。用 std.os.linux.SYS 常量。
+    const SYS_statfs = std.os.linux.SYS.statfs;
+    const rc = std.os.linux.syscall2(SYS_statfs, @intFromPtr(path_z), @intFromPtr(&buf));
+    if (rc != 0) return 0;
+    return @as(u64, @intCast(buf.f_bsize)) * buf.f_bavail;
+}
+
 /// 当前 CPU 架构标签名
 fn archTagName() []const u8 {
     return @tagName(@import("builtin").target.cpu.arch);
@@ -261,8 +292,8 @@ pub fn snapshot(buf: []u8) usize {
         const mem_total_kb = parseMemKb(scratch[0..mn], "MemTotal");
         const mem_total_mb = mem_total_kb / 1024;
 
-        // disk_free：Zig 0.14 无 statvfs 封装，raw syscall 跨架构复杂，暂占位
-        const disk_free_mb: u64 = 0;
+        // disk_free：raw statfs syscall（cwd 所在分区可用字节）
+        const disk_free_mb = linuxDiskFreeBytes() / (1024 * 1024);
 
         // ── sw ──
         var kernel: [64]u8 = undefined;
