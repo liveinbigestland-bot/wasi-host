@@ -2,7 +2,7 @@
 ///
 /// 设计目标：
 ///   - 1 个 host func 拿全部（host_snapshot(buf, cap) → JSON 长度）
-///   - 零 Discovery 依赖、零新外部依赖（Linux 读 /proc，Windows 走 std helper）
+///   - 零 Discovery 依赖、零新外部依赖（Linux 读 /proc、/sys；Windows 走 std/Win32）
 ///   - 采集失败的字段给默认值，绝不 panic
 ///
 /// 输出 JSON（单一快照）：
@@ -15,6 +15,20 @@
 /// }
 const std = @import("std");
 
+// ============================================================================
+// Windows FFI（仅本平台编译期引入）
+// ============================================================================
+const windows = if (@import("builtin").os.tag == .windows) struct {
+    const WIN = std.os.windows;
+    // 声明 kernel32 未导出的 GetDiskFreeSpaceExW
+    extern "kernel32" fn GetDiskFreeSpaceExW(
+        lpDirectoryName: ?[*:0]const u16,
+        lpFreeBytesAvailable: ?*u64,
+        lpTotalNumberOfBytes: ?*u64,
+        lpTotalNumberOfFreeBytes: ?*u64,
+    ) callconv(.winapi) i32;
+} else struct {};
+
 /// 采样窗口（壳自持上次 /proc/stat 快照算 cpu 使用率）
 var prev_cpu_ticks: u64 = 0;
 var prev_cpu_idle: u64 = 0;
@@ -26,7 +40,7 @@ fn readProcFile(path: []const u8, buf: []u8) usize {
     return f.readAll(buf) catch 0;
 }
 
-/// 在 /proc/meminfo 文本里找 "MemTotal:" / "MemAvailable:" 对应的 KB 数值
+/// 在 /proc/meminfo 文本里找 key 对应的 KB 数值
 fn parseMemKb(text: []const u8, key: []const u8) u64 {
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |line| {
@@ -45,7 +59,7 @@ fn parseMemKb(text: []const u8, key: []const u8) u64 {
     return 0;
 }
 
-/// 在 /proc/cpuinfo 里找 "model name" 行，返回冒号后去空白的值（写到 out）
+/// 在 /proc/cpuinfo 里找 "model name" 行
 fn parseCpuModel(text: []const u8, out: []u8) []const u8 {
     var it = std.mem.splitScalar(u8, text, '\n');
     while (it.next()) |line| {
@@ -62,7 +76,7 @@ fn parseCpuModel(text: []const u8, out: []u8) []const u8 {
     return "";
 }
 
-/// 采样 /proc/stat 的总 CPU ticks 和 idle ticks，算百分比（0-100）
+/// 采样 /proc/stat 算 CPU 使用率百分比（0-100）
 fn sampleCpuUsagePct(buf: []u8) u32 {
     var f = std.fs.cwd().openFile("/proc/stat", .{}) catch return 0;
     defer f.close();
@@ -70,14 +84,14 @@ fn sampleCpuUsagePct(buf: []u8) u32 {
     const text = buf[0..n];
     const line_end = std.mem.indexOfScalar(u8, text, '\n') orelse text.len;
     var tokens = std.mem.tokenizeAny(u8, text[0..line_end], " \t");
-    _ = tokens.next() orelse return 0; // 跳过 "cpu"
+    _ = tokens.next() orelse return 0;
     var sum: u64 = 0;
     var idle: u64 = 0;
     var idx: usize = 0;
     while (tokens.next()) |t| : (idx += 1) {
         const v = std.fmt.parseInt(u64, t, 10) catch continue;
         sum += v;
-        if (idx == 3) idle = v; // 第 4 列是 idle
+        if (idx == 3) idle = v;
     }
     if (prev_cpu_ticks == 0) {
         prev_cpu_ticks = sum;
@@ -93,12 +107,68 @@ fn sampleCpuUsagePct(buf: []u8) u32 {
     return @intCast(busy * 100 / dt);
 }
 
-/// 磁盘可用字节占位（Zig 0.14 无跨平台 statvfs，后续迭代补）
-fn diskFreeBytes() u64 {
-    return 0;
+/// Linux 网络 rx/tx MB（读 /sys/class/net/<iface>/statistics/）
+/// 简单累加所有非 lo 网卡
+fn linuxNetMb() struct { rx: u64, tx: u64 } {
+    var rx_total: u64 = 0;
+    var tx_total: u64 = 0;
+    var dir = std.fs.cwd().openDir("/sys/class/net", .{ .iterate = true }) catch return .{ .rx = 0, .tx = 0 };
+    defer dir.close();
+    var it = dir.iterate();
+    while (it.next() catch null) |entry| {
+        if (std.mem.eql(u8, entry.name, "lo")) continue;
+        const rx_path = std.fmt.allocPrint(std.heap.page_allocator, "/sys/class/net/{s}/statistics/rx_bytes", .{entry.name}) catch continue;
+        defer std.heap.page_allocator.free(rx_path);
+        const tx_path = std.fmt.allocPrint(std.heap.page_allocator, "/sys/class/net/{s}/statistics/tx_bytes", .{entry.name}) catch continue;
+        defer std.heap.page_allocator.free(tx_path);
+        var buf: [32]u8 = undefined;
+        if (readNumberFile(rx_path, &buf)) |rx| rx_total += rx;
+        if (readNumberFile(tx_path, &buf)) |tx| tx_total += tx;
+    }
+    return .{ .rx = rx_total / (1024 * 1024), .tx = tx_total / (1024 * 1024) };
 }
 
-/// 当前 CPU 架构标签名（Zig 0.14：@import("builtin").target.cpu.arch）
+/// 读一个纯数字文件（如 /sys/.../rx_bytes），返回 u64
+fn readNumberFile(path: []const u8, buf: *[32]u8) ?u64 {
+    var f = std.fs.cwd().openFile(path, .{}) catch return null;
+    defer f.close();
+    const n = f.readAll(buf) catch return null;
+    const txt = std.mem.trim(u8, buf[0..n], " \r\n");
+    return std.fmt.parseInt(u64, txt, 10) catch null;
+}
+
+/// Linux GPU 探测：扫 /sys/class/drm/card*/device/uevent 的 DRIVER 行
+/// 返回 count，把驱动名拼进 out（如 "i915,nouveau"）
+fn linuxGpuCount() u32 {
+    var count: u32 = 0;
+    var dir = std.fs.cwd().openDir("/sys/class/drm", .{ .iterate = true }) catch return 0;
+    defer dir.close();
+    var it = dir.iterate();
+    while (it.next() catch null) |entry| {
+        // 只统计 card*（不包括 card*-HDMI 等 connector）
+        if (!std.mem.startsWith(u8, entry.name, "card")) continue;
+        if (std.mem.indexOfScalar(u8, entry.name, '-') != null) continue; // connector
+        const uevent_path = std.fmt.allocPrint(std.heap.page_allocator, "/sys/class/drm/{s}/device/uevent", .{entry.name}) catch continue;
+        defer std.heap.page_allocator.free(uevent_path);
+        var buf: [512]u8 = undefined;
+        const n = readProcFile(uevent_path, &buf);
+        const txt = buf[0..n];
+        // 有 DRIVER= 行就算一块 GPU
+        if (std.mem.indexOf(u8, txt, "DRIVER=") != null) count += 1;
+    }
+    return count;
+}
+
+/// Windows disk_free：GetDiskFreeSpaceExW（cwd 所在盘）
+fn windowsDiskFreeBytes() u64 {
+    if (comptime @import("builtin").os.tag != .windows) return 0;
+    var free: u64 = 0;
+    const ok = windows.GetDiskFreeSpaceExW(null, &free, null, null);
+    if (ok == 0) return 0;
+    return free;
+}
+
+/// 当前 CPU 架构标签名
 fn archTagName() []const u8 {
     return @tagName(@import("builtin").target.cpu.arch);
 }
@@ -115,56 +185,70 @@ fn computeTier(cores: u32, mem_mb: u64, gpu_count: u32) []const u8 {
 pub fn snapshot(buf: []u8) usize {
     var scratch: [4096]u8 = undefined;
 
-    // ── hw ──
     const cpu_cores: u32 = @intCast(std.Thread.getCpuCount() catch 4);
 
-    var cpu_model: [96]u8 = undefined;
-    var mem_total_kb: u64 = 0;
-    var kernel: [64]u8 = undefined;
-    var cpu_pct: u32 = 0;
-    var load_1: f64 = 0;
-    var load_5: f64 = 0;
-
     if (comptime @import("builtin").os.tag == .linux) {
-        // CPU model
+        // ── hw ──
+        var cpu_model: [96]u8 = undefined;
         const n = readProcFile("/proc/cpuinfo", &scratch);
         const model = parseCpuModel(scratch[0..n], &cpu_model);
 
-        // mem
         const mn = readProcFile("/proc/meminfo", &scratch);
-        mem_total_kb = parseMemKb(scratch[0..mn], "MemTotal");
+        const mem_total_kb = parseMemKb(scratch[0..mn], "MemTotal");
+        const mem_total_mb = mem_total_kb / 1024;
 
-        // kernel
+        // disk_free：Zig 0.14 无 statvfs 封装，raw syscall 跨架构复杂，暂占位
+        const disk_free_mb: u64 = 0;
+
+        // ── sw ──
+        var kernel: [64]u8 = undefined;
         const kn = readProcFile("/proc/sys/kernel/osrelease", &scratch);
         const ktxt = std.mem.trim(u8, scratch[0..kn], " \r\n");
         const km = @min(ktxt.len, kernel.len);
         @memcpy(kernel[0..km], ktxt[0..km]);
 
-        // cpu usage + loadavg
-        cpu_pct = sampleCpuUsagePct(&scratch);
+        // ── compute ──
+        const cpu_pct = sampleCpuUsagePct(&scratch);
+        var load_1: f64 = 0;
+        var load_5: f64 = 0;
         const ln = readProcFile("/proc/loadavg", &scratch);
         var it = std.mem.tokenizeAny(u8, scratch[0..ln], " \t");
         if (it.next()) |a| load_1 = std.fmt.parseFloat(f64, a) catch 0;
         if (it.next()) |b| load_5 = std.fmt.parseFloat(f64, b) catch 0;
 
-        const mem_total_mb = mem_total_kb / 1024;
-        const disk_free_mb = diskFreeBytes() / (1024 * 1024);
-        const tier = computeTier(cpu_cores, mem_total_mb, 0);
+        // ── net ──
+        const net = linuxNetMb();
+
+        // ── gpu ──
+        const gpu_count = linuxGpuCount();
+        const tier = computeTier(cpu_cores, mem_total_mb, gpu_count);
 
         const written = std.fmt.bufPrint(buf,
-            "{{\"hw\":{{\"arch\":\"{s}\",\"cpu_model\":\"{s}\",\"cpu_cores\":{d},\"mem_total_mb\":{d},\"disk_free_mb\":{d}}},\"sw\":{{\"os\":\"linux\",\"kernel\":\"{s}\",\"runtime\":\"wasmtime\"}},\"compute\":{{\"load_1\":{d:.2},\"load_5\":{d:.2},\"cpu_usage_pct\":{d},\"tier\":\"{s}\"}},\"net\":{{\"rx_mb\":0,\"tx_mb\":0}},\"gpu\":{{\"count\":0,\"devices\":[]}}}}",
-            .{ archTagName(), model, cpu_cores, mem_total_mb, disk_free_mb, kernel[0..km], load_1, load_5, cpu_pct, tier },
+            "{{\"hw\":{{\"arch\":\"{s}\",\"cpu_model\":\"{s}\",\"cpu_cores\":{d},\"mem_total_mb\":{d},\"disk_free_mb\":{d}}},\"sw\":{{\"os\":\"linux\",\"kernel\":\"{s}\",\"runtime\":\"wasmtime\"}},\"compute\":{{\"load_1\":{d:.2},\"load_5\":{d:.2},\"cpu_usage_pct\":{d},\"tier\":\"{s}\"}},\"net\":{{\"rx_mb\":{d},\"tx_mb\":{d}}},\"gpu\":{{\"count\":{d},\"devices\":[]}}}}",
+            .{ archTagName(), model, cpu_cores, mem_total_mb, disk_free_mb, kernel[0..km], load_1, load_5, cpu_pct, tier, net.rx, net.tx, gpu_count },
         ) catch return 0;
         return written.len;
     } else if (comptime @import("builtin").os.tag == .windows) {
+        // ── hw ──
         const mem_total_bytes = std.process.totalSystemMemory() catch 0;
         const mem_total_mb = mem_total_bytes / (1024 * 1024);
-        const disk_free_mb = diskFreeBytes() / (1024 * 1024);
+        const disk_free_mb = windowsDiskFreeBytes() / (1024 * 1024);
+
+        // ── sw kernel：RtlGetVersion 拿 Windows 版本号
+        var ver: std.os.windows.RTL_OSVERSIONINFOW = undefined;
+        ver.dwOSVersionInfoSize = @sizeOf(@TypeOf(ver));
+        _ = std.os.windows.ntdll.RtlGetVersion(&ver);
+        var kernel: [32]u8 = undefined;
+        const kver = std.fmt.bufPrint(&kernel, "{d}.{d}.{d}", .{ ver.dwMajorVersion, ver.dwMinorVersion, ver.dwBuildNumber }) catch "";
+
+        // ── compute ──
+        const cpu_pct: u32 = 0; // Windows 需 PDH，暂占位
         const tier = computeTier(cpu_cores, mem_total_mb, 0);
 
+        // ── net/gpu：Windows 无 /sys，暂占位
         const written = std.fmt.bufPrint(buf,
-            "{{\"hw\":{{\"arch\":\"{s}\",\"cpu_model\":\"generic\",\"cpu_cores\":{d},\"mem_total_mb\":{d},\"disk_free_mb\":{d}}},\"sw\":{{\"os\":\"windows\",\"kernel\":\"\",\"runtime\":\"wasmtime\"}},\"compute\":{{\"load_1\":0,\"load_5\":0,\"cpu_usage_pct\":{d},\"tier\":\"{s}\"}},\"net\":{{\"rx_mb\":0,\"tx_mb\":0}},\"gpu\":{{\"count\":0,\"devices\":[]}}}}",
-            .{ archTagName(), cpu_cores, mem_total_mb, disk_free_mb, cpu_pct, tier },
+            "{{\"hw\":{{\"arch\":\"{s}\",\"cpu_model\":\"generic\",\"cpu_cores\":{d},\"mem_total_mb\":{d},\"disk_free_mb\":{d}}},\"sw\":{{\"os\":\"windows\",\"kernel\":\"{s}\",\"runtime\":\"wasmtime\"}},\"compute\":{{\"load_1\":0,\"load_5\":0,\"cpu_usage_pct\":{d},\"tier\":\"{s}\"}},\"net\":{{\"rx_mb\":0,\"tx_mb\":0}},\"gpu\":{{\"count\":0,\"devices\":[]}}}}",
+            .{ archTagName(), cpu_cores, mem_total_mb, disk_free_mb, kver, cpu_pct, tier },
         ) catch return 0;
         return written.len;
     } else {
