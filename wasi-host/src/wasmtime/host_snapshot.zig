@@ -27,11 +27,26 @@ const windows = if (@import("builtin").os.tag == .windows) struct {
         lpTotalNumberOfBytes: ?*u64,
         lpTotalNumberOfFreeBytes: ?*u64,
     ) callconv(.winapi) i32;
+    // 声明 kernel32 未导出的 GetSystemTimes（算 CPU 使用率）
+    extern "kernel32" fn GetSystemTimes(
+        lpIdleTime: ?*WIN.FILETIME,
+        lpKernelTime: ?*WIN.FILETIME,
+        lpUserTime: ?*WIN.FILETIME,
+    ) callconv(.winapi) i32;
 } else struct {};
 
 /// 采样窗口（壳自持上次 /proc/stat 快照算 cpu 使用率）
 var prev_cpu_ticks: u64 = 0;
 var prev_cpu_idle: u64 = 0;
+
+/// Windows 采样窗口（GetSystemTimes 的上次快照）
+var win_prev_idle: u64 = 0;
+var win_prev_total: u64 = 0;
+
+/// FILETIME 转 u64（100ns 间隔）
+fn filetimeToU64(ft: anytype) u64 {
+    return (@as(u64, ft.dwHighDateTime) << 32) | @as(u64, ft.dwLowDateTime);
+}
 
 /// 读 /proc 文件全部内容到 buf，返回实际读取长度（失败返回 0）
 fn readProcFile(path: []const u8, buf: []u8) usize {
@@ -168,6 +183,30 @@ fn windowsDiskFreeBytes() u64 {
     return free;
 }
 
+/// Windows cpu 使用率：GetSystemTimes 差值（0-100）
+fn windowsCpuUsagePct() u32 {
+    if (comptime @import("builtin").os.tag != .windows) return 0;
+    var idle: windows.WIN.FILETIME = undefined;
+    var kernel: windows.WIN.FILETIME = undefined;
+    var user: windows.WIN.FILETIME = undefined;
+    const ok = windows.GetSystemTimes(&idle, &kernel, &user);
+    if (ok == 0) return 0;
+    const idle_t = filetimeToU64(idle);
+    const total_t = filetimeToU64(kernel) + filetimeToU64(user);
+    if (win_prev_total == 0) {
+        win_prev_idle = idle_t;
+        win_prev_total = total_t;
+        return 0;
+    }
+    const dt = total_t - win_prev_total;
+    const didle = idle_t -| win_prev_idle;
+    win_prev_idle = idle_t;
+    win_prev_total = total_t;
+    if (dt == 0) return 0;
+    const busy = dt - didle;
+    return @intCast(busy * 100 / dt);
+}
+
 /// 当前 CPU 架构标签名
 fn archTagName() []const u8 {
     return @tagName(@import("builtin").target.cpu.arch);
@@ -242,7 +281,7 @@ pub fn snapshot(buf: []u8) usize {
         const kver = std.fmt.bufPrint(&kernel, "{d}.{d}.{d}", .{ ver.dwMajorVersion, ver.dwMinorVersion, ver.dwBuildNumber }) catch "";
 
         // ── compute ──
-        const cpu_pct: u32 = 0; // Windows 需 PDH，暂占位
+        const cpu_pct = windowsCpuUsagePct();
         const tier = computeTier(cpu_cores, mem_total_mb, 0);
 
         // ── net/gpu：Windows 无 /sys，暂占位
