@@ -106,6 +106,10 @@ var g_topology_poll_last_ms: i64 = 0;
 var g_last_metrics_emit_ms: i64 = 0;
 const METRICS_EMIT_INTERVAL_MS: i64 = 15000;
 
+// net 速率计算：上次快照的 rx/tx 累计值（-1 = 尚未采样）
+var g_prev_rx_mb: i64 = -1;
+var g_prev_tx_mb: i64 = -1;
+
 // Phase 37: 原生控制面只入队，Core 统一执行 PM 写动作。
 const CORE_INBOX_DIR = "wasm-cache/inbox";
 const CORE_CMD_FILE_MAX = 1024;
@@ -331,9 +335,57 @@ fn emitMetrics() void {
     const snap_len = host_snapshot(@intCast(snap_off), @intCast(g_scratch.len));
     const snap_json = if (snap_len > 0) g_scratch[0..@intCast(snap_len)] else "{}";
 
+    // 从 snapshot JSON 提取 net 累计值，两次采样算实时速率（KB/s）
+    const rx_now = extractNumField(snap_json, "rx_mb");
+    const tx_now = extractNumField(snap_json, "tx_mb");
+    var rx_kbs: i64 = 0;
+    var tx_kbs: i64 = 0;
+    if (g_prev_rx_mb >= 0 and rx_now >= 0) {
+        const dt_mb: i64 = rx_now - g_prev_rx_mb;
+        rx_kbs = @divTrunc(dt_mb * 1024, @divTrunc(METRICS_EMIT_INTERVAL_MS, 1000));
+    }
+    if (g_prev_tx_mb >= 0 and tx_now >= 0) {
+        const dt_mb: i64 = tx_now - g_prev_tx_mb;
+        tx_kbs = @divTrunc(dt_mb * 1024, @divTrunc(METRICS_EMIT_INTERVAL_MS, 1000));
+    }
+    g_prev_rx_mb = rx_now;
+    g_prev_tx_mb = tx_now;
+
     var cmd: [MAX_CMD_LEN]u8 = undefined;
-    const wrapped = std.fmt.bufPrint(&cmd, "{{\"cmd\":\"metrics\",\"data\":{s},\"host\":{s}}}", .{ body, snap_json }) catch return;
+    const wrapped = std.fmt.bufPrint(&cmd, "{{\"cmd\":\"metrics\",\"data\":{s},\"host\":{s},\"net_speed\":{{\"rx_kbs\":{d},\"tx_kbs\":{d}}}}}", .{ body, snap_json, rx_kbs, tx_kbs }) catch return;
     emitCmd(wrapped);
+}
+
+/// 从 JSON 文本里提取 "key":数字 字段，返回 i64；找不到或非数字返回 -1
+fn extractNumField(json: []const u8, key: []const u8) i64 {
+    // 构造搜索模式: "key":
+    var pattern: [64]u8 = undefined;
+    var plen: usize = 0;
+    pattern[plen] = '"';
+    plen += 1;
+    @memcpy(pattern[plen..][0..key.len], key);
+    plen += key.len;
+    pattern[plen] = '"';
+    plen += 1;
+    pattern[plen] = ':';
+    plen += 1;
+    const pos = findSubstr(json, pattern[0..plen]) orelse return -1;
+    var i = pos + plen;
+    if (i >= json.len) return -1;
+    // 支持负数
+    var neg = false;
+    if (json[i] == '-') {
+        neg = true;
+        i += 1;
+    }
+    var val: i64 = 0;
+    var seen = false;
+    while (i < json.len and json[i] >= '0' and json[i] <= '9') : (i += 1) {
+        val = val * 10 + (json[i] - '0');
+        seen = true;
+    }
+    if (!seen) return -1;
+    return if (neg) -val else val;
 }
 
 fn getRespawnCount(handle: u32) u8 {
