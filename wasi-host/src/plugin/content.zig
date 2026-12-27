@@ -446,6 +446,10 @@ pub fn removeDeadPeer(alloc: std.mem.Allocator, hex: []const u8, dead_peer: []co
     // 4. 没找到死 peer，不用 put
     if (!changed) return;
 
+    // 4b. 过滤后 peers 为空时不要回写——会把 publisher 的 manifest 覆盖成空列表，
+    //     造成节点本地阴影记录，之后所有 dhtGet 都读到空 peers，永远无法再 fetch。
+    if (new_peers.items.len == 0) return;
+
     // 5. put 回更新后的 manifest
     const value = serializeManifest(alloc, &manifest.root, manifest.size, new_peers.items) catch return;
     defer alloc.free(value);
