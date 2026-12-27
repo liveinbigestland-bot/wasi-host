@@ -42,6 +42,60 @@ pub const Manifest = struct {
     }
 };
 
+/// 从 registry JSON 提取 "host.tier" 字段，用于 peer 优先级排序
+fn extractTierScore(registry_json: []const u8) u8 {
+    // 找 "tier":"<name>"
+    const needle = "\"tier\":\"";
+    const pos = std.mem.indexOf(u8, registry_json, needle) orelse return 1;
+    const start = pos + needle.len;
+    const end = std.mem.indexOfScalarPos(u8, registry_json, start, '"') orelse return 1;
+    const tier = registry_json[start..end];
+    if (std.mem.eql(u8, tier, "gpu")) return 4;
+    if (std.mem.eql(u8, tier, "server")) return 3;
+    if (std.mem.eql(u8, tier, "mid")) return 2;
+    if (std.mem.eql(u8, tier, "edge-sbc")) return 1;
+    return 1; // 未知 tier，默认最低但仍可用
+}
+
+/// 对 peers 按 host.tier 优先级降序排序（tier 高的优先 fetch）
+/// 每个 peer 一次轻量 DHT get 拿 registry，失败则评分 0（排最后）
+fn rankPeersByTier(alloc: std.mem.Allocator, peers: [][]const u8) !void {
+    if (peers.len <= 1) return;
+    const disc = discovery.getDiscovery() orelse return;
+
+    // 收集 (peer, score) 对
+    const ScoredPeer = struct { peer: []const u8, score: u8 };
+    var scored = try alloc.alloc(ScoredPeer, peers.len);
+    defer alloc.free(scored);
+
+    for (peers, 0..) |peer, i| {
+        scored[i] = .{ .peer = peer, .score = 0 };
+        // 构造 registry key: registry/<peer_id>/plugins
+        var key_buf: [160]u8 = undefined;
+        const key = std.fmt.bufPrint(&key_buf, "registry/{s}/plugins", .{peer}) catch continue;
+        if (disc.dhtGet(alloc, key) catch null) |entry| {
+            var e = entry;
+            defer e.deinit(alloc);
+            scored[i].score = extractTierScore(e.value);
+        } else {
+            // registry 拿不到，评分 0，排最后（仍可用，只是优先级低）
+            scored[i].score = 0;
+        }
+    }
+
+    // 按 score 降序排序
+    std.mem.sort(ScoredPeer, scored, {}, struct {
+        fn lessThan(_: void, a: ScoredPeer, b: ScoredPeer) bool {
+            return a.score > b.score; // 降序
+        }
+    }.lessThan);
+
+    // 把排序结果写回 peers
+    for (scored, 0..) |sp, i| {
+        peers[i] = sp.peer;
+    }
+}
+
 /// manifest 中 peers 列表上限。
 pub const max_peers_in_manifest: usize = 10;
 
@@ -250,7 +304,10 @@ pub fn fetch(alloc: std.mem.Allocator, hex: []const u8) ![]u8 {
         if (manifest) |*m| {
             defer m.deinit(alloc);
 
-            // 3a. 先尝试 manifest 里的 peers
+            // 3a. 按 host.tier 优先级排序 peers（tier 高的优先 fetch）
+            rankPeersByTier(alloc, m.peers) catch {};
+
+            // 3b. 遍历排序后的 peers
             for (m.peers) |peer| {
                 if (disc.fetchStream(alloc, hex, peer)) |bytes| {
                     errdefer alloc.free(bytes);
