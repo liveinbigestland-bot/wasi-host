@@ -40,7 +40,7 @@ pub fn validate(cfg: P2PConfig) !void {
     if (!cfg.enabled) return;
     if (cfg.listen_addrs.len == 0) return error.MissingListenAddress;
     if (cfg.request_timeout_ms == 0) return error.InvalidRequestTimeout;
-    if (cfg.max_frame_bytes == 0 or cfg.max_frame_bytes > 1024 * 1024) return error.InvalidFrameLimit;
+    if (cfg.max_frame_bytes == 0 or cfg.max_frame_bytes > 16 * 1024 * 1024) return error.InvalidFrameLimit;
     if (cfg.max_record_bytes == 0 or cfg.max_record_bytes > cfg.max_frame_bytes) return error.InvalidRecordLimit;
     if (!std.mem.eql(u8, cfg.control_host, "127.0.0.1") and !std.mem.eql(u8, cfg.control_host, "::1")) {
         return error.ControlMustBeLoopback;

@@ -32,8 +32,8 @@
     "control_port": 20810,
     "sidecar_path": "/home/ubuntu/wasi-host-p2pd",
     "request_timeout_ms": 15000,
-    "max_frame_bytes": 1048576,
-    "max_record_bytes": 1048576,
+    "max_frame_bytes": 16777216,
+    "max_record_bytes": 16777216,
     "relay": {
       "client": false,
       "server": true,

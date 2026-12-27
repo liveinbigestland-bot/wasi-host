@@ -7,7 +7,7 @@ use libp2p::identity::PeerId;
 use libp2p::multiaddr::{Multiaddr, Protocol};
 use serde::Deserialize;
 
-pub const MAX_IPC_FRAME_BYTES: usize = 1024 * 1024;
+pub const MAX_IPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
@@ -149,7 +149,7 @@ impl Config {
         let max_frame_bytes = raw.max_frame_bytes as usize;
         let max_record_bytes = raw.max_record_bytes as usize;
         if max_frame_bytes == 0 || max_frame_bytes > MAX_IPC_FRAME_BYTES {
-            bail!("p2p.max_frame_bytes must be in 1..=1048576");
+            bail!("p2p.max_frame_bytes must be in 1..={}", MAX_IPC_FRAME_BYTES);
         }
         if max_record_bytes == 0 || max_record_bytes > max_frame_bytes {
             bail!("p2p.max_record_bytes must be in 1..=max_frame_bytes");

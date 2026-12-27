@@ -13,8 +13,8 @@
     "control_port": 20810,
     "sidecar_path": "",
     "request_timeout_ms": 10000,
-    "max_frame_bytes": 1048576,
-    "max_record_bytes": 1048576,
+    "max_frame_bytes": 16777216,
+    "max_record_bytes": 16777216,
     "relay": {
       "client": false,
       "server": false,
