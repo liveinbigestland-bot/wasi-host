@@ -1,6 +1,7 @@
 const std = @import("std");
 const json = std.json;
 const builtin = @import("builtin");
+const posix = std.posix;
 const logging = @import("logging");
 
 // ── Phase 1: wasm3 → wasmtime 替换 ────────────────────────────────
@@ -2045,33 +2046,69 @@ pub fn main() !void {
     if (network_enabled) {
         const run_duration = p2p_cfg.?.run_duration_s;
         std.debug.print("[p2p] sidecar 已就绪，保持运行 {d}s\n", .{run_duration});
-        // 事件循环：每 20ms tick Core WASM，直到 run_duration_s 到期
+        // 事件驱动循环：用 poll() 的 timeout 作为高精度定时器，替代固定 sleep(20ms)。
+        // 所有 fd（控制通道 UDP / sidecar IPC）已在独立线程处理，主循环只负责：
+        //   1. 按 Core 节流间隔 tick Core WASM（最小有效间隔 = metrics 15s）
+        //   2. 每 100ms poll Core outbox（命令/metrics 需要低延迟读取）
+        //   3. 检测 sidecar ready 边沿
+        //   4. 每 republish_interval_s 触发 voluntary seed republish
         const start_ns = std.time.nanoTimestamp();
         var last_cmd_poll_ns: i128 = start_ns;
+        var last_core_tick_ns: i128 = start_ns;
         var last_republish_ns: i128 = start_ns;
         // republish 间隔从配置读（默认 1 小时）
         const republish_interval_ns: i128 = @as(i128, @intCast(p2p_cfg.?.republish_interval_s)) * std.time.ns_per_s;
         // LRU 清理阈值从配置读（默认 24 小时）
         const lru_threshold_s: u64 = p2p_cfg.?.lru_threshold_s;
+        // Core tick 间隔：metrics 每 15s 是最短有效任务；其余子任务节流更久。
+        // 15s tick 一次足以覆盖所有 Core 内部节流，空跑开销降为原来的 0.013%。
+        const core_tick_interval_ns: i128 = 15 * std.time.ns_per_s;
+        // outbox poll 间隔：命令（metrics/状态）需要及时读取，保持 100ms
+        const cmd_poll_interval_ns: i128 = 100 * std.time.ns_per_ms;
         var last_disc_state = g_disc != null;
-        while (std.time.nanoTimestamp() - start_ns < @as(i128, run_duration) * 1_000_000_000) {
-            if (g_core_instance) |*core| {
-                // coreTick 期间切短超时（2s），避免 discover/publish 周期 sidecar 卡死
-                // 时主循环阻塞 10s。control handler 路径仍用完整超时（10s）。
-                if (sidecar_active) sidecar.setTickMode(true);
-                core.coreTick();
-                if (sidecar_active) sidecar.setTickMode(false);
+        const run_deadline_ns: i128 = start_ns + @as(i128, run_duration) * 1_000_000_000;
 
-                // Core 命令 outbox poll（每 100ms）
-                const now = std.time.nanoTimestamp();
-                if (now - last_cmd_poll_ns >= 100 * std.time.ns_per_ms) {
-                    last_cmd_poll_ns = now;
+        while (std.time.nanoTimestamp() < run_deadline_ns) {
+            const now = std.time.nanoTimestamp();
+
+            // ── 计算下次需要做事的时间，作为 poll timeout ──
+            const next_cmd_poll: i128 = last_cmd_poll_ns + cmd_poll_interval_ns;
+            const next_core_tick: i128 = last_core_tick_ns + core_tick_interval_ns;
+            const next_republish: i128 = last_republish_ns + republish_interval_ns;
+            const next_wakeup: i128 = @min(next_cmd_poll, @min(next_core_tick, next_republish));
+            const remaining_ns: i128 = next_wakeup - now;
+            if (remaining_ns <= 0) {
+                // 已到期，立即处理（不睡）
+            } else {
+                // poll(null, 0, timeout) — 不监听 fd，仅用 timeout 作高精度睡眠
+                // 比 sleep() 更精确，且可被信号中断
+                const wait_ms: i32 = @intCast(@min(@divTrunc(remaining_ns, std.time.ns_per_ms), std.math.maxInt(i32)));
+                var fds: [1]posix.pollfd = undefined;
+                _ = posix.poll(&fds, wait_ms) catch 0;
+            }
+
+            const wake_ns = std.time.nanoTimestamp();
+
+            if (g_core_instance) |*core| {
+                // ── Core outbox poll（每 100ms）──
+                if (wake_ns - last_cmd_poll_ns >= cmd_poll_interval_ns) {
+                    last_cmd_poll_ns = wake_ns;
                     while (core.pollCmd()) |cmd| {
                         std.debug.print("[core→host] {s}\n", .{cmd});
                     }
                 }
 
-                // sidecar ready 事件：首次检测到 Discovery 就绪时触发
+                // ── Core tick（每 15s，内部有各自节流）──
+                if (wake_ns - last_core_tick_ns >= core_tick_interval_ns) {
+                    last_core_tick_ns = wake_ns;
+                    // coreTick 期间切短超时（2s），避免 discover/publish 周期 sidecar 卡死
+                    // 时主循环阻塞 10s。control handler 路径仍用完整超时（10s）。
+                    if (sidecar_active) sidecar.setTickMode(true);
+                    core.coreTick();
+                    if (sidecar_active) sidecar.setTickMode(false);
+                }
+
+                // ── sidecar ready 事件：首次检测到 Discovery 就绪时触发 ──
                 const disc_now = g_disc != null;
                 if (disc_now and !last_disc_state) {
                     // 自动 publish embedded plugins 字节码到 DHT（原生壳做 SHA256 + publish，Core 无此能力）
@@ -2112,14 +2149,9 @@ pub fn main() !void {
                 }
                 last_disc_state = disc_now;
 
-                // Phase 36: metrics 由 Core 每 15s 自动 emit 到 outbox，
-                // 上方 pollCmd 循环会打印 [core→host] {"cmd":"metrics",...}
-                // 原生壳不再主动 coreControl("core_metrics")
-
-                // 后台 republish：每 1 小时重新注册自己为 seed
-                const republish_now = std.time.nanoTimestamp();
-                if (republish_now - last_republish_ns >= republish_interval_ns) {
-                    last_republish_ns = republish_now;
+                // ── 后台 republish：每 1 小时重新注册自己为 seed ──
+                if (wake_ns - last_republish_ns >= republish_interval_ns) {
+                    last_republish_ns = wake_ns;
                     if (p2p_cfg.?.voluntary_seeding) {
                         if (g_disc) |*disc| {
                             if (disc.state(g_alloc)) |state| {
@@ -2136,7 +2168,6 @@ pub fn main() !void {
                     content_mod.cleanupStalePartials(lru_threshold_s);
                 }
             }
-            std.time.sleep(20 * std.time.ns_per_ms);
         }
         if (g_core_instance) |*core| {
             core.coreTick(); // final tick
