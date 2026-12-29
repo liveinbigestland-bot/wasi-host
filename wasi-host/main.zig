@@ -2053,9 +2053,6 @@ pub fn main() !void {
         //   3. 检测 sidecar ready 边沿
         //   4. 每 republish_interval_s 触发 voluntary seed republish
         const start_ns = std.time.nanoTimestamp();
-        var last_cmd_poll_ns: i128 = start_ns;
-        var last_core_tick_ns: i128 = start_ns;
-        var last_republish_ns: i128 = start_ns;
         // republish 间隔从配置读（默认 1 小时）
         const republish_interval_ns: i128 = @as(i128, @intCast(p2p_cfg.?.republish_interval_s)) * std.time.ns_per_s;
         // LRU 清理阈值从配置读（默认 24 小时）
@@ -2065,6 +2062,9 @@ pub fn main() !void {
         const core_tick_interval_ns: i128 = 15 * std.time.ns_per_s;
         // outbox poll 间隔：命令（metrics/状态）需要及时读取，保持 100ms
         const cmd_poll_interval_ns: i128 = 100 * std.time.ns_per_ms;
+        var last_cmd_poll_ns: i128 = start_ns;
+        var last_core_tick_ns: i128 = start_ns - core_tick_interval_ns; // 首次立即 tick
+        var last_republish_ns: i128 = start_ns;
         var last_disc_state = g_disc != null;
         const run_deadline_ns: i128 = start_ns + @as(i128, run_duration) * 1_000_000_000;
 
@@ -2100,7 +2100,7 @@ pub fn main() !void {
                     }
                 }
 
-                // ── Core tick（每 15s，内部有各自节流）──
+                // ── Core tick（每 5s，内部有各自节流）──
                 if (wake_ns - last_core_tick_ns >= core_tick_interval_ns) {
                     last_core_tick_ns = wake_ns;
                     // coreTick 期间切短超时（2s），避免 discover/publish 周期 sidecar 卡死

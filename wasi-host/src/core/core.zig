@@ -140,10 +140,10 @@ var g_respawn_count: usize = 0;
 // Core → Native 命令 outbox: 环形缓冲区
 // Core 侧 emitCmd() 写入 JSON，Native 侧 core_poll_cmd() 读走
 // 每条命令格式: {"cmd":"xxx","payload":{...}}
-const MAX_CMD_LEN = 384; // Phase 36: metrics JSON 最坏 ~280B（原 256 不够）
+const MAX_CMD_LEN = 1024; // Windows host_snapshot JSON 较大，384 不够
 const MAX_CMD_COUNT = 16;
 var g_cmd_buf: [MAX_CMD_COUNT][MAX_CMD_LEN]u8 = undefined;
-var g_cmd_len: [MAX_CMD_COUNT]u8 = undefined; // 每条命令实际长度
+var g_cmd_len: [MAX_CMD_COUNT]u16 = undefined; // 每条命令实际长度（u16 支持 >255）
 var g_cmd_head: u8 = 0; // 下一个写入位置
 var g_cmd_tail: u8 = 0; // 下一个读取位置
 
@@ -1428,7 +1428,7 @@ export fn core_tick() void {
         }
     }
 
-    // ── Phase 36: metrics 自动 emit (每 15s) ──
+    // ── Phase 36: metrics 自动 emit (每 5s) ──
     // 原生壳只需 pollCmd，不再主动 coreControl("core_metrics")
     if (now_ms - g_last_metrics_emit_ms >= METRICS_EMIT_INTERVAL_MS) {
         g_last_metrics_emit_ms = now_ms;
