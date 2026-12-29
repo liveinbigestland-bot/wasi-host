@@ -94,6 +94,7 @@ pub struct State {
     pub listen_addrs: Vec<String>,
     pub external_addrs: Vec<String>,
     pub connected_peers: u32,
+    pub connected_peer_ids: Vec<String>,
     pub routing_peers: u32,
     pub store_count: u64,
     pub autonat_status: String,
@@ -687,6 +688,7 @@ impl Node {
                 listen_addrs: Vec::new(),
                 external_addrs,
                 connected_peers: 0,
+                connected_peer_ids: Vec::new(),
                 routing_peers: 0,
                 store_count,
                 autonat_status: "unknown".to_string(),
@@ -908,6 +910,7 @@ impl Node {
                 "autonat_status": self.state.autonat_status,
                 "reachable_from_public": self.state.reachable_from_public,
                 "connected_peers": self.state.connected_peers,
+                "connected_peer_ids": self.state.connected_peer_ids,
                 "routing_peers": self.state.routing_peers,
             },
 
@@ -1694,6 +1697,7 @@ impl Node {
         let changed = self.state.connected_peers != connected
             || self.state.store_count != self.store.count() as u64;
         self.state.connected_peers = connected;
+        self.state.connected_peer_ids = connected_set.iter().map(|p| p.to_string()).collect();
         self.state.store_count = self.store.count() as u64;
 
         self.recompute_reachability_and_warnings();

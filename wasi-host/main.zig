@@ -2066,6 +2066,10 @@ pub fn main() !void {
         var last_core_tick_ns: i128 = start_ns - core_tick_interval_ns; // 首次立即 tick
         var last_republish_ns: i128 = start_ns;
         var last_disc_state = g_disc != null;
+        // 节点状态自发布：每 30s 把本机 NodeState PUT 到 DHT "node:<peer_id>"
+        // 供只读 web 仪表盘跨节点发现（MVP 方案 A）
+        const status_publish_interval_ns: i128 = 30 * std.time.ns_per_s;
+        var last_status_publish_ns: i128 = start_ns - status_publish_interval_ns; // 首次立即发布
         const run_deadline_ns: i128 = start_ns + @as(i128, run_duration) * 1_000_000_000;
 
         while (std.time.nanoTimestamp() < run_deadline_ns) {
@@ -2168,6 +2172,62 @@ pub fn main() !void {
                     }
                     // 同时清理过期的 partial 目录（阈值从配置读）
                     content_mod.cleanupStalePartials(lru_threshold_s);
+                }
+
+                // ── 节点状态自发布：每 30s 把本机 NodeState PUT 到 DHT "node:<peer_id>" ──
+                // 供只读 web 仪表盘跨节点发现（MVP 方案 A，无 controller 依赖）
+                if (wake_ns - last_status_publish_ns >= status_publish_interval_ns) {
+                    last_status_publish_ns = wake_ns;
+                    if (g_disc) |*disc| {
+                        if (disc.state(g_alloc)) |state_val| {
+                            var state = state_val;
+                            // 构造 key: "node:<peer_id>"
+                            var key_buf: [128]u8 = undefined;
+                            const key_len = std.fmt.bufPrint(&key_buf, "node:{s}", .{state.peer_id}) catch {
+                                std.debug.print("[status-pub] key 构造失败（peer_id 过长）\n", .{});
+                                state.deinit(g_alloc);
+                                continue;
+                            };
+
+                            // 构造 value JSON（紧凑，避免 allocator 麻烦）
+                            var val_buf: [1024]u8 = undefined;
+                            var voff: usize = 0;
+                            const v = val_buf[0..];
+                            voff = append(v, voff, "{\"peer_id\":\"");
+                            voff = append(v, voff, state.peer_id);
+                            voff = append(v, voff, "\",\"management_id\":\"");
+                            voff = append(v, voff, state.management_id);
+                            voff = append(v, voff, "\",\"routing_peers\":");
+                            voff = appendInt(v, voff, state.routing_peers);
+                            voff = append(v, voff, ",\"connected_peers\":");
+                            voff = appendInt(v, voff, state.connected_peers);
+                            voff = append(v, voff, ",\"store_count\":");
+                            // store_count 是 usize，appendInt 接受 u32，安全 cast
+                            voff = appendInt(v, voff, @intCast(state.store_count));
+                            voff = append(v, voff, ",\"autonat\":\"");
+                            voff = append(v, voff, state.autonat_status);
+                            voff = append(v, voff, "\",\"ts\":");
+                            const now_s: u32 = @intCast(@divFloor(std.time.timestamp(), 1));
+                            voff = appendInt(v, voff, now_s);
+                            voff = append(v, voff, "}");
+                            const value_str = v[0..voff];
+
+                            // PUT 到 DHT
+                            const accepted = disc.dhtPut(key_len, value_str, state.management_id, 2) catch |err| {
+                                std.debug.print("[status-pub] dhtPut 失败: {}\n", .{err});
+                                state.deinit(g_alloc);
+                                continue;
+                            };
+                            if (accepted) {
+                                std.debug.print("[status-pub] published {s} ({d}B)\n", .{ key_len, value_str.len });
+                            } else {
+                                std.debug.print("[status-pub] dhtPut 未接受 {s}\n", .{key_len});
+                            }
+                            state.deinit(g_alloc);
+                        } else |err| {
+                            std.debug.print("[status-pub] 获取 state 失败: {}\n", .{err});
+                        }
+                    }
                 }
             }
         }
