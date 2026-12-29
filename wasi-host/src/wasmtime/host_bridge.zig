@@ -299,6 +299,16 @@ fn coreEnvLog(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]const h
     return null;
 }
 
+// ── outbox 唤醒信号 ──
+// Core emitCmd() 调 outbox_notify() → host 设置原子标志
+// 主循环 poll 前检查标志，有命令时立即返回（不等 100ms）
+fn coreOutboxNotify(_: ?*anyopaque, _: ?*h.c.wasmtime_caller_t, _: [*c]const h.c.wasmtime_val_t, _: usize, _: [*c]h.c.wasmtime_val_t, _: usize) callconv(.C) ?*h.Trap {
+    // runtime.zig 的 g_outbox_wakeup 由 main.zig 主循环检查
+    // 这里通过 @import 回引（避免循环依赖：host_bridge 已被 runtime import）
+    @import("runtime.zig").g_outbox_wakeup.store(true, .release);
+    return null;
+}
+
 // ── plugin namespace ──
 
 fn corePluginSpawn(_: ?*anyopaque, caller: ?*h.c.wasmtime_caller_t, args: [*c]const h.c.wasmtime_val_t, _: usize, results: [*c]h.c.wasmtime_val_t, _: usize) callconv(.C) ?*h.Trap {
@@ -765,6 +775,16 @@ pub fn registerCoreHostFuncs(linker: *h.Linker) void {
         h.c.wasm_valtype_vec_new_empty(&r);
         const ty = h.c.wasm_functype_new(&p, &r) orelse @panic("ft");
         _ = h.c.wasmtime_linker_define_func(linker, "env", 3, "env_log", 7, ty, @ptrCast(&coreEnvLog), null, null);
+        h.c.wasm_functype_delete(ty);
+    }
+    // outbox_notify() → void — Core emitCmd 后通知 host 立即 poll
+    {
+        var p: h.c.wasm_valtype_vec_t = undefined;
+        var r: h.c.wasm_valtype_vec_t = undefined;
+        h.c.wasm_valtype_vec_new_empty(&p);
+        h.c.wasm_valtype_vec_new_empty(&r);
+        const ty = h.c.wasm_functype_new(&p, &r) orelse @panic("ft");
+        _ = h.c.wasmtime_linker_define_func(linker, "env", 3, "outbox_notify", 13, ty, @ptrCast(&coreOutboxNotify), null, null);
         h.c.wasm_functype_delete(ty);
     }
 

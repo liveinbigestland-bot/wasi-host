@@ -2072,13 +2072,16 @@ pub fn main() !void {
             const now = std.time.nanoTimestamp();
 
             // ── 计算下次需要做事的时间，作为 poll timeout ──
+            // Core emitCmd() 会通过 outbox_notify 设置唤醒标志，
+            // 此时立即返回（不等 100ms），实现命令低延迟响应。
+            const wakeup = wasmtime_rt.g_outbox_wakeup.swap(false, .acq_rel);
             const next_cmd_poll: i128 = last_cmd_poll_ns + cmd_poll_interval_ns;
             const next_core_tick: i128 = last_core_tick_ns + core_tick_interval_ns;
             const next_republish: i128 = last_republish_ns + republish_interval_ns;
             const next_wakeup: i128 = @min(next_cmd_poll, @min(next_core_tick, next_republish));
             const remaining_ns: i128 = next_wakeup - now;
-            if (remaining_ns <= 0) {
-                // 已到期，立即处理（不睡）
+            if (wakeup or remaining_ns <= 0) {
+                // 有命令待处理或已到期，立即处理（不睡）
             } else {
                 // poll(null, 0, timeout) — 不监听 fd，仅用 timeout 作高精度睡眠
                 // 比 sleep() 更精确，且可被信号中断
@@ -2090,8 +2093,8 @@ pub fn main() !void {
             const wake_ns = std.time.nanoTimestamp();
 
             if (g_core_instance) |*core| {
-                // ── Core outbox poll（每 100ms）──
-                if (wake_ns - last_cmd_poll_ns >= cmd_poll_interval_ns) {
+                // ── Core outbox poll（100ms 周期或唤醒信号立即触发）──
+                if (wakeup or wake_ns - last_cmd_poll_ns >= cmd_poll_interval_ns) {
                     last_cmd_poll_ns = wake_ns;
                     while (core.pollCmd()) |cmd| {
                         std.debug.print("[core→host] {s}\n", .{cmd});

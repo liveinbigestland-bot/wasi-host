@@ -26,6 +26,7 @@ const std = @import("std");
 
 extern fn env_now_ms() i64;
 extern fn env_log(level: i32, msg_off: i32, msg_len: i32) void;
+extern fn outbox_notify() void;
 
 extern fn plugin_spawn(name_off: i32, name_len: i32, cfg_off: i32, cfg_len: i32, bytes_off: i32, bytes_len: i32) i32;
 extern fn plugin_spawn_from_hash(name_off: i32, name_len: i32, cfg_off: i32, cfg_len: i32, hex_off: i32, hex_len: i32) i32;
@@ -308,6 +309,8 @@ fn emitCmd(cmd_json: []const u8) void {
     @memcpy(g_cmd_buf[g_cmd_head][0..cmd_json.len], cmd_json);
     g_cmd_len[g_cmd_head] = @intCast(cmd_json.len);
     g_cmd_head = @intCast((g_cmd_head + 1) % MAX_CMD_COUNT);
+    // 通知 host 立即 poll outbox（事件驱动唤醒）
+    outbox_notify();
 }
 
 /// Phase 36: 格式化 metrics JSON（core_metrics action 和自动 emit 共用）

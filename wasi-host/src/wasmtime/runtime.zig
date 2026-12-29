@@ -19,6 +19,9 @@ pub const HostBridgeContext = @import("host_context.zig").HostBridgeContext;
 // 导出 CoreInstance（Core WASM 专用封装）
 pub const CoreInstance = @import("core_instance.zig").CoreInstance;
 
+// outbox 唤醒原子标志（Core emitCmd → host_bridge 回调 → 主循环检查）
+pub var g_outbox_wakeup = std.atomic.Value(bool).init(false);
+
 // ============================================================================
 // Engine 单例（进程级唯一）
 // ============================================================================
