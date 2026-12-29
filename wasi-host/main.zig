@@ -2083,11 +2083,10 @@ pub fn main() !void {
             if (wakeup or remaining_ns <= 0) {
                 // 有命令待处理或已到期，立即处理（不睡）
             } else {
-                // poll(null, 0, timeout) — 不监听 fd，仅用 timeout 作高精度睡眠
-                // 比 sleep() 更精确，且可被信号中断
-                const wait_ms: i32 = @intCast(@min(@divTrunc(remaining_ns, std.time.ns_per_ms), std.math.maxInt(i32)));
-                var fds: [1]posix.pollfd = undefined;
-                _ = posix.poll(&fds, wait_ms) catch 0;
+                // 高精度睡眠到下次到期（替代原固定 sleep(20ms) 空转）
+                // Windows WSAPoll 不支持空 fd 数组，直接用 std.time.sleep
+                const wait_ns: u64 = @intCast(@min(remaining_ns, std.math.maxInt(u64)));
+                std.time.sleep(wait_ns);
             }
 
             const wake_ns = std.time.nanoTimestamp();
