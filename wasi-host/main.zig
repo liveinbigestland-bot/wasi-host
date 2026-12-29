@@ -2056,7 +2056,11 @@ pub fn main() !void {
         var last_disc_state = g_disc != null;
         while (std.time.nanoTimestamp() - start_ns < @as(i128, run_duration) * 1_000_000_000) {
             if (g_core_instance) |*core| {
+                // coreTick 期间切短超时（2s），避免 discover/publish 周期 sidecar 卡死
+                // 时主循环阻塞 10s。control handler 路径仍用完整超时（10s）。
+                if (sidecar_active) sidecar.setTickMode(true);
                 core.coreTick();
+                if (sidecar_active) sidecar.setTickMode(false);
 
                 // Core 命令 outbox poll（每 100ms）
                 const now = std.time.nanoTimestamp();

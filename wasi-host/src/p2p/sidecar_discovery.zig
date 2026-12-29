@@ -360,6 +360,12 @@ const Core = struct {
     sidecar_path: []u8,
     config_path: []u8,
     request_timeout_ms: u64,
+    /// core_tick 路径的短超时（默认 2s）。避免 discover/publish 周期 sidecar 卡死时
+    /// 主循环阻塞 10s。control handler 路径仍用 request_timeout_ms（10s）。
+    tick_timeout_ms: u64 = 2000,
+    /// 主线程 coreTick() 期间置 true，dhtGetFn/dhtPutFn 据此选短超时。
+    /// 副作用：core_tick 期间并发的 control handler dht_get 也会用短超时，可接受。
+    in_tick: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     max_frame_bytes: u32,
 
     mutex: std.Thread.Mutex = .{},
@@ -1365,7 +1371,8 @@ fn call(core: *Core, method: []const u8, params_json: []const u8, timeout_ms: u6
 
 fn stateFn(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror!NodeState {
     const core: *Core = @ptrCast(@alignCast(ctx));
-    const payload = try call(core, "state", "{}", core.request_timeout_ms, false);
+    const timeout = if (core.in_tick.load(.acquire)) core.tick_timeout_ms else core.request_timeout_ms;
+    const payload = try call(core, "state", "{}", timeout, false);
     defer core.allocator.free(payload);
     var arena = std.heap.ArenaAllocator.init(core.allocator);
     defer arena.deinit();
@@ -1421,7 +1428,10 @@ fn dhtGetFn(ctx: *anyopaque, allocator: std.mem.Allocator, key: []const u8) anye
     const core: *Core = @ptrCast(@alignCast(ctx));
     const params = try std.json.stringifyAlloc(core.allocator, .{ .key = key }, .{});
     defer core.allocator.free(params);
-    const payload = try call(core, "get", params, core.request_timeout_ms, false);
+    // core_tick 期间用短超时（2s），避免主循环被 sidecar 卡死拖慢；
+    // control handler 路径用完整超时（10s）。
+    const timeout = if (core.in_tick.load(.acquire)) core.tick_timeout_ms else core.request_timeout_ms;
+    const payload = try call(core, "get", params, timeout, false);
     defer core.allocator.free(payload);
     var arena = std.heap.ArenaAllocator.init(core.allocator);
     defer arena.deinit();
@@ -1453,7 +1463,8 @@ fn dhtPutFn(ctx: *anyopaque, key: []const u8, value: []const u8, owner: []const 
         .permission = permission,
     }, .{});
     defer core.allocator.free(params);
-    const payload = try call(core, "put", params, core.request_timeout_ms, false);
+    const timeout = if (core.in_tick.load(.acquire)) core.tick_timeout_ms else core.request_timeout_ms;
+    const payload = try call(core, "put", params, timeout, false);
     defer core.allocator.free(payload);
     var arena = std.heap.ArenaAllocator.init(core.allocator);
     defer arena.deinit();
@@ -1605,6 +1616,12 @@ pub const SidecarDiscovery = struct {
 
     pub fn discovery(self: *SidecarDiscovery) discovery_mod.Discovery {
         return .{ .ctx = @ptrCast(self.core), .vtable = &vtable };
+    }
+
+    /// 主线程 coreTick() 前后调用，切换 dht_get/put 的超时档位。
+    /// tick 期间用 2s 短超时，避免 discover/publish 周期 sidecar 卡死时主循环阻塞 10s。
+    pub fn setTickMode(self: *SidecarDiscovery, in_tick: bool) void {
+        self.core.in_tick.store(in_tick, .release);
     }
 
     pub fn deinit(self: *SidecarDiscovery) void {
